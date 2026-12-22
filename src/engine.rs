@@ -448,6 +448,13 @@ impl Engine {
         factor: u32,
         vram: f64,
     ) -> Result<image::RgbImage> {
+        ensure!(
+            kandinsky_compatible(dit),
+            "{} 는 현재 엔진이 읽을 수 없는 Kandinsky ImageSR 형식입니다(ComfyUI 변환본). \
+             공식 Kandinsky-ImageSR-2.0 체크포인트(INT8-ConvRot 또는 BF16 transformer)를 \
+             diffusion_models 폴더에 넣고 선택하세요.",
+            dit.file_name().unwrap_or_default().to_string_lossy()
+        );
         let (w, h) = image.dimensions();
         let (tw, th) = scaled_dimensions(w, h, factor as f32)?;
         let dir = tempfile::tempdir()?;
@@ -729,7 +736,7 @@ fn main() {
     factor = upscale_factor
     side = math::ceil_div(1024, factor)
     timestep = calibrated_timestep(factor, creativity)
-    dit = load_dit(dit_path, attn_type = "flash")
+    dit = load_dit(dit_path, family = "kandinsky_imagesr", attn_type = "flash")
     vae = load_vae(vae_path, family = "flux")
     input = image::to_f32(image::load(input_path), channels = 3)
     shape = tensor::shape(input)

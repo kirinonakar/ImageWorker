@@ -839,6 +839,20 @@ fn safetensors_keys(path: &Path) -> Option<Vec<String>> {
     Some(keys)
 }
 
+/// Kandinsky ImageSR weights the bundled stable-diffusion.cpp can load store baked
+/// modulation tables per block. ComfyUI conversions keep a linear modulation or
+/// dotted tensor names, which this build cannot read.
+pub fn kandinsky_compatible(path: &Path) -> bool {
+    let Some(keys) = safetensors_keys(path) else {
+        return true;
+    };
+    let has = |name: &str| {
+        keys.iter()
+            .any(|key| key == name || key.ends_with(&format!(".{name}")))
+    };
+    has("visual_modulation_table") && has("xattn_bias_table")
+}
+
 /// Mirrors the image upscalers bundled stable-diffusion.cpp can load.
 /// Returns the architecture name and whether it is a diffusion upscaler.
 pub fn upscaler_architecture(path: &Path) -> Option<(&'static str, bool)> {
