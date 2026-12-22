@@ -205,6 +205,7 @@ fn mcp_config() -> String {
 enum Command {
     Render(Vec<Job>),
     Enhance(TextJob),
+    Upscale(UpscaleJob),
     Clear,
 }
 enum Event {
@@ -213,6 +214,7 @@ enum Event {
     Poster(PathBuf, image::RgbaImage),
     Done(Result<(Value, bool)>, bool),
     Enhanced(Result<String>),
+    Upscaled(Result<Value>),
     Cleared,
     Status(sysmon::Status),
 }
@@ -321,6 +323,13 @@ impl Studio {
                     Command::Enhance(job) => {
                         let result = session.generate_text(&job);
                         let _ = send.send_blocking(Event::Enhanced(result));
+                    }
+                    Command::Upscale(job) => {
+                        let result = session.upscale(&job, |s| {
+                            send.send_blocking(Event::Progress(s.into())).is_ok()
+                                && !stop.load(Ordering::Relaxed)
+                        });
+                        let _ = send.send_blocking(Event::Upscaled(result));
                     }
                 }
             }
@@ -564,6 +573,31 @@ impl Studio {
                     Err(e) => self.fail(e),
                 }
             }
+            Event::Upscaled(result) => {
+                self.busy = false;
+                self.warm = result.is_ok();
+                self.progress = None;
+                self.started = None;
+                match result {
+                    Ok(v) => {
+                        let path = PathBuf::from(v["path"].as_str().unwrap_or_default());
+                        self.status = format!(
+                            "업스케일 완료   ·   {}×{}   ·   {:.2}초   ·   {}",
+                            v["width"],
+                            v["height"],
+                            v["seconds"].as_f64().unwrap_or_default(),
+                            path.file_name().unwrap().to_string_lossy()
+                        );
+                        self.result = Some(path.clone());
+                        self.video_result = false;
+                        self.poster = None;
+                        self.source = false;
+                        self.history.insert(0, path);
+                        self.history.truncate(12)
+                    }
+                    Err(e) => self.fail(e),
+                }
+            }
             Event::Cleared => {
                 self.warm = false;
                 if !self.busy && !self.error {
@@ -697,7 +731,9 @@ impl Studio {
         self.start(cx)
     }
     fn start(&mut self, cx: &mut Context<Self>) -> Result<()> {
-        let s = self.read(cx)?;
+        let mut s = self.read(cx)?;
+        // 업스케일은 편집 모드 툴바에서 독립 실행한다.
+        s.upscale.clear();
         let model = self
             .cat
             .models
@@ -752,6 +788,55 @@ impl Studio {
         self.started = Some(Instant::now());
         self.progress = None;
         self.status = "CUDA 준비 중…".into();
+        Ok(())
+    }
+    /// 편집 모드 툴바에서 현재 이미지를 독립적으로 업스케일한다.
+    fn upscale(&mut self, cx: &mut Context<Self>) -> Result<()> {
+        ensure!(!self.busy, "이미 작업 중입니다");
+        ensure!(
+            !self.settings.upscale.trim().is_empty(),
+            "업스케일 모델을 선택하세요"
+        );
+        let source = if self.source {
+            self.input.clone()
+        } else {
+            self.result.clone().or_else(|| self.input.clone())
+        }
+        .context("업스케일할 이미지가 없습니다")?;
+        let settings = self.read(cx)?;
+        let upscaler = self.cat.upscaler(&self.settings.upscale)?;
+        let format = if matches!(settings.format.as_str(), "png" | "jpeg" | "webp") {
+            settings.format.clone()
+        } else {
+            "png".into()
+        };
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let output = self
+            .cfg
+            .output_dir()
+            .join(format!("iw-up-{stamp}.{format}"));
+        let job = UpscaleJob {
+            input: source,
+            output: std::path::absolute(output)?,
+            format,
+            upscale: Upscale {
+                path: upscaler.path.clone(),
+                diffusion: upscaler.diffusion(),
+                vae: upscaler.vae.clone(),
+                scale: settings.upscale_scale,
+            },
+            vram: settings.vram,
+        };
+        job.validate()?;
+        self.cancel.store(false, Ordering::Relaxed);
+        self.commands.send(Command::Upscale(job))?;
+        self.busy = true;
+        self.error = false;
+        self.started = Some(Instant::now());
+        self.progress = None;
+        self.status = "업스케일 준비 중…".into();
         Ok(())
     }
     fn point(&self, pos: Point<Pixels>) -> (f32, f32) {
@@ -1115,6 +1200,29 @@ impl Studio {
                     )
                 }
             } else if upscalers {
+                if query.is_empty() {
+                    list = list.child(
+                        div()
+                            .id("upscaler-none")
+                            .flex_none()
+                            .cursor_pointer()
+                            .rounded(px(8.))
+                            .p(px(9.))
+                            .text_size(px(12.))
+                            .bg(rgb(if self.settings.upscale.is_empty() {
+                                0x1d3a57
+                            } else {
+                                0x232b36
+                            }))
+                            .hover(|d| d.bg(rgb(0x354455)))
+                            .child("사용 안 함")
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.settings.upscale.clear();
+                                s.page = Page::Controls;
+                                cx.notify()
+                            })),
+                    );
+                }
                 for (i, (id, u)) in self.cat.upscalers.iter().enumerate() {
                     if !id.to_lowercase().contains(&query) {
                         continue;
@@ -1285,41 +1393,6 @@ impl Studio {
                             },
                         ))),
                 ),
-            );
-        }
-        col = col
-            .child(div().h(px(1.)).bg(rgb(BORDER)))
-            .child(
-                row()
-                    .justify_between()
-                    .child(label("업스케일  ·  편집 결과에 적용"))
-                    .child(
-                        label(if self.settings.upscale.is_empty() {
-                            String::from("사용 안 함")
-                        } else {
-                            self.settings.upscale.clone()
-                        })
-                        .text_color(rgb(ACCENT)),
-                    ),
-            )
-            .child(label("배율  ·  0은 모델 기본 배율"));
-        if let Some(f) = self.fields.get("upscale_scale") {
-            col = col.child(
-                row()
-                    .child(div().flex_1().min_w_0().child(f.clone()))
-                    .child(button("upscale", "모델 선택", false).on_click(cx.listener(
-                        |s, _, _, cx| {
-                            s.page = Page::Upscalers;
-                            s.search.update(cx, |field, cx| field.clear(cx));
-                            cx.notify()
-                        },
-                    )))
-                    .child(button("upscale-off", "끄기", false).on_click(cx.listener(
-                        |s, _, _, cx| {
-                            s.settings.upscale.clear();
-                            cx.notify()
-                        },
-                    ))),
             );
         }
         col.child(label("VRAM (GiB)  ·  음수는 여유 공간, 0은 자동"))
@@ -1836,6 +1909,41 @@ impl Render for Studio {
                         )),
                     )
                 })
+            })
+            .when(self.input.is_some() && !video, |r| {
+                let scale_field = self.fields.get("upscale_scale").cloned();
+                let model = if self.settings.upscale.is_empty() {
+                    String::from("업스케일 모델")
+                } else {
+                    self.settings
+                        .upscale
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or_default()
+                        .trim_end_matches(".safetensors")
+                        .to_string()
+                };
+                r.child(
+                    button("upscale-model", model, false).on_click(cx.listener(
+                        |s, _, _, cx| {
+                            s.page = Page::Upscalers;
+                            s.search.update(cx, |field, cx| field.clear(cx));
+                            cx.notify()
+                        },
+                    )),
+                )
+                .when_some(scale_field, |r, f| {
+                    r.child(label("배율")).child(div().w(px(56.)).child(f))
+                })
+                .child(
+                    button("upscale-run", "업스케일", !self.settings.upscale.is_empty())
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            if let Err(e) = s.upscale(cx) {
+                                s.fail(e)
+                            }
+                            cx.notify()
+                        })),
+                )
             });
         let note = if self.mcp_open {
             String::new()
