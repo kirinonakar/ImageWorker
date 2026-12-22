@@ -874,8 +874,20 @@ impl Studio {
         }
     }
     fn input(&mut self, path: Option<PathBuf>) {
-        if let Some(p) = &path {
-            self.status = size_status("", p);
+        match &path {
+            Some(p) => self.status = size_status("", p),
+            None => {
+                // 입력을 제거하면 미리보기도 닫아 결과 이미지가 남지 않게 한다.
+                self.result = None;
+                self.video_result = false;
+                self.poster = None;
+                self.status = self
+                    .cat
+                    .models
+                    .get(self.current)
+                    .map(|m| m.id.clone())
+                    .unwrap_or_default();
+            }
         }
         self.input = path;
         self.source = self.input.is_some();
