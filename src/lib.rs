@@ -335,7 +335,7 @@ impl Model {
             height,
             steps,
             cfg,
-            strength: 0.65,
+            strength: if self.family == Sdxl { 0.45 } else { 0.65 },
             seed: -1,
             sampler: if matches!(self.family, Sdxl | Sd15) {
                 "dpm++2m"
