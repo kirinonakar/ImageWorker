@@ -26,6 +26,39 @@ const TEXT: u32 = 0xe9eef7;
 const SOFT: u32 = 0x9eacbf;
 const ACCENT: u32 = 0x4da3ff;
 const FONT: &str = "Malgun Gothic";
+static ENGLISH: AtomicBool = AtomicBool::new(false);
+fn english() -> bool {
+    ENGLISH.load(Ordering::Relaxed)
+}
+fn t(ko: &'static str, en: &'static str) -> &'static str {
+    if english() { en } else { ko }
+}
+/// Windows 표시 언어가 한국어인지 확인한다(기본 LANGID 0x12).
+fn system_korean() -> bool {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetUserDefaultUILanguage() -> u16;
+    }
+    (unsafe { GetUserDefaultUILanguage() } & 0x3ff) == 0x12
+}
+/// 저장된 언어("ko"/"en")를 적용한다. 값이 없으면 Windows 표시 언어를 따른다.
+fn apply_language(saved: Option<&str>) {
+    let en = match saved {
+        Some("en") => true,
+        Some("ko") => false,
+        _ => !system_korean(),
+    };
+    ENGLISH.store(en, Ordering::Relaxed);
+}
+macro_rules! tr {
+    ($ko:literal, $en:literal $(, $arg:expr)* $(,)?) => {
+        if english() {
+            format!($en $(, $arg)*)
+        } else {
+            format!($ko $(, $arg)*)
+        }
+    };
+}
 type Field = Entity<BlockEditor>;
 fn field(text: impl ToString, cx: &mut Context<Studio>) -> Field {
     cx.new(|cx| BlockEditor::new(text.to_string(), font(FONT), cx))
@@ -285,6 +318,7 @@ struct Studio {
     ratio_synced: String,
     title_dark: bool,
     mcp_open: bool,
+    about_open: bool,
     enhance: bool,
     started: Option<Instant>,
     progress: Option<(&'static str, u32, u32)>,
@@ -442,7 +476,7 @@ impl Studio {
             bounds: Default::default(),
             start: None,
             region: None,
-            status: "모델 목록을 읽는 중…".into(),
+            status: t("모델 목록을 읽는 중…", "Reading model list…").into(),
             busy: false,
             count: 1,
             warm: false,
@@ -455,6 +489,7 @@ impl Studio {
             ratio_synced: String::new(),
             title_dark: false,
             mcp_open: false,
+            about_open: false,
             enhance: false,
             started: None,
             progress: None,
@@ -477,7 +512,10 @@ impl Studio {
                     cfg.root = path;
                 }
                 let cat = Catalog::scan(&cfg.root)?;
-                ensure!(!cat.models.is_empty(), "지원하는 모델이 없습니다");
+                ensure!(
+                    !cat.models.is_empty(),
+                    t("지원하는 모델이 없습니다", "No supported models found")
+                );
                 Ok((cfg, cat))
             })()));
         });
@@ -500,7 +538,11 @@ impl Studio {
                     }
                     Ok(_) => {
                         self.error = true;
-                        self.status = "프롬프트 확장 결과가 비어 있습니다".into();
+                        self.status = t(
+                            "프롬프트 확장 결과가 비어 있습니다",
+                            "Prompt enhancement returned nothing",
+                        )
+                        .into();
                     }
                     Err(e) => self.fail(e),
                 }
@@ -520,10 +562,12 @@ impl Studio {
                     .position(|m| m.id == cfg.last)
                     .unwrap_or_default();
                 self.cfg = cfg;
+                apply_language(self.cfg.lang.as_deref());
                 self.cat = cat;
                 self.select(self.current, cx);
-                self.status = format!(
+                self.status = tr!(
                     "모델 {}개   ·   LoRA {}개",
+                    "{} models   ·   {} LoRAs",
                     self.cat.models.len(),
                     self.cat.loras.len()
                 );
@@ -538,19 +582,19 @@ impl Studio {
                 let mut words = s.split_whitespace();
                 let stage = words.next().unwrap_or_default();
                 let phase = match stage {
-                    "sampling" => "샘플링",
-                    "loading" => "모델 불러오는 중",
-                    "vae_encode" => "이미지 인코딩",
-                    "vae_decode" => "이미지 디코딩",
-                    "executing" => "실행 중",
-                    _ => "준비 중",
+                    "sampling" => t("샘플링", "Sampling"),
+                    "loading" => t("모델 불러오는 중", "Loading model"),
+                    "vae_encode" => t("이미지 인코딩", "Encoding image"),
+                    "vae_decode" => t("이미지 디코딩", "Decoding image"),
+                    "executing" => t("실행 중", "Running"),
+                    _ => t("준비 중", "Preparing"),
                 };
                 let done = words.next().and_then(|w| w.parse::<u32>().ok());
                 let total = words.next().and_then(|w| w.parse::<u32>().ok());
                 if self.diffusion_upscale && stage != "loading" {
                     // The DGL tile pipeline alternates vae_encode/vae_decode per tile;
                     // keep one steady label while the diffusion upscaler runs.
-                    self.status = "업스케일 중".into();
+                    self.status = t("업스케일 중", "Upscaling").into();
                     self.progress = None;
                 } else {
                     let mut text = if stage == "loading" && !self.loading.is_empty() {
@@ -583,8 +627,9 @@ impl Studio {
                 match result {
                     Ok((v, video)) => {
                         let path = PathBuf::from(v["path"].as_str().unwrap_or_default());
-                        self.status = format!(
+                        self.status = tr!(
                             "완료   ·   {:.2}초   ·   Seed {}   ·   {}",
+                            "Done   ·   {:.2}s   ·   Seed {}   ·   {}",
                             v["seconds"].as_f64().unwrap_or_default(),
                             v["seed"],
                             path.file_name().unwrap().to_string_lossy()
@@ -623,8 +668,9 @@ impl Studio {
                 match result {
                     Ok(v) => {
                         let path = PathBuf::from(v["path"].as_str().unwrap_or_default());
-                        self.status = format!(
+                        self.status = tr!(
                             "업스케일 완료   ·   {}×{}   ·   {:.2}초   ·   {}",
+                            "Upscale done   ·   {}×{}   ·   {:.2}s   ·   {}",
                             v["width"],
                             v["height"],
                             v["seconds"].as_f64().unwrap_or_default(),
@@ -643,7 +689,8 @@ impl Studio {
             Event::Cleared => {
                 self.warm = false;
                 if !self.busy && !self.error {
-                    self.status = "GPU 작업 메모리를 정리했습니다".into()
+                    self.status =
+                        t("GPU 작업 메모리를 정리했습니다", "Cleared GPU working memory").into()
                 }
             }
         }
@@ -667,7 +714,7 @@ impl Studio {
         self.status = if m.missing.is_empty() {
             m.id.clone()
         } else {
-            format!("누락 {:?}", m.missing)
+            tr!("누락 {:?}", "missing {:?}", m.missing)
         };
         self.error = !m.missing.is_empty();
         self.load(self.cfg.settings(m), cx);
@@ -723,7 +770,7 @@ impl Studio {
             let text = text.trim();
             if let Some(i) = k.strip_prefix('l') {
                 v["loras"][i.parse::<usize>()?]["weight"] =
-                    json!(text.parse::<f32>().context("LoRA 강도")?);
+                    json!(text.parse::<f32>().context(t("LoRA 강도", "LoRA strength"))?);
             } else if v[k].is_number() {
                 v[k] = serde_json::from_str(text).context(k.clone())?
             } else {
@@ -733,13 +780,13 @@ impl Studio {
         Ok(serde_json::from_value(v)?)
     }
     fn run(&mut self, cx: &mut Context<Self>) -> Result<()> {
-        ensure!(!self.busy, "이미 생성 중입니다");
+        ensure!(!self.busy, t("이미 생성 중입니다", "Already generating"));
         if self.enhance && !self.prompt.read(cx).text().trim().is_empty() {
             let s = self.read(cx)?;
             self.cat
                 .models
                 .get(self.current)
-                .context("모델을 선택하세요")?;
+                .context(t("모델을 선택하세요", "Select a model"))?;
             let job = self.cat.enhance_job(&self.prompt.read(cx).text(), s.vram)?;
             self.loading = job
                 .llm_path
@@ -757,7 +804,7 @@ impl Studio {
             self.started = Some(Instant::now());
             self.progress = None;
             self.diffusion_upscale = false;
-            self.status = "프롬프트 확장 중…".into();
+            self.status = t("프롬프트 확장 중…", "Enhancing prompt…").into();
             return Ok(());
         }
         self.start(cx)
@@ -770,7 +817,7 @@ impl Studio {
             .cat
             .models
             .get(self.current)
-            .context("모델을 선택하세요")?;
+            .context(t("모델을 선택하세요", "Select a model"))?;
         self.loading = display_name(&model.id);
         self.diffusion_upscale = false;
         let region = self.region.map(|[x, y, w, h]| {
@@ -809,7 +856,7 @@ impl Studio {
                     .settings
                     .seed
                     .checked_add(i as i64)
-                    .context("시드 범위 초과")?;
+                    .context(t("시드 범위 초과", "Seed out of range"))?;
                 next.output =
                     job.output
                         .with_extension(format!("{}.{}", i + 1, next.settings.format));
@@ -821,22 +868,22 @@ impl Studio {
         self.error = false;
         self.started = Some(Instant::now());
         self.progress = None;
-        self.status = "CUDA 준비 중…".into();
+        self.status = t("CUDA 준비 중…", "Preparing CUDA…").into();
         Ok(())
     }
     /// 편집 모드 툴바에서 현재 이미지를 독립적으로 업스케일한다.
     fn upscale(&mut self, cx: &mut Context<Self>) -> Result<()> {
-        ensure!(!self.busy, "이미 작업 중입니다");
+        ensure!(!self.busy, t("이미 작업 중입니다", "Already working"));
         ensure!(
             !self.settings.upscale.trim().is_empty(),
-            "업스케일 모델을 선택하세요"
+            t("업스케일 모델을 선택하세요", "Select an upscale model")
         );
         let source = if self.source {
             self.input.clone()
         } else {
             self.result.clone().or_else(|| self.input.clone())
         }
-        .context("업스케일할 이미지가 없습니다")?;
+        .context(t("업스케일할 이미지가 없습니다", "No image to upscale"))?;
         let settings = self.read(cx)?;
         let upscaler = self.cat.upscaler(&self.settings.upscale)?;
         self.loading = display_name(&self.settings.upscale);
@@ -872,7 +919,7 @@ impl Studio {
         self.error = false;
         self.started = Some(Instant::now());
         self.progress = None;
-        self.status = "업스케일 준비 중…".into();
+        self.status = t("업스케일 준비 중…", "Preparing upscale…").into();
         Ok(())
     }
     fn point(&self, pos: Point<Pixels>) -> (f32, f32) {
@@ -1024,8 +1071,9 @@ impl Studio {
             }
             _ => (None, None),
         };
-        Some(format!(
+        Some(tr!(
             "경과 {}   ·   남음 {}   ·   총 {}",
+            "Elapsed {}   ·   Left {}   ·   Total {}",
             fmt_duration(elapsed),
             remain.map_or_else(|| "–".to_string(), fmt_duration),
             total.map_or_else(|| "–".to_string(), fmt_duration),
@@ -1060,13 +1108,17 @@ impl Studio {
                             .gap(px(3.))
                             .flex_1()
                             .min_w_0()
-                            .child(label("이미지 크기 (MP)"))
+                            .child(label(t("이미지 크기 (MP)", "Image size (MP)")))
                             .child(self.mp.clone()),
                     )
                     .child(
                         button(
                             "landscape",
-                            if self.landscape { "☑ 가로" } else { "☐ 가로" },
+                            if self.landscape {
+                                t("☑ 가로", "☑ Landscape")
+                            } else {
+                                t("☐ 가로", "☐ Landscape")
+                            },
                             self.landscape,
                         )
                         .on_click(cx.listener(|s, _, _, cx| {
@@ -1163,7 +1215,10 @@ impl Studio {
         block.child(
             column()
                 .gap(px(3.))
-                .child(label("사용자 비율  ·  예: 16:9, 2.35"))
+                .child(label(t(
+                    "사용자 비율  ·  예: 16:9, 2.35",
+                    "Custom ratio  ·  e.g. 16:9, 2.35",
+                )))
                 .child(self.ratio.clone()),
         )
     }
@@ -1193,13 +1248,13 @@ impl Studio {
                 row()
                     .justify_between()
                     .child(if models {
-                        "모델 선택"
+                        t("모델 선택", "Select model")
                     } else if upscalers {
-                        "업스케일 모델 선택"
+                        t("업스케일 모델 선택", "Select upscaler")
                     } else {
-                        "LoRA 추가"
+                        t("LoRA 추가", "Add LoRA")
                     })
-                    .child(button("back", "돌아가기", false).on_click(cx.listener(
+                    .child(button("back", t("돌아가기", "Back"), false).on_click(cx.listener(
                         |s, _, _, cx| {
                             s.page = Page::Controls;
                             cx.notify()
@@ -1207,7 +1262,9 @@ impl Studio {
                     ))),
             );
             let query = self.search.read(cx).text().trim().to_lowercase();
-            col = col.child(label("이름 검색")).child(self.search.clone());
+            col = col
+                .child(label(t("이름 검색", "Search by name")))
+                .child(self.search.clone());
             // Keep the search box pinned; only the list scrolls.
             let mut list = column()
                 .id(if models {
@@ -1249,7 +1306,7 @@ impl Studio {
                                     if m.missing.is_empty() {
                                         ""
                                     } else {
-                                        "· 누락"
+                                        t("· 누락", "· missing")
                                     }
                                 ))
                                 .text_color(rgb(ACCENT)),
@@ -1277,7 +1334,7 @@ impl Studio {
                                 0x232b36
                             }))
                             .hover(|d| d.bg(rgb(0x354455)))
-                            .child("사용 안 함")
+                            .child(t("사용 안 함", "None"))
                             .on_click(cx.listener(|s, _, _, cx| {
                                 s.settings.upscale.clear();
                                 s.page = Page::Controls;
@@ -1345,12 +1402,12 @@ impl Studio {
         let mut col = col.overflow_y_scroll();
         let desc = model
             .map(|m| format!("{:?}", m.family))
-            .unwrap_or_else(|| "폴더 선택".into());
+            .unwrap_or_else(|| t("폴더 선택", "Select folder").into());
         col = col
             .child(
                 row()
                     .justify_between()
-                    .child(label("모델"))
+                    .child(label(t("모델", "Model")))
                     .child(label(desc).text_color(rgb(ACCENT))),
             )
             .child(
@@ -1365,7 +1422,7 @@ impl Studio {
                         div().flex_1().truncate().child(
                             model
                                 .map(|m| m.id.rsplit('/').next().unwrap().to_string())
-                                .unwrap_or_else(|| "모델 없음".into()),
+                                .unwrap_or_else(|| t("모델 없음", "No model").into()),
                         ),
                     )
                     .child("⌄")
@@ -1378,7 +1435,12 @@ impl Studio {
             .child(self.size_controls(cx))
             .when(self.input.is_some() && !video, |d| {
                 d.child(
-                    button("match", "입력 크기에 맞추기", false).on_click(cx.listener(
+                    button(
+                        "match",
+                        t("입력 크기에 맞추기", "Match input size"),
+                        false,
+                    )
+                    .on_click(cx.listener(
                         |s, _, _, cx| {
                             if let Some(path) = &s.input {
                                 match image::image_dimensions(path) {
@@ -1398,14 +1460,20 @@ impl Studio {
                     )),
                 )
             })
-            .child(self.pair(("steps", "스텝"), ("cfg", "CFG")))
-            .child(self.pair(("sampler", "샘플러"), ("scheduler", "스케줄러")))
-            .child(self.pair(("seed", "시드  ·  -1 무작위"), ("strength", "변경 강도")))
+            .child(self.pair(("steps", t("스텝", "Steps")), ("cfg", "CFG")))
+            .child(self.pair(
+                ("sampler", t("샘플러", "Sampler")),
+                ("scheduler", t("스케줄러", "Scheduler")),
+            ))
+            .child(self.pair(
+                ("seed", t("시드  ·  -1 무작위", "Seed  ·  -1 random")),
+                ("strength", t("변경 강도", "Strength")),
+            ))
             .when(video, |c| {
-                c.child(self.pair(("frames", "프레임"), ("fps", "FPS")))
+                c.child(self.pair(("frames", t("프레임", "Frames")), ("fps", "FPS")))
             })
             .child(
-                row().justify_between().child(label("출력 형식")).children(
+                row().justify_between().child(label(t("출력 형식", "Output format"))).children(
                     (if video {
                         ["mp4", "webp", "avif"]
                     } else {
@@ -1424,7 +1492,7 @@ impl Studio {
             )
             .child(div().h(px(1.)).bg(rgb(BORDER)))
             .child(row().justify_between().child(label("LoRA")).child(
-                button("lora", "+ 추가", false).on_click(cx.listener(|s, _, _, cx| {
+                button("lora", t("+ 추가", "+ Add"), false).on_click(cx.listener(|s, _, _, cx| {
                     s.page = Page::Loras;
                     s.search.update(cx, |field, cx| field.clear(cx));
                     cx.notify()
@@ -1443,7 +1511,7 @@ impl Studio {
                                 },
                             )))
                         })
-                        .child(button(("remove", i), "삭제", false).on_click(cx.listener(
+                        .child(button(("remove", i), t("삭제", "Remove"), false).on_click(cx.listener(
                             move |s, _, _, cx| {
                                 s.settings.loras.remove(i);
                                 for n in i..s.settings.loras.len() {
@@ -1457,7 +1525,10 @@ impl Studio {
                 ),
             );
         }
-        col.child(label("VRAM (GiB)  ·  음수는 여유 공간, 0은 자동"))
+        col.child(label(t(
+            "VRAM (GiB)  ·  음수는 여유 공간, 0은 자동",
+            "VRAM (GiB)  ·  negative = free space, 0 = auto",
+        )))
             .child(
                 row()
                     .child(button("sage", "Sage 3 · FP4", self.settings.sage).on_click(
@@ -1467,7 +1538,12 @@ impl Studio {
                         }),
                     ))
                     .child(
-                        button("batched", "CFG 병렬", self.settings.batched_cfg).on_click(
+                        button(
+                            "batched",
+                            t("CFG 병렬", "Batched CFG"),
+                            self.settings.batched_cfg,
+                        )
+                        .on_click(
                             cx.listener(|s, _, _, cx| {
                                 s.settings.batched_cfg ^= true;
                                 cx.notify()
@@ -1479,7 +1555,12 @@ impl Studio {
                 row()
                     .child(div().flex_1().child(self.fields["vram"].clone()))
                     .child(
-                        button("tile", "VAE 타일링", self.settings.tile).on_click(cx.listener(
+                        button(
+                            "tile",
+                            t("VAE 타일링", "VAE tiling"),
+                            self.settings.tile,
+                        )
+                        .on_click(cx.listener(
                             |s, _, _, cx| {
                                 s.settings.tile ^= true;
                                 cx.notify()
@@ -1490,10 +1571,19 @@ impl Studio {
             .child(
                 row()
                     .child(
-                        button("save", "모델 설정 저장", false).on_click(cx.listener(
+                        button(
+                            "save",
+                            t("모델 설정 저장", "Save model settings"),
+                            false,
+                        )
+                        .on_click(cx.listener(
                             |s, _, _, cx| {
                                 match s.read(cx).and_then(|settings| {
-                                    let model = s.cat.models.get(s.current).context("모델 없음")?;
+                                    let model = s
+                                        .cat
+                                        .models
+                                        .get(s.current)
+                                        .context(t("모델 없음", "No model"))?;
                                     settings.validate(model)?;
                                     let mut updated = s.cfg.clone();
                                     updated.presets.insert(model.id.clone(), settings);
@@ -1503,7 +1593,7 @@ impl Studio {
                                 }) {
                                     Ok(()) => {
                                         s.error = false;
-                                        s.status = "설정을 저장했습니다".into()
+                                        s.status = t("설정을 저장했습니다", "Settings saved").into()
                                     }
                                     Err(e) => s.fail(e),
                                 }
@@ -1511,7 +1601,12 @@ impl Studio {
                             },
                         )),
                     )
-                    .child(button("reset", "기본값 복원", false).on_click(cx.listener(
+                    .child(button(
+                        "reset",
+                        t("기본값 복원", "Reset to defaults"),
+                        false,
+                    )
+                    .on_click(cx.listener(
                         |s, _, _, cx| {
                             if let Some(m) = s.cat.models.get(s.current) {
                                 let mut updated = s.cfg.clone();
@@ -1521,7 +1616,8 @@ impl Studio {
                                         s.cfg = updated;
                                         s.load(m.defaults(), cx);
                                         s.error = false;
-                                        s.status = "기본값을 복원했습니다".into();
+                                        s.status =
+                                            t("기본값을 복원했습니다", "Restored defaults").into();
                                     }
                                     Err(e) => s.fail(e),
                                 }
@@ -1546,19 +1642,33 @@ impl Studio {
                         div()
                             .text_size(px(18.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("MCP 설정"),
+                            .child(t("MCP 설정", "MCP Settings")),
                     )
                     .child(
                         row()
-                            .child(button("mcp-copy", "JSON 복사", false).on_click(
+                            .child(button(
+                                "mcp-copy",
+                                t("JSON 복사", "Copy JSON"),
+                                false,
+                            )
+                            .on_click(
                                 cx.listener(move |s, _, _, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
                                     s.error = false;
-                                    s.status = "MCP 설정 JSON을 클립보드에 복사했습니다".into();
+                                    s.status = t(
+                                        "MCP 설정 JSON을 클립보드에 복사했습니다",
+                                        "Copied MCP settings JSON to clipboard",
+                                    )
+                                    .into();
                                     cx.notify()
                                 }),
                             ))
-                            .child(button("mcp-close", "닫기", false).on_click(cx.listener(
+                            .child(button(
+                                "mcp-close",
+                                t("닫기", "Close"),
+                                false,
+                            )
+                            .on_click(cx.listener(
                                 |s, _, _, cx| {
                                     s.mcp_open = false;
                                     cx.notify()
@@ -1567,8 +1677,9 @@ impl Studio {
                     ),
             )
             .child(label(
-                "MCP 클라이언트의 stdio 서버 설정에 붙여넣습니다. iw.exe는 이 실행 파일과 같은 폴더에 있어야 합니다.",
-            ))
+                t("MCP 클라이언트의 stdio 서버 설정에 붙여넣습니다. iw.exe는 이 실행 파일과 같은 폴더에 있어야 합니다.",
+                "Paste into your MCP client's stdio server settings. iw.exe must sit in the same folder as this executable.",
+            )))
             .child(
                 div()
                     .id("mcp-json")
@@ -1583,6 +1694,70 @@ impl Studio {
                     .font_family("Consolas")
                     .text_size(px(12.))
                     .child(config),
+            )
+    }
+    fn about_overlay(&self, cx: &mut Context<Self>) -> Div {
+        const REPO: &str = "https://github.com/kirinonakar/ImageWorker";
+        div()
+            .absolute()
+            .inset_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x000000aa))
+            .occlude()
+            .child(
+                column()
+                    .w(px(360.))
+                    .items_center()
+                    .gap(px(14.))
+                    .p(px(26.))
+                    .rounded(px(14.))
+                    .bg(rgb(PANEL))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .child(match self.icon.clone() {
+                        Some(icon) => img(icon)
+                            .size(px(72.))
+                            .rounded(px(14.))
+                            .object_fit(ObjectFit::Contain)
+                            .into_any_element(),
+                        None => div()
+                            .bg(rgb(ACCENT))
+                            .text_color(rgb(BG))
+                            .rounded(px(14.))
+                            .px(px(18.))
+                            .py(px(12.))
+                            .text_size(px(28.))
+                            .font_weight(FontWeight::BOLD)
+                            .child("IW")
+                            .into_any_element(),
+                    })
+                    .child(
+                        div()
+                            .text_size(px(20.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("ImageWorker"),
+                    )
+                    .child(
+                        div()
+                            .id("about-github")
+                            .cursor_pointer()
+                            .text_size(px(13.))
+                            .text_color(rgb(ACCENT))
+                            .hover(|s| s.text_color(rgb(0x86c1ff)))
+                            .child("github.com/kirinonakar/ImageWorker")
+                            .on_click(cx.listener(|_, _, _, cx| cx.open_url(REPO))),
+                    )
+                    .child(
+                        button("about-close", t("닫기", "Close"), false)
+                            .w_full()
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.about_open = false;
+                                cx.notify()
+                            })),
+                    ),
             )
     }
     fn preview(&self, window: &Window, cx: &mut Context<Self>) -> Div {
@@ -1635,12 +1810,17 @@ impl Studio {
                                     .child("✦"),
                             ),
                     )
-                    .child(div().text_size(px(19.)).child("새 이미지 만들기"))
-                    .child(label(
-                        "아래에 프롬프트를 입력하거나 편집할 이미지를 열어 주세요.",
-                    ))
                     .child(
-                        button("open-center", "이미지 열기", false)
+                        div()
+                            .text_size(px(19.))
+                            .child(t("새 이미지 만들기", "Create a new image")),
+                    )
+                    .child(label(t(
+                        "아래에 프롬프트를 입력하거나 편집할 이미지를 열어 주세요.",
+                        "Type a prompt below or open an image to edit.",
+                    )))
+                    .child(
+                        button("open-center", t("이미지 열기", "Open image"), false)
                             .on_click(cx.listener(|s, _, _, cx| s.open(false, cx))),
                     ),
             );
@@ -1658,11 +1838,12 @@ impl Studio {
                     )
                 })
                 .child(
-                    button("play", "▶  동영상 열기", false).on_click(move |_, _, _| {
-                        let _ = std::process::Command::new("explorer.exe")
-                            .arg(&open_path)
-                            .spawn();
-                    }),
+                    button("play", t("▶  동영상 열기", "▶  Open video"), false)
+                        .on_click(move |_, _, _| {
+                            let _ = std::process::Command::new("explorer.exe")
+                                .arg(&open_path)
+                                .spawn();
+                        }),
                 )
                 .child(label(path.display().to_string()).truncate());
         }
@@ -1726,11 +1907,11 @@ impl Studio {
             .unwrap_or_default();
         ensure!(
             matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp"),
-            "이미지 파일이 아닙니다 {}",
-            path.display()
+            "{}",
+            tr!("이미지 파일이 아닙니다 {}", "Not an image file {}", path.display())
         );
         if mask {
-            self.status = size_status("마스크  ·  ", &path);
+            self.status = size_status(t("마스크  ·  ", "Mask  ·  "), &path);
             self.mask = Some(path);
             self.region = None;
             self.source = true;
@@ -1771,7 +1952,7 @@ impl Studio {
                     Pick::Root => {
                         s.scan(Some(path));
                         s.error = false;
-                        s.status = "모델 목록을 읽는 중…".into();
+                        s.status = t("모델 목록을 읽는 중…", "Reading model list…").into();
                     }
                     Pick::Output => {
                         let mut updated = s.cfg.clone();
@@ -1780,7 +1961,11 @@ impl Studio {
                             Ok(()) => {
                                 s.cfg = updated;
                                 s.error = false;
-                                s.status = format!("출력 폴더  ·  {}", path.display());
+                                s.status = tr!(
+                                    "출력 폴더  ·  {}",
+                                    "Output folder  ·  {}",
+                                    path.display()
+                                );
                             }
                             Err(e) => s.fail(e),
                         }
@@ -1852,7 +2037,15 @@ impl Render for Studio {
             .justify_between()
             .child(
                 row()
+                    .id("about-open")
                     .gap(px(11.))
+                    .cursor_pointer()
+                    .rounded(px(8.))
+                    .hover(|s| s.opacity(0.85))
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.about_open = true;
+                        cx.notify()
+                    }))
                     .child(match self.icon.clone() {
                         Some(icon) => img(icon)
                             .size(px(30.))
@@ -1878,34 +2071,55 @@ impl Render for Studio {
             )
             .child(
                 row()
+                    .child(
+                        button("lang", t("EN", "한글"), false)
+                            .h(px(28.))
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                let en = !english();
+                                ENGLISH.store(en, Ordering::Relaxed);
+                                s.cfg.lang = Some(if en { "en" } else { "ko" }.into());
+                                // Loaded 이전에 저장하면 기본 설정으로 덮어쓰므로 막는다.
+                                if !s.cat.models.is_empty()
+                                    && let Err(e) = s.cfg.save()
+                                {
+                                    s.fail(e)
+                                }
+                                cx.notify()
+                            })),
+                    )
                     .child(div().w(px(1.)).h(px(22.)).bg(rgb(BORDER)))
                     .child(monitor)
                     .child(
                         label(if self.busy {
-                            "●  생성 중"
+                            t("●  생성 중", "●  Generating")
                         } else if self.warm {
-                            "●  모델 유지 중"
+                            t("●  모델 유지 중", "●  Model kept warm")
                         } else {
-                            "○  대기 중"
+                            t("○  대기 중", "○  Idle")
                         })
                         .text_color(rgb(ACCENT)),
                     )
-                    .child(button("clear", "메모리 정리", false).on_click(cx.listener(
-                        |s, _, _, cx| {
-                            if s.busy {
-                                s.status = "현재 작업이 끝나면 메모리를 정리합니다".into()
-                            }
-                            let _ = s.commands.send(Command::Clear);
-                            cx.notify()
-                        },
-                    )))
-                    .child(button("root", "모델 폴더", false).on_click(cx.listener(
-                        |s, _, _, cx| s.pick(Pick::Root, cx),
-                    )))
                     .child(
-                        button("out-pick", "출력 폴더", false).on_click(cx.listener(
-                            |s, _, _, cx| s.pick(Pick::Output, cx),
-                        )),
+                        button("clear", t("메모리 정리", "Clear memory"), false)
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                if s.busy {
+                                    s.status = t(
+                                        "현재 작업이 끝나면 메모리를 정리합니다",
+                                        "Will clear memory after the current job finishes",
+                                    )
+                                    .into()
+                                }
+                                let _ = s.commands.send(Command::Clear);
+                                cx.notify()
+                            })),
+                    )
+                    .child(button("root", t("모델 폴더", "Model folder"), false).on_click(
+                        cx.listener(|s, _, _, cx| s.pick(Pick::Root, cx)),
+                    ))
+                    .child(
+                        button("out-pick", t("출력 폴더", "Output folder"), false).on_click(
+                            cx.listener(|s, _, _, cx| s.pick(Pick::Output, cx)),
+                        ),
                     )
                     .child(button("out", "↗", false).on_click(cx.listener(|s, _, _, _| {
                             let path = s.cfg.output_dir();
@@ -1916,11 +2130,11 @@ impl Render for Studio {
         let toolbar = row()
             .flex_none()
             .child(
-                button("open", "＋ 이미지 열기", false)
+                button("open", t("＋ 이미지 열기", "＋ Open image"), false)
                     .on_click(cx.listener(|s, _, _, cx| s.open(false, cx))),
             )
             .child(
-                button("mcp", "MCP 설정", self.mcp_open).on_click(cx.listener(
+                button("mcp", t("MCP 설정", "MCP Settings"), self.mcp_open).on_click(cx.listener(
                     |s, _, _, cx| {
                         s.mcp_open ^= true;
                         cx.notify()
@@ -1929,47 +2143,55 @@ impl Render for Studio {
             )
             .when(self.input.is_some(), |r| {
                 r.child(
-                    button("close", "입력 제거", false).on_click(cx.listener(|s, _, _, cx| {
-                        s.input(None, cx);
-                        cx.notify()
-                    })),
+                    button("close", t("입력 제거", "Remove input"), false).on_click(
+                        cx.listener(|s, _, _, cx| {
+                            s.input(None, cx);
+                            cx.notify()
+                        }),
+                    ),
                 )
                 .child(
-                    button("src", "원본", self.source).on_click(cx.listener(|s, _, _, cx| {
-                        s.source = true;
-                        cx.notify()
-                    })),
+                    button("src", t("원본", "Source"), self.source)
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.source = true;
+                            cx.notify()
+                        })),
                 )
             })
             .when(self.result.is_some(), |r| {
-                r.child(button("result", "결과", !self.source).on_click(cx.listener(
-                    |s, _, _, cx| {
-                        s.source = false;
-                        cx.notify()
-                    },
-                )))
+                r.child(
+                    button("result", t("결과", "Result"), !self.source).on_click(
+                        cx.listener(|s, _, _, cx| {
+                            s.source = false;
+                            cx.notify()
+                        }),
+                    ),
+                )
             })
             .when(self.source && !video, |r| {
                 r.child(
-                    button("mask", "마스크 열기", self.mask.is_some())
+                    button("mask", t("마스크 열기", "Open mask"), self.mask.is_some())
                         .on_click(cx.listener(|s, _, _, cx| s.open(true, cx))),
                 )
                 .when(self.region.is_some() || self.mask.is_some(), |r| {
                     r.child(
-                        button("reset-mask", "선택 해제", false).on_click(cx.listener(
-                            |s, _, _, cx| {
-                                s.mask = None;
-                                s.region = None;
-                                cx.notify()
-                            },
-                        )),
+                        button(
+                            "reset-mask",
+                            t("선택 해제", "Clear selection"),
+                            false,
+                        )
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.mask = None;
+                            s.region = None;
+                            cx.notify()
+                        })),
                     )
                 })
             })
             .when(self.input.is_some() && !video, |r| {
                 let scale_field = self.fields.get("upscale_scale").cloned();
                 let model = if self.settings.upscale.is_empty() {
-                    String::from("업스케일 모델")
+                    String::from(t("업스케일 모델", "Upscale model"))
                 } else {
                     self.settings
                         .upscale
@@ -1989,10 +2211,10 @@ impl Render for Studio {
                     )),
                 )
                 .when_some(scale_field, |r, f| {
-                    r.child(label("배율")).child(div().w(px(56.)).child(f))
+                    r.child(label(t("배율", "Scale"))).child(div().w(px(56.)).child(f))
                 })
                 .child(
-                    button("upscale-run", "업스케일", !self.settings.upscale.is_empty())
+                    button("upscale-run", t("업스케일", "Upscale"), !self.settings.upscale.is_empty())
                         .on_click(cx.listener(|s, _, _, cx| {
                             if let Err(e) = s.upscale(cx) {
                                 s.fail(e)
@@ -2004,9 +2226,9 @@ impl Render for Studio {
         let note = if self.mcp_open {
             String::new()
         } else if let Some(m) = &self.mask {
-            format!("마스크  ·  {}", m.display())
+            tr!("마스크  ·  {}", "Mask  ·  {}", m.display())
         } else if self.region.is_some() {
-            "선택한 영역만 편집합니다".into()
+            t("선택한 영역만 편집합니다", "Editing the selected region only").into()
         } else if let Some(p) = &self.input {
             format!(
                 "{}    {}",
@@ -2014,7 +2236,10 @@ impl Render for Studio {
                 if video {
                     ""
                 } else {
-                    "·   원본에서 드래그해 영역 선택"
+                    t(
+                        "·   원본에서 드래그해 영역 선택",
+                        "·   Drag on the source to select a region",
+                    )
                 }
             )
         } else {
@@ -2040,7 +2265,7 @@ impl Render for Studio {
                         cx.notify()
                     }))
             }))
-            .child(label("클릭해서 편집"));
+            .child(label(t("클릭해서 편집", "Click to edit")));
         let footer = column()
             .flex_none()
             .p(px(14.))
@@ -2051,7 +2276,10 @@ impl Render for Studio {
                     .justify_between()
                     .child(
                         row()
-                            .child(label("프롬프트   ·   Ctrl + Enter"))
+                            .child(label(t(
+                                "프롬프트   ·   Ctrl + Enter",
+                                "Prompt   ·   Ctrl + Enter",
+                            )))
                             .child(
                                 button(
                                     "enhance",
@@ -2070,7 +2298,7 @@ impl Render for Studio {
                                 })),
                             ),
                     )
-                    .child(row().child(label("연속 생성")).children(
+                    .child(row().child(label(t("연속 생성", "Batch count"))).children(
                         [1u32, 2, 4, 8].into_iter().map(|n| {
                             button(("count", n as usize), n.to_string(), self.count == n)
                                 .h(px(24.))
@@ -2082,11 +2310,11 @@ impl Render for Studio {
                     ))
                     .child(
                         label(if video {
-                            "동영상"
+                            t("동영상", "Video")
                         } else if self.input.is_some() {
-                            "이미지 편집"
+                            t("이미지 편집", "Image edit")
                         } else {
-                            "이미지 생성"
+                            t("이미지 생성", "Image generation")
                         })
                         .text_color(rgb(ACCENT)),
                     ),
@@ -2099,20 +2327,20 @@ impl Render for Studio {
                             .flex_1()
                             .min_w_0()
                             .child(self.prompt.clone())
-                            .child(label("제외할 내용"))
+                            .child(label(t("제외할 내용", "Negative prompt")))
                             .child(self.negative.clone()),
                     )
                     .child(
                         button(
                             "generate",
                             if self.busy {
-                                "중지"
+                                t("중지", "Stop")
                             } else if video {
-                                "동영상 생성"
+                                t("동영상 생성", "Generate video")
                             } else if self.input.is_some() {
-                                "편집 실행"
+                                t("편집 실행", "Apply edit")
                             } else {
-                                "✦   생성"
+                                t("✦   생성", "✦   Generate")
                             },
                             true,
                         )
@@ -2122,7 +2350,7 @@ impl Render for Studio {
                         .on_click(cx.listener(|s, _, _, cx| {
                             if s.busy {
                                 s.cancel.store(true, Ordering::Relaxed);
-                                s.status = "취소 요청 중…".into()
+                                s.status = t("취소 요청 중…", "Cancelling…").into()
                             } else if let Err(e) = s.run(cx) {
                                 s.fail(e)
                             }
@@ -2130,9 +2358,15 @@ impl Render for Studio {
                         })),
                     ),
             );
+        let about = if self.about_open {
+            Some(self.about_overlay(cx))
+        } else {
+            None
+        };
         column()
             .gap_0()
             .size_full()
+            .relative()
             .font_family(FONT)
             .text_size(px(14.))
             .bg(rgb(BG))
@@ -2249,6 +2483,7 @@ impl Render for Studio {
                             ),
                     ),
             )
+            .when_some(about, |d, overlay| d.child(overlay))
     }
 }
 fn main() {
@@ -2257,6 +2492,9 @@ fn main() {
         let width = display.map_or(1280., |s| (f32::from(s.width) * 0.88).clamp(980., 1460.));
         let height = display.map_or(860., |s| (f32::from(s.height) * 0.88).clamp(650., 1020.));
         let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
+        // 저장된 언어를 창 생성 전에 적용해 첫 프레임부터 올바른 언어로 그린다.
+        let saved = Config::read().ok().and_then(|c| c.lang);
+        apply_language(saved.as_deref());
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit()
