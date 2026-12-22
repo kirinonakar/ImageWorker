@@ -53,7 +53,12 @@ pub fn file_stamp() -> String {
 }
 /// 같은 이름의 파일이 이미 있으면 뒤에 `_01`, `_02` … 를 붙여 빈 경로를 찾는다.
 pub fn unique_path(path: PathBuf) -> PathBuf {
-    if !path.exists() {
+    unique_path_avoiding(path, &[])
+}
+/// 아직 파일이 없어도 다른 작업이 쓰기로 한 `taken` 경로까지 피해 빈 경로를 찾는다.
+pub fn unique_path_avoiding(path: PathBuf, taken: &[PathBuf]) -> PathBuf {
+    let free = |p: &Path| !p.exists() && !taken.iter().any(|t| t == p);
+    if free(&path) {
         return path;
     }
     let stem = path
@@ -66,9 +71,20 @@ pub fn unique_path(path: PathBuf) -> PathBuf {
         .map(|x| format!(".{}", x.to_string_lossy()))
         .unwrap_or_default();
     let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+    // 이미 붙은 `_01` 번호는 떼고 다시 매겨 `_01_01` 같은 이름이 생기지 않게 한다.
+    let base = match stem.rsplit_once('_') {
+        Some((head, tail))
+            if !tail.is_empty()
+                && tail.len() <= 3
+                && tail.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            head.to_string()
+        }
+        _ => stem,
+    };
     (1u32..)
-        .map(|i| dir.join(format!("{stem}_{i:02}{ext}")))
-        .find(|p| !p.exists())
+        .map(|i| dir.join(format!("{base}_{i:02}{ext}")))
+        .find(|p| free(p))
         .unwrap()
 }
 /// Rule-based positive prompt expansion.

@@ -8,7 +8,7 @@ use imageworker::{session::Session, *};
 use serde_json::{Value, json};
 use std::{
     cell::Cell,
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     path::PathBuf,
     rc::Rc,
     sync::{
@@ -337,6 +337,7 @@ struct Studio {
     area: Rc<Cell<(f32, f32)>>,
     status: String,
     busy: bool,
+    queue: VecDeque<Job>,
     count: u32,
     warm: bool,
     error: bool,
@@ -518,6 +519,7 @@ impl Studio {
             area: Default::default(),
             status: t("모델 목록을 읽는 중…", "Reading model list…").into(),
             busy: false,
+            queue: VecDeque::new(),
             count: 1,
             warm: false,
             error: false,
@@ -698,6 +700,12 @@ impl Studio {
                     }
                     Err(e) => self.fail(e),
                 }
+                if last && !self.queue.is_empty() {
+                    let jobs: Vec<Job> = self.queue.drain(..).collect();
+                    if let Err(e) = self.dispatch(jobs) {
+                        self.fail(e)
+                    }
+                }
             }
             Event::Upscaled(result) => {
                 self.busy = false;
@@ -865,7 +873,8 @@ impl Studio {
         }
         self.start(cx)
     }
-    fn start(&mut self, cx: &mut Context<Self>) -> Result<()> {
+    /// 현재 설정으로 실행할 작업 묶음을 만든다.
+    fn jobs(&mut self, cx: &mut Context<Self>) -> Result<Vec<Job>> {
         let mut s = self.read(cx)?;
         // 업스케일은 편집 모드 툴바에서 독립 실행한다.
         s.upscale.clear();
@@ -903,7 +912,6 @@ impl Studio {
             output_dir: None,
         };
         let job = req.job(&self.cat, &self.cfg)?;
-        self.cancel.store(false, Ordering::Relaxed);
         let mut jobs = vec![];
         for i in 0..self.count {
             let mut next = job.clone();
@@ -922,6 +930,26 @@ impl Studio {
             }
             jobs.push(next);
         }
+        Ok(jobs)
+    }
+    /// 실행 중일 때 현재 설정을 예약 큐에 넣는다.
+    fn enqueue(&mut self, cx: &mut Context<Self>) -> Result<()> {
+        let jobs = self.jobs(cx)?;
+        let queued = jobs.len();
+        self.queue.extend(jobs);
+        self.status = tr!("예약 {}개", "{} queued", queued);
+        Ok(())
+    }
+    /// 작업 묶음을 워커로 보내 실행을 시작한다.
+    fn dispatch(&mut self, mut jobs: Vec<Job>) -> Result<()> {
+        // 예약해 둔 작업은 실행 시점에 다른 작업이 같은 이름을 이미 썼을 수 있으므로
+        // 빈 이름(`_01`, `_02` …)으로 다시 맞춘 뒤 보낸다.
+        let mut taken: Vec<PathBuf> = vec![];
+        for job in &mut jobs {
+            job.output = unique_path_avoiding(job.output.clone(), &taken);
+            taken.push(job.output.clone());
+        }
+        self.cancel.store(false, Ordering::Relaxed);
         self.commands.send(Command::Render(jobs))?;
         self.busy = true;
         self.error = false;
@@ -929,6 +957,10 @@ impl Studio {
         self.progress = None;
         self.status = t("CUDA 준비 중…", "Preparing CUDA…").into();
         Ok(())
+    }
+    fn start(&mut self, cx: &mut Context<Self>) -> Result<()> {
+        let jobs = self.jobs(cx)?;
+        self.dispatch(jobs)
     }
     /// 편집 모드 툴바에서 현재 이미지를 독립적으로 업스케일한다.
     fn upscale(&mut self, cx: &mut Context<Self>) -> Result<()> {
@@ -2498,11 +2530,19 @@ impl Render for Studio {
                     .child(monitor)
                     .child(
                         label(if self.busy {
-                            t("●  생성 중", "●  Generating")
+                            if self.queue.is_empty() {
+                                t("●  생성 중", "●  Generating").to_string()
+                            } else {
+                                tr!(
+                                    "●  생성 중 · 예약 {}",
+                                    "●  Generating · {} queued",
+                                    self.queue.len()
+                                )
+                            }
                         } else if self.warm {
-                            t("●  모델 유지 중", "●  Model kept warm")
+                            t("●  모델 유지 중", "●  Model kept warm").to_string()
                         } else {
-                            t("○  대기 중", "○  Idle")
+                            t("○  대기 중", "○  Idle").to_string()
                         })
                         .text_color(rgb(ACCENT)),
                     )
@@ -2748,33 +2788,89 @@ impl Render for Studio {
                             .child(label(t("제외할 내용", "Negative prompt")))
                             .child(self.negative.clone()),
                     )
-                    .child(
-                        button(
-                            "generate",
-                            if self.busy {
-                                t("중지", "Stop")
-                            } else if video {
-                                t("동영상 생성", "Generate video")
-                            } else if self.input.is_some() {
-                                t("편집 실행", "Apply edit")
-                            } else {
-                                t("✦   생성", "✦   Generate")
-                            },
-                            true,
+                    .child(if self.busy {
+                        let queued = self.queue.len();
+                        column()
+                            .w(px(124.))
+                            .h(px(88.))
+                            .gap(px(6.))
+                            .child(
+                                button(
+                                    "queue",
+                                    if queued > 0 {
+                                        tr!("＋ 예약  {}", "＋ Queue  {}", queued)
+                                    } else {
+                                        t("＋ 예약", "＋ Queue").to_string()
+                                    },
+                                    true,
+                                )
+                                .w_full()
+                                .h(px(41.))
+                                .font_weight(FontWeight::BOLD)
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    if let Err(e) = s.enqueue(cx) {
+                                        s.fail(e)
+                                    }
+                                    cx.notify()
+                                })),
+                            )
+                            .child(
+                                row()
+                                    .w_full()
+                                    .flex_1()
+                                    .gap(px(6.))
+                                    .child(
+                                        button("generate", t("중지", "Stop"), false)
+                                            .flex_1()
+                                            .h_full()
+                                            .px(px(2.))
+                                            .on_click(cx.listener(|s, _, _, cx| {
+                                                s.cancel.store(true, Ordering::Relaxed);
+                                                s.status =
+                                                    t("취소 요청 중…", "Cancelling…").into();
+                                                cx.notify()
+                                            })),
+                                    )
+                                    .child(
+                                        button("stop-all", t("전체 중지", "Stop all"), false)
+                                            .flex_1()
+                                            .h_full()
+                                            .px(px(2.))
+                                            .text_size(px(11.))
+                                            .on_click(cx.listener(|s, _, _, cx| {
+                                                s.queue.clear();
+                                                s.cancel.store(true, Ordering::Relaxed);
+                                                s.status =
+                                                    t("전체 취소 요청 중…", "Cancelling all…")
+                                                        .into();
+                                                cx.notify()
+                                            })),
+                                    ),
+                            )
+                    } else {
+                        div().w(px(124.)).h(px(88.)).child(
+                            button(
+                                "generate",
+                                if video {
+                                    t("동영상 생성", "Generate video")
+                                } else if self.input.is_some() {
+                                    t("편집 실행", "Apply edit")
+                                } else {
+                                    t("✦   생성", "✦   Generate")
+                                },
+                                true,
+                            )
+                            .w_full()
+                            .h_full()
+                            .font_weight(FontWeight::BOLD)
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                if let Err(e) = s.run(cx) {
+                                    s.fail(e)
+                                }
+                                cx.notify()
+                            })),
                         )
-                        .w(px(124.))
-                        .h(px(88.))
-                        .font_weight(FontWeight::BOLD)
-                        .on_click(cx.listener(|s, _, _, cx| {
-                            if s.busy {
-                                s.cancel.store(true, Ordering::Relaxed);
-                                s.status = t("취소 요청 중…", "Cancelling…").into()
-                            } else if let Err(e) = s.run(cx) {
-                                s.fail(e)
-                            }
-                            cx.notify()
-                        })),
-                    ),
+                    }),
             );
         let about = if self.about_open {
             Some(self.about_overlay(cx))
