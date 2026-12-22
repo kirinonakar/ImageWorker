@@ -307,6 +307,209 @@ enum Pick {
     Output,
     Cuda,
 }
+/// 브러시 크기 범위(이미지 짧은 변 대비 비율). 슬라이더는 로그 스케일이다.
+const BRUSH_MIN: f32 = 0.004;
+const BRUSH_MAX: f32 = 0.25;
+fn brush_fraction(size: f32) -> f32 {
+    (size.clamp(BRUSH_MIN, BRUSH_MAX) / BRUSH_MIN).ln() / (BRUSH_MAX / BRUSH_MIN).ln()
+}
+fn brush_from_fraction(f: f32) -> f32 {
+    BRUSH_MIN * (BRUSH_MAX / BRUSH_MIN).powf(f.clamp(0., 1.))
+}
+/// RGB 버퍼를 GPUI가 그리는 BGRA 프레임으로 바꾼다.
+fn render_rgb(image: &image::RgbImage) -> Arc<RenderImage> {
+    let (w, h) = image.dimensions();
+    let mut rgba = image::RgbaImage::new(w, h);
+    for (dst, src) in rgba.pixels_mut().zip(image.pixels()) {
+        dst.0 = [src[2], src[1], src[0], 255];
+    }
+    Arc::new(RenderImage::new(vec![image::Frame::new(rgba)]))
+}
+/// 브러시 크기·불투명도 슬라이더. 확대 슬라이더와 같은 모양이다.
+fn brush_slider(
+    id: &'static str,
+    fraction: f32,
+    track: Rc<Cell<Bounds<Pixels>>>,
+    which: u8,
+    cx: &mut Context<Studio>,
+) -> Stateful<Div> {
+    let f = fraction.clamp(0., 1.);
+    div()
+        .id(id)
+        .relative()
+        .flex_none()
+        .w(px(110.))
+        .h(px(22.))
+        .cursor_pointer()
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .top(px(9.))
+                .h(px(4.))
+                .rounded(px(2.))
+                .bg(rgb(0x293240)),
+        )
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .top(px(9.))
+                .h(px(4.))
+                .w(relative(f))
+                .rounded(px(2.))
+                .bg(rgb(ACCENT)),
+        )
+        .child(
+            div()
+                .absolute()
+                .left(relative(f))
+                .top(px(4.))
+                .ml(px(-6.))
+                .size(px(12.))
+                .rounded(px(6.))
+                .bg(rgb(TEXT)),
+        )
+        .child(
+            canvas(move |b, _, _| track.set(b), |_, _, _, _| {})
+                .absolute()
+                .inset_0()
+                .size_full(),
+        )
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |s, e: &MouseDownEvent, _, cx| {
+                s.brush_slider = Some(which);
+                s.brush_slide(which, e.position);
+                cx.notify()
+            }),
+        )
+}
+/// 브러시 한 획. 실행 취소 때 남은 획을 처음부터 다시 그린다.
+struct Stroke {
+    points: Vec<(f32, f32)>,
+    radius: f32,
+    opacity: f32,
+}
+/// 결과 위를 문질러 원본을 되살리는 브러시 상태.
+struct BrushState {
+    base: image::RgbImage,
+    original: image::RgbImage,
+    /// 누적 복원 정도(0~255).
+    mask: Vec<u8>,
+    /// 그리는 중인 획의 자국(0~255).
+    coverage: Vec<u8>,
+    view: image::RgbImage,
+    frame: Arc<RenderImage>,
+    strokes: Vec<Stroke>,
+    current: Option<Stroke>,
+    shown: Instant,
+}
+impl BrushState {
+    fn new(base: image::RgbImage, original: image::RgbImage) -> Self {
+        let view = base.clone();
+        let frame = render_rgb(&view);
+        let len = (base.width() * base.height()) as usize;
+        Self {
+            base,
+            original,
+            mask: vec![0; len],
+            coverage: vec![0; len],
+            view,
+            frame,
+            strokes: vec![],
+            current: None,
+            shown: Instant::now(),
+        }
+    }
+    fn size(&self) -> (f32, f32) {
+        (self.base.width() as f32, self.base.height() as f32)
+    }
+    /// 새 획을 시작한다. 이전 획의 자국 버퍼를 비우고 첫 점을 찍는다.
+    fn begin(&mut self, point: (f32, f32), radius: f32, opacity: f32) {
+        self.coverage.fill(0);
+        self.current = Some(Stroke {
+            points: vec![point],
+            radius,
+            opacity,
+        });
+        let (w, h) = (self.base.width(), self.base.height());
+        media::brush_stamp(&mut self.coverage, w, h, point.0, point.1, radius);
+        self.refresh(true);
+    }
+    /// 끌고 있는 동안 이전 점과 이어 자국을 남긴다. 미리보기는 40ms 간격으로만 갱신한다.
+    fn extend(&mut self, point: (f32, f32)) {
+        let (last, radius) = match &mut self.current {
+            Some(stroke) => match stroke.points.last().copied() {
+                Some(last) if last != point => {
+                    stroke.points.push(point);
+                    (last, stroke.radius)
+                }
+                _ => return,
+            },
+            None => return,
+        };
+        let (w, h) = (self.base.width(), self.base.height());
+        media::brush_segment(&mut self.coverage, w, h, last, point, radius);
+        self.refresh(false);
+    }
+    /// 획을 끝내 복원 정도에 합친다.
+    fn end(&mut self) {
+        let Some(stroke) = self.current.take() else {
+            return;
+        };
+        media::restore_fold(&mut self.mask, &self.coverage, stroke.opacity);
+        self.strokes.push(stroke);
+        self.coverage.fill(0);
+        self.refresh(true);
+    }
+    /// 마지막 획을 취소하고 남은 획을 처음부터 다시 그린다.
+    fn undo(&mut self) -> bool {
+        if self.strokes.pop().is_none() {
+            return false;
+        }
+        self.replay();
+        true
+    }
+    fn replay(&mut self) {
+        let strokes = std::mem::take(&mut self.strokes);
+        let (w, h) = (self.base.width(), self.base.height());
+        self.mask.fill(0);
+        self.coverage.fill(0);
+        self.current = None;
+        for stroke in &strokes {
+            self.coverage.fill(0);
+            if let Some(&first) = stroke.points.first() {
+                media::brush_stamp(&mut self.coverage, w, h, first.0, first.1, stroke.radius);
+                for pair in stroke.points.windows(2) {
+                    media::brush_segment(&mut self.coverage, w, h, pair[0], pair[1], stroke.radius);
+                }
+            }
+            media::restore_fold(&mut self.mask, &self.coverage, stroke.opacity);
+        }
+        self.strokes = strokes;
+        self.coverage.fill(0);
+        self.refresh(true);
+    }
+    /// 지금까지의 복원 정도를 합성해 미리보기 프레임을 만든다.
+    fn refresh(&mut self, force: bool) {
+        if !force && self.shown.elapsed() < Duration::from_millis(40) {
+            return;
+        }
+        let opacity = self.current.as_ref().map_or(0., |s| s.opacity);
+        media::restore_composite(
+            &self.base,
+            &self.original,
+            &self.mask,
+            &self.coverage,
+            opacity,
+            &mut self.view,
+        );
+        self.frame = render_rgb(&self.view);
+        self.shown = Instant::now();
+    }
+}
 struct Studio {
     cfg: Config,
     cat: Catalog,
@@ -328,6 +531,15 @@ struct Studio {
     bounds: Rc<Cell<Bounds<Pixels>>>,
     start: Option<(f32, f32)>,
     region: Option<[f32; 4]>,
+    brush: Option<BrushState>,
+    brush_size: f32,
+    brush_opacity: f32,
+    brush_size_track: Rc<Cell<Bounds<Pixels>>>,
+    brush_opacity_track: Rc<Cell<Bounds<Pixels>>>,
+    /// 드래그 중인 브러시 슬라이더(0=크기, 1=불투명도).
+    brush_slider: Option<u8>,
+    /// 브러시 커서 원을 그릴 위치(이미지 영역 0~1).
+    brush_hover: Option<(f32, f32)>,
     zoom: f32,
     center: (f32, f32),
     pan: Option<(Point<Pixels>, (f32, f32))>,
@@ -512,6 +724,13 @@ impl Studio {
             bounds: Default::default(),
             start: None,
             region: None,
+            brush: None,
+            brush_size: 0.05,
+            brush_opacity: 1.,
+            brush_size_track: Default::default(),
+            brush_opacity_track: Default::default(),
+            brush_slider: None,
+            brush_hover: None,
             zoom: 1.,
             center: (0.5, 0.5),
             pan: None,
@@ -691,6 +910,7 @@ impl Studio {
                         self.poster = None;
                         self.source = false;
                         self.reset_view();
+                        self.brush = None;
                         if video {
                             let send = self.events.clone();
                             thread::spawn(move || {
@@ -733,6 +953,7 @@ impl Studio {
                         self.poster = None;
                         self.source = false;
                         self.reset_view();
+                        self.brush = None;
                         self.remember(path)
                     }
                     Err(e) => self.fail(e),
@@ -757,6 +978,7 @@ impl Studio {
         if self.cat.models[i].video() {
             self.region = None;
             self.mask = None;
+            self.brush = None;
         }
         self.page = Page::Controls;
         let m = &self.cat.models[i];
@@ -1133,6 +1355,127 @@ impl Studio {
             self.region = Some([a.min(x), b.min(y), (a - x).abs(), (b - y).abs()]);
         }
     }
+    /// 브러시 반지름(이미지 픽셀). 이미지 짧은 변에 비례해 확대나 크기와 무관하게 같은 부위를 칠한다.
+    fn brush_radius(&self) -> f32 {
+        let (w, h) = self
+            .brush
+            .as_ref()
+            .map_or((1, 1), |b| (b.base.width(), b.base.height()));
+        (self.brush_size * w.min(h) as f32).max(0.5)
+    }
+    /// 결과 위를 문질러 원본을 되살리는 브러시 모드를 켜고 끈다.
+    fn toggle_brush(&mut self) -> Result<()> {
+        if self.brush.is_some() {
+            self.brush = None;
+            self.brush_slider = None;
+            self.brush_hover = None;
+            return Ok(());
+        }
+        ensure!(
+            !self.video_result,
+            t("동영상에는 브러시를 쓸 수 없습니다", "Brush is unavailable for video")
+        );
+        let result = self
+            .result
+            .clone()
+            .context(t("편집한 결과가 없습니다", "No edited result"))?;
+        let input = self
+            .input
+            .clone()
+            .context(t("원본 이미지가 없습니다", "No source image"))?;
+        let base = image::open(&result)?.into_rgb8();
+        let mut original = image::open(&input)?.into_rgb8();
+        if original.dimensions() != base.dimensions() {
+            original = image::imageops::resize(
+                &original,
+                base.width(),
+                base.height(),
+                image::imageops::FilterType::Lanczos3,
+            );
+        }
+        self.brush = Some(BrushState::new(base, original));
+        self.source = false;
+        self.brush_hover = None;
+        Ok(())
+    }
+    fn brush_begin(&mut self, pos: Point<Pixels>) {
+        if self.source || !self.bounds.get().contains(&pos) {
+            return;
+        }
+        let (x, y) = self.point(pos);
+        let radius = self.brush_radius();
+        let opacity = self.brush_opacity;
+        if let Some(state) = &mut self.brush {
+            let (w, h) = state.size();
+            state.begin((x * w, y * h), radius, opacity);
+        }
+        self.pan = None;
+        self.start = None;
+        self.scroll_drag = None;
+    }
+    fn brush_move(&mut self, pos: Point<Pixels>) {
+        let (x, y) = self.point(pos);
+        if let Some(state) = &mut self.brush {
+            let (w, h) = state.size();
+            state.extend((x * w, y * h));
+        }
+    }
+    fn brush_end(&mut self) {
+        if let Some(state) = &mut self.brush {
+            state.end();
+        }
+    }
+    fn brush_undo(&mut self) {
+        if let Some(state) = &mut self.brush {
+            state.undo();
+        }
+    }
+    /// 슬라이더 위치로 브러시 크기(0)나 불투명도(1)를 정한다.
+    fn brush_slide(&mut self, which: u8, pos: Point<Pixels>) {
+        let track = if which == 0 {
+            self.brush_size_track.clone()
+        } else {
+            self.brush_opacity_track.clone()
+        };
+        let b = track.get();
+        let width = f32::from(b.size.width);
+        if width <= 0. {
+            return;
+        }
+        let f = ((pos.x - b.origin.x) / b.size.width).clamp(0., 1.);
+        if which == 0 {
+            self.brush_size = brush_from_fraction(f);
+        } else {
+            self.brush_opacity = f;
+        }
+    }
+    /// 브러시로 되살린 결과를 새 파일로 저장하고 그 파일을 새 기준으로 삼는다.
+    fn save_brush(&mut self) -> Result<()> {
+        let state = self
+            .brush
+            .as_mut()
+            .context(t("브러시를 먼저 켜세요", "Turn on the brush first"))?;
+        state.end();
+        state.refresh(true);
+        let format = match self.settings.format.as_str() {
+            "jpeg" | "webp" | "png" => self.settings.format.clone(),
+            _ => "png".into(),
+        };
+        let dir = self.cfg.output_dir();
+        std::fs::create_dir_all(&dir)?;
+        let path = unique_path(dir.join(format!("iw_{}-brush.{format}", file_stamp())));
+        media::save_image(&path, &format, state.view.clone())?;
+        let original = state.original.clone();
+        let view = state.view.clone();
+        self.result = Some(path.clone());
+        self.video_result = false;
+        self.poster = None;
+        self.source = false;
+        self.remember(path.clone());
+        self.brush = Some(BrushState::new(view, original));
+        self.status = t("브러시 결과를 저장했습니다", "Saved brushed result").into();
+        Ok(())
+    }
     fn apply_input_size(&mut self, cx: &mut Context<Self>) {
         if let Some(m) = self.cat.models.get(self.current)
             && !self.cfg.presets.contains_key(&m.id)
@@ -1169,6 +1512,7 @@ impl Studio {
         self.region = None;
         self.mask = None;
         self.start = None;
+        self.brush = None;
         self.reset_view();
     }
     fn pair(&self, a: (&str, &str), b: (&str, &str)) -> Div {
@@ -2108,8 +2452,8 @@ impl Studio {
         let (pw, ph) = (w.min(h * ratio), h.min(w / ratio));
         self.fit.set((pw, ph));
         let bounds = self.bounds.clone();
-        let region_mode =
-            self.source && !self.cat.models.get(self.current).is_some_and(Model::video);
+        let image_mode = !self.cat.models.get(self.current).is_some_and(Model::video);
+        let region_mode = self.source && image_mode;
         let zoom = self.zoom.clamp(MIN_ZOOM, MAX_ZOOM);
         let (sw, sh) = (pw * zoom, ph * zoom);
         let half_x = if sw > w && sw > 0. { w / 2. / sw } else { 0.5 };
@@ -2118,6 +2462,12 @@ impl Studio {
             self.center.0.clamp(half_x, 1. - half_x),
             self.center.1.clamp(half_y, 1. - half_y),
         );
+        // 브러시를 쓰는 동안에는 합성한 메모리 이미지를 보여 준다.
+        let brush = self
+            .brush
+            .as_ref()
+            .filter(|_| !self.source && !self.video_result)
+            .map(|b| b.frame.clone());
         let mut surface = div()
             .id("surface")
             .absolute()
@@ -2125,14 +2475,24 @@ impl Studio {
             .top(px(h / 2. - center.1 * sh))
             .w(px(sw))
             .h(px(sh))
-            .child(img(path.clone()).size_full().object_fit(ObjectFit::Fill))
+            .child(match brush.clone() {
+                Some(frame) => img(frame)
+                    .size_full()
+                    .object_fit(ObjectFit::Fill)
+                    .into_any_element(),
+                None => img(path.clone())
+                    .size_full()
+                    .object_fit(ObjectFit::Fill)
+                    .into_any_element(),
+            })
             .child(
                 canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {})
                     .absolute()
                     .inset_0()
                     .size_full(),
             );
-        if region_mode && let Some([x, y, a, b]) = self.region {
+        // 선택한 영역 프레임은 원본과 결과 화면 모두에 표시한다.
+        if image_mode && let Some([x, y, a, b]) = self.region {
             surface = surface.child(
                 div()
                     .absolute()
@@ -2145,9 +2505,29 @@ impl Studio {
                     .bg(rgba(0x4da3ff33)),
             );
         }
+        // 브러시 크기를 반투명 원으로 보여 준다.
+        if brush.is_some() && let Some((hx, hy)) = self.brush_hover {
+            let (iw, _) = self
+                .brush
+                .as_ref()
+                .map_or((1., 1.), |b| b.size());
+            let radius = (self.brush_radius() * sw / iw.max(1.)).max(2.);
+            surface = surface.child(
+                div()
+                    .absolute()
+                    .left(px(hx * sw - radius))
+                    .top(px(hy * sh - radius))
+                    .w(px(radius * 2.))
+                    .h(px(radius * 2.))
+                    .rounded(px(radius))
+                    .border_1()
+                    .border_color(rgba(0xffffff99))
+                    .bg(rgba(0xffffff22)),
+            );
+        }
         let cursor = if self.pan.is_some() {
             CursorStyle::ClosedHand
-        } else if region_mode {
+        } else if brush.is_some() || region_mode {
             CursorStyle::Crosshair
         } else if zoom > 1. {
             CursorStyle::OpenHand
@@ -2190,6 +2570,15 @@ impl Studio {
                     s.scroll_drag = None;
                     s.region = None;
                     s.mask = None;
+                    cx.notify()
+                }),
+            );
+        }
+        if brush.is_some() {
+            viewport = viewport.on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|s, e: &MouseDownEvent, _, cx| {
+                    s.brush_begin(e.position);
                     cx.notify()
                 }),
             );
@@ -2267,6 +2656,52 @@ impl Studio {
                         s.zoom_by(1.25);
                         cx.notify()
                     })),
+            )
+    }
+    /// 브러시 모드에서만 보이는 크기·불투명도·실행 취소·저장 줄.
+    fn brush_bar(&self, cx: &mut Context<Self>) -> Div {
+        let radius = self.brush_radius().round() as u32;
+        let opacity = self.brush_opacity.clamp(0., 1.);
+        let strokes = self.brush.as_ref().map_or(0, |b| b.strokes.len());
+        row()
+            .flex_none()
+            .gap(px(10.))
+            .child(label(t("브러시", "Brush")).text_color(rgb(ACCENT)))
+            .child(label(t("크기", "Size")))
+            .child(brush_slider(
+                "brush-size",
+                brush_fraction(self.brush_size),
+                self.brush_size_track.clone(),
+                0,
+                cx,
+            ))
+            .child(label(format!("{radius} px")).min_w(px(48.)))
+            .child(label(t("불투명도", "Opacity")))
+            .child(brush_slider(
+                "brush-opacity",
+                opacity,
+                self.brush_opacity_track.clone(),
+                1,
+                cx,
+            ))
+            .child(label(format!("{:.0}%", opacity * 100.)).min_w(px(40.)))
+            .child(
+                button("brush-undo", t("실행 취소", "Undo"), false)
+                    .opacity(if strokes > 0 { 1. } else { 0.45 })
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.brush_undo();
+                        cx.notify()
+                    })),
+            )
+            .child(
+                button("brush-save", t("결과 저장", "Save result"), false).on_click(
+                    cx.listener(|s, _, _, cx| {
+                        if let Err(e) = s.save_brush() {
+                            s.fail(e)
+                        }
+                        cx.notify()
+                    }),
+                ),
             )
     }
     /// 슬라이더와 배율 표시. 슬라이더는 로그 스케일이다.
@@ -2636,7 +3071,6 @@ impl Render for Studio {
                     button("src", t("원본", "Source"), self.source)
                         .on_click(cx.listener(|s, _, _, cx| {
                             s.source = true;
-                            s.reset_view();
                             cx.notify()
                         })),
                 )
@@ -2646,7 +3080,18 @@ impl Render for Studio {
                     button("result", t("결과", "Result"), !self.source).on_click(
                         cx.listener(|s, _, _, cx| {
                             s.source = false;
-                            s.reset_view();
+                            cx.notify()
+                        }),
+                    ),
+                )
+            })
+            .when(self.input.is_some() && self.result.is_some() && !self.video_result, |r| {
+                r.child(
+                    button("brush", t("브러시", "Brush"), self.brush.is_some()).on_click(
+                        cx.listener(|s, _, _, cx| {
+                            if let Err(e) = s.toggle_brush() {
+                                s.fail(e)
+                            }
                             cx.notify()
                         }),
                     ),
@@ -2712,6 +3157,12 @@ impl Render for Studio {
             });
         let note = if self.mcp_open {
             String::new()
+        } else if self.brush.is_some() {
+            t(
+                "브러시  ·  문질러 원본을 되살립니다",
+                "Brush  ·  Rub to restore the original",
+            )
+            .into()
         } else if let Some(m) = &self.mask {
             tr!("마스크  ·  {}", "Mask  ·  {}", m.display())
         } else if self.region.is_some()
@@ -2910,6 +3361,7 @@ impl Render for Studio {
         } else {
             None
         };
+        let brush_bar = self.brush.as_ref().map(|_| self.brush_bar(cx));
         column()
             .gap_0()
             .size_full()
@@ -2942,7 +3394,21 @@ impl Render for Studio {
                 }
             }))
             .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| {
-                if s.zoom_drag {
+                if s.brush.is_some() && !s.source {
+                    let hover = s
+                        .bounds
+                        .get()
+                        .contains(&e.position)
+                        .then(|| s.point(e.position));
+                    if s.brush_hover != hover {
+                        s.brush_hover = hover;
+                        cx.notify()
+                    }
+                }
+                if let Some(which) = s.brush_slider {
+                    s.brush_slide(which, e.position);
+                    cx.notify()
+                } else if s.zoom_drag {
                     s.zoom_slider(e.position);
                     cx.notify()
                 } else if let Some((axis, start, center)) = s.scroll_drag {
@@ -2960,6 +3426,14 @@ impl Render for Studio {
                     );
                     s.clamp_view();
                     cx.notify()
+                } else if s.brush.as_ref().is_some_and(|b| b.current.is_some()) {
+                    // 창 밖에서 버튼을 떼면 mouse_up이 오지 않을 수 있어 이동 이벤트로 확인한다.
+                    if e.pressed_button == Some(MouseButton::Left) {
+                        s.brush_move(e.position);
+                    } else {
+                        s.brush_end();
+                    }
+                    cx.notify()
                 } else if s.start.is_some() {
                     s.drag(e.position);
                     cx.notify()
@@ -2973,6 +3447,13 @@ impl Render for Studio {
                         cx.notify()
                     }
                     if s.scroll_drag.take().is_some() {
+                        cx.notify()
+                    }
+                    if s.brush_slider.take().is_some() {
+                        cx.notify()
+                    }
+                    if s.brush.as_ref().is_some_and(|b| b.current.is_some()) {
+                        s.brush_end();
                         cx.notify()
                     }
                     if s.start.is_some() {
@@ -3008,6 +3489,7 @@ impl Render for Studio {
                             .flex_1()
                             .min_w_0()
                             .child(toolbar)
+                            .when_some(brush_bar, |c, bar| c.child(bar))
                             .child(label(note).truncate())
                             .child(self.preview(window, cx))
                             .when(!self.history.is_empty(), |c| c.child(history))

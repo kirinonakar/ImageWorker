@@ -18,6 +18,7 @@ An image and video generation app for Windows x64, built with Rust + GPUI. Infer
    - Edit the whole image, or drag a rectangle in the original view. For precise selection, use **Open Mask** with a grayscale image: white is replaced, black is preserved, and gray is blended proportionally.
    - Input and mask are fitted to the configured output size. To preserve original dimensions, match the output size to the input.
    - Outside the selection, pixels are restored from the resized RGB original. Rectangular selections correct color and brightness against the surrounding area and blend softly along the edge. Leaving a small margin around the target reduces edge overlap with the original. Use PNG or lossless WebP to preserve pixels; JPEG is lossy.
+   - After an edit, turn on **Brush** on the result view and rub over an area to bring back the original pixels there. Set **Size** and **Opacity**, use **Undo** to drop the last stroke, and **Save result** to write the composited image to a new file.
 6. Add multiple LoRAs and set individual strengths. For Wan 2.2, enable **High** for high-noise LoRAs. Pick LoRAs that match the model; weights from other families or special adapters may not work.
 
 ## Models and Settings

@@ -291,6 +291,111 @@ fn blend_region(src: &RgbImage, out: &mut RgbImage, [x, y, w, h]: [u32; 4]) {
     }
 }
 
+/// Edge of the brush dab that fades out; the core stays solid.
+const BRUSH_FEATHER: f32 = 0.45;
+
+/// Paints one soft round dab into a per-stroke coverage buffer. Overlapping dabs
+/// keep only the strongest value so a single stroke does not darken where it is slow.
+pub fn brush_stamp(coverage: &mut [u8], width: u32, height: u32, x: f32, y: f32, radius: f32) {
+    if width == 0 || height == 0 || coverage.len() < (width as usize * height as usize) {
+        return;
+    }
+    let r = radius.max(1.);
+    let left = (x - r).floor().max(0.) as u32;
+    let right = (x + r).ceil().clamp(0., width as f32 - 1.) as u32;
+    let top = (y - r).floor().max(0.) as u32;
+    let bottom = (y + r).ceil().clamp(0., height as f32 - 1.) as u32;
+    if left > right || top > bottom {
+        return;
+    }
+    let stride = width as usize;
+    for j in top..=bottom {
+        let dy = j as f32 + 0.5 - y;
+        for i in left..=right {
+            let dx = i as f32 + 0.5 - x;
+            let d = (dx * dx + dy * dy).sqrt();
+            if d >= r {
+                continue;
+            }
+            let t = ((1. - d / r) / BRUSH_FEATHER).min(1.);
+            let a = (t * t * (3. - 2. * t) * 255.).round() as u8;
+            let slot = &mut coverage[j as usize * stride + i as usize];
+            if a > *slot {
+                *slot = a;
+            }
+        }
+    }
+}
+
+/// Stamps dabs along a segment so fast pointer movement leaves a continuous stroke.
+pub fn brush_segment(
+    coverage: &mut [u8],
+    width: u32,
+    height: u32,
+    from: (f32, f32),
+    to: (f32, f32),
+    radius: f32,
+) {
+    let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+    let step = (radius * 0.25).max(1.);
+    let count = ((dx * dx + dy * dy).sqrt() / step).ceil().clamp(1., 4096.);
+    for k in 0..=count as u32 {
+        let t = k as f32 / count;
+        brush_stamp(
+            coverage,
+            width,
+            height,
+            from.0 + dx * t,
+            from.1 + dy * t,
+            radius,
+        );
+    }
+}
+
+/// Folds a finished stroke into the accumulated restore mask. Opacity raises the
+/// mask toward full restoration without jumping past it.
+pub fn restore_fold(mask: &mut [u8], coverage: &[u8], opacity: f32) {
+    let opacity = opacity.clamp(0., 1.);
+    for (m, c) in mask.iter_mut().zip(coverage) {
+        let a = *m as f32 / 255.;
+        let b = *c as f32 / 255. * opacity;
+        *m = ((a + (1. - a) * b) * 255.).round() as u8;
+    }
+}
+
+/// Composites the original pixels back over the result where the brush passed.
+/// `mask` is the finished coverage and `coverage` the stroke still being drawn.
+pub fn restore_composite(
+    base: &RgbImage,
+    original: &RgbImage,
+    mask: &[u8],
+    coverage: &[u8],
+    opacity: f32,
+    out: &mut RgbImage,
+) {
+    if base.dimensions() != original.dimensions()
+        || out.dimensions() != base.dimensions()
+        || coverage.len() != mask.len()
+        || mask.len() != base.as_raw().len() / 3
+    {
+        *out = base.clone();
+        return;
+    }
+    let opacity = opacity.clamp(0., 1.);
+    for (dst, (src, (orig, (m, c)))) in out.pixels_mut().zip(base.pixels().zip(
+        original
+            .pixels()
+            .zip(mask.iter().zip(coverage.iter())),
+    )) {
+        let a = *m as f32 / 255.;
+        let b = *c as f32 / 255. * opacity;
+        let alpha = a + (1. - a) * b;
+        for i in 0..3 {
+            dst[i] = (src[i] as f32 + (orig[i] as f32 - src[i] as f32) * alpha).round() as u8;
+        }
+    }
+}
+
 pub fn decode_image(
     width: u32,
     height: u32,
@@ -631,5 +736,48 @@ mod region_tests {
         assert_eq!(out[(4, 4)], src[(4, 4)]);
         assert_eq!(out[(32, 32)].0, [220; 3]);
         Ok(())
+    }
+
+    #[test]
+    fn brush_stamp_keeps_a_solid_core_and_fades_at_the_edge() {
+        let (w, h) = (64u32, 64u32);
+        let mut cov = vec![0u8; (w * h) as usize];
+        brush_stamp(&mut cov, w, h, 32., 32., 10.);
+        assert_eq!(cov[32 * 64 + 32], 255);
+        assert_eq!(cov[32 * 64 + 10], 0);
+        let edge = cov[32 * 64 + 24];
+        assert!(edge > 0 && edge < 255, "edge {edge}");
+    }
+
+    #[test]
+    fn brush_segment_connects_distant_points() {
+        let (w, h) = (128u32, 64u32);
+        let mut cov = vec![0u8; (w * h) as usize];
+        brush_segment(&mut cov, w, h, (10., 32.), (110., 32.), 6.);
+        for x in 10..=110 {
+            assert!(cov[32 * 128 + x] > 0, "gap at {x}");
+        }
+        assert_eq!(cov[5 * 128 + 60], 0);
+    }
+
+    #[test]
+    fn opacity_raises_restore_and_folding_matches_the_live_composite() {
+        let base = RgbImage::from_pixel(4, 4, Rgb([255; 3]));
+        let original = RgbImage::from_pixel(4, 4, Rgb([0; 3]));
+        let mut mask = vec![0u8; 16];
+        let cov = vec![255u8; 16];
+        let mut out = RgbImage::new(4, 4);
+        restore_composite(&base, &original, &mask, &cov, 0.5, &mut out);
+        assert_eq!(out[(0, 0)][0], 128);
+        restore_fold(&mut mask, &cov, 0.5);
+        assert!((mask[0] as i32 - 128).abs() <= 1);
+        let mut folded = RgbImage::new(4, 4);
+        let empty = vec![0u8; 16];
+        restore_composite(&base, &original, &mask, &empty, 1., &mut folded);
+        assert!((folded[(0, 0)][0] as i32 - out[(0, 0)][0] as i32).abs() <= 1);
+        restore_fold(&mut mask, &cov, 0.5);
+        assert!((mask[0] as i32 - 192).abs() <= 1);
+        restore_fold(&mut mask, &empty, 1.);
+        assert_eq!(mask[0], 192);
     }
 }
