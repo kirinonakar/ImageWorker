@@ -325,6 +325,45 @@ fn render_rgb(image: &image::RgbImage) -> Arc<RenderImage> {
     }
     Arc::new(RenderImage::new(vec![image::Frame::new(rgba)]))
 }
+/// 원본 이미지를 마스크 패널에 겹쳐 보여 줄 썸네일로 줄인다.
+fn render_thumb(image: &image::RgbImage) -> Arc<RenderImage> {
+    let (width, height) = image.dimensions();
+    let longest = width.max(height).max(1) as f32;
+    let scale = (MASK_THUMB / longest).min(1.);
+    let tw = ((width as f32 * scale).round() as u32).max(1);
+    let th = ((height as f32 * scale).round() as u32).max(1);
+    let small = image::imageops::resize(image, tw, th, image::imageops::FilterType::Triangle);
+    render_rgb(&small)
+}
+/// 브러시 마스크 패널의 너비와 썸네일 최대 변 길이.
+const MASK_PANEL: f32 = 208.;
+const MASK_THUMB: f32 = 320.;
+/// 브러시 복원 정도를 흑백 썸네일로 바꾼다. 흰색이 결과, 검정이 원본이다.
+fn render_mask(
+    mask: &[u8],
+    coverage: &[u8],
+    opacity: f32,
+    width: u32,
+    height: u32,
+) -> Arc<RenderImage> {
+    let opacity = opacity.clamp(0., 1.);
+    let longest = width.max(height).max(1) as f32;
+    let scale = (MASK_THUMB / longest).min(1.);
+    let tw = ((width as f32 * scale).round() as u32).max(1);
+    let th = ((height as f32 * scale).round() as u32).max(1);
+    let mut rgba = image::RgbaImage::new(tw, th);
+    for (x, y, pixel) in rgba.enumerate_pixels_mut() {
+        let sx = (((x as f32 + 0.5) / tw as f32) * width as f32) as u32;
+        let sy = (((y as f32 + 0.5) / th as f32) * height as f32) as u32;
+        let i = (sy.min(height.saturating_sub(1)) * width + sx.min(width.saturating_sub(1))) as usize;
+        let a = mask.get(i).copied().unwrap_or(0) as f32 / 255.;
+        let c = coverage.get(i).copied().unwrap_or(0) as f32 / 255. * opacity;
+        let restored = a + (1. - a) * c;
+        let v = ((1. - restored) * 255.).round() as u8;
+        *pixel = image::Rgba([v, v, v, 255]);
+    }
+    Arc::new(RenderImage::new(vec![image::Frame::new(rgba)]))
+}
 /// 브러시 크기·불투명도 슬라이더. 확대 슬라이더와 같은 모양이다.
 fn brush_slider(
     id: &'static str,
@@ -402,22 +441,33 @@ struct BrushState {
     coverage: Vec<u8>,
     view: image::RgbImage,
     frame: Arc<RenderImage>,
+    /// 우측 패널에 보여 줄 복원 마스크 흑백 썸네일.
+    mask_preview: Arc<RenderImage>,
+    /// 마스크 패널에 반투명하게 겹쳐 보여 줄 원본 썸네일.
+    original_preview: Arc<RenderImage>,
     strokes: Vec<Stroke>,
     current: Option<Stroke>,
     shown: Instant,
 }
 impl BrushState {
     fn new(base: image::RgbImage, original: image::RgbImage) -> Self {
+        let (w, h) = (base.width(), base.height());
         let view = base.clone();
         let frame = render_rgb(&view);
-        let len = (base.width() * base.height()) as usize;
+        let original_preview = render_thumb(&original);
+        let len = (w * h) as usize;
+        let mask = vec![0; len];
+        let coverage = vec![0; len];
+        let mask_preview = render_mask(&mask, &coverage, 0., w, h);
         Self {
             base,
             original,
-            mask: vec![0; len],
-            coverage: vec![0; len],
+            mask,
+            coverage,
             view,
             frame,
+            mask_preview,
+            original_preview,
             strokes: vec![],
             current: None,
             shown: Instant::now(),
@@ -497,6 +547,7 @@ impl BrushState {
         if !force && self.shown.elapsed() < Duration::from_millis(40) {
             return;
         }
+        let (w, h) = (self.base.width(), self.base.height());
         let opacity = self.current.as_ref().map_or(0., |s| s.opacity);
         media::restore_composite(
             &self.base,
@@ -507,6 +558,7 @@ impl BrushState {
             &mut self.view,
         );
         self.frame = render_rgb(&self.view);
+        self.mask_preview = render_mask(&self.mask, &self.coverage, opacity, w, h);
         self.shown = Instant::now();
     }
 }
@@ -2444,8 +2496,90 @@ impl Studio {
                 )
             }
         };
-        panel = panel.child(self.viewer(path, w, h, cx));
+        // 브러시를 켜면 원본 화면에서도 오른쪽에 복원 마스크를 흑백으로 보여 준다.
+        if self.brush.is_some() && !self.video_result {
+            let width = (w - MASK_PANEL).max(120.);
+            let viewer = self.viewer(path, width, h, cx);
+            panel = panel.child(
+                row()
+                    .w_full()
+                    .h_full()
+                    .items_center()
+                    .child(viewer)
+                    .child(self.mask_panel()),
+            );
+        } else {
+            panel = panel.child(self.viewer(path, w, h, cx));
+        }
         panel
+    }
+    /// 브러시가 칠한 복원 마스크를 흑백 썸네일로 보여 준다. 흰색은 결과, 검정은 원본이다.
+    /// 선택 영역이 있으면 그 부분만 잘라 보여 준다.
+    /// 원본 이미지를 반투명하게 겹쳐 어느 부위인지 알아보기 쉽게 한다.
+    fn mask_panel(&self) -> Div {
+        let Some(brush) = &self.brush else {
+            return div();
+        };
+        let (mw, mh) = brush.size();
+        let (box_w, box_h) = (MASK_PANEL - 24., 150.);
+        let region = self.region.filter(|[_, _, w, h]| *w > 0.002 && *h > 0.002);
+        let [rx, ry, rw, rh] = region.unwrap_or([0., 0., 1., 1.]);
+        let ratio = (rw * mw / (rh * mh).max(1.)).clamp(0.05, 20.);
+        let width = box_w.min(box_h * ratio);
+        let height = width / ratio;
+        // 전체 마스크를 영역보다 크게 그린 뒤 영역 밖을 잘라낸다.
+        let (full_w, full_h) = (width / rw, height / rh);
+        // 영역만 잘라 보여 준다. overlay를 켜면 원본을 반투명하게 겹친다.
+        let crop = |overlay: bool| {
+            let mut frame = div()
+                .relative()
+                .w(px(width))
+                .h(px(height))
+                .rounded(px(6.))
+                .overflow_hidden()
+                .child(
+                    img(brush.mask_preview.clone())
+                        .absolute()
+                        .left(px(-rx * full_w))
+                        .top(px(-ry * full_h))
+                        .w(px(full_w))
+                        .h(px(full_h))
+                        .object_fit(ObjectFit::Fill),
+                );
+            if overlay {
+                frame = frame.child(
+                    div()
+                        .absolute()
+                        .left(px(-rx * full_w))
+                        .top(px(-ry * full_h))
+                        .w(px(full_w))
+                        .h(px(full_h))
+                        .opacity(0.45)
+                        .child(
+                            img(brush.original_preview.clone())
+                                .size_full()
+                                .object_fit(ObjectFit::Fill),
+                        ),
+                );
+            }
+            frame
+        };
+        column()
+            .flex_none()
+            .w(px(MASK_PANEL))
+            .p(px(12.))
+            .gap(px(6.))
+            .rounded(px(10.))
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .child(label(t(
+                "마스크  ·  흰색 = 결과, 검정 = 원본",
+                "Mask  ·  white = result, black = original",
+            )))
+            .child(crop(true))
+            .child(label(t("마스크만", "Mask only")))
+            .child(crop(false))
     }
     /// 이미지 표시 영역. w×h 전체를 뷰포트로 쓰고 그 안에 배율을 적용한 이미지를 배치한다.
     fn viewer(&self, path: &PathBuf, w: f32, h: f32, cx: &mut Context<Self>) -> Stateful<Div> {
