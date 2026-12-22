@@ -13,6 +13,7 @@ pub mod session;
 pub mod sysmon;
 
 pub const ROOT: &str = r"D:\ComfyUI_windows_portable\ComfyUI\models";
+pub const DEFAULT_NEGATIVE: &str = "blurry ugly bad";
 pub fn home() -> PathBuf {
     std::env::var_os("IMAGEWORKER_HOME")
         .map(PathBuf::from)
@@ -23,6 +24,28 @@ pub fn home() -> PathBuf {
                 .unwrap()
                 .to_owned()
         })
+}
+/// Rule-based positive prompt expansion used by the UI Enhance checkbox.
+pub fn enhance_prompt(prompt: &str) -> String {
+    let base = prompt.trim().trim_end_matches(['.', '!']).trim();
+    if base.is_empty() {
+        return String::new();
+    }
+    let lower = base.to_lowercase();
+    let mut out = String::from(base);
+    for (phrase, keys) in [
+        ("highly detailed", &["detail"][..]),
+        ("sharp focus", &["focus"][..]),
+        ("rich colors", &["color", "vibrant"][..]),
+        ("cinematic lighting", &["light", "cinematic"][..]),
+        ("professional composition", &["composition"][..]),
+    ] {
+        if !keys.iter().any(|k| lower.contains(k)) {
+            out.push_str(", ");
+            out.push_str(phrase);
+        }
+    }
+    out
 }
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -515,7 +538,11 @@ impl Request {
             model: m.clone(),
             settings: s,
             prompt: self.prompt,
-            negative: self.negative,
+            negative: if self.negative.trim().is_empty() {
+                DEFAULT_NEGATIVE.to_string()
+            } else {
+                self.negative
+            },
             input: self.input,
             mask: self.mask,
             region: self.region,

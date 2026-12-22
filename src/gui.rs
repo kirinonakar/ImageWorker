@@ -17,6 +17,7 @@ use std::{
         mpsc,
     },
     thread,
+    time::{Duration, Instant},
 };
 const BG: u32 = 0x10141b;
 const PANEL: u32 = 0x1a202a;
@@ -101,6 +102,15 @@ fn size_status(prefix: &str, path: &std::path::Path) -> String {
     match image::image_dimensions(path) {
         Ok((w, h)) => format!("{prefix}{name}   ·   {w} × {h}"),
         Err(e) => format!("{prefix}{name}   ·   {e}"),
+    }
+}
+fn fmt_duration(d: Duration) -> String {
+    let secs = d.as_secs();
+    let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
     }
 }
 fn parse_ratio(text: &str) -> Option<(f32, f32)> {
@@ -251,6 +261,9 @@ struct Studio {
     ratio_synced: String,
     title_dark: bool,
     mcp_open: bool,
+    enhance: bool,
+    started: Option<Instant>,
+    progress: Option<(&'static str, u32, u32)>,
     commands: mpsc::Sender<Command>,
     events: Sender<Event>,
     cancel: Arc<AtomicBool>,
@@ -371,7 +384,7 @@ impl Studio {
             settings: settings.clone(),
             fields: BTreeMap::new(),
             prompt: field("", cx),
-            negative: field("", cx),
+            negative: field(DEFAULT_NEGATIVE, cx),
             input: None,
             mask: None,
             result: None,
@@ -395,6 +408,9 @@ impl Studio {
             ratio_synced: String::new(),
             title_dark: false,
             mcp_open: false,
+            enhance: false,
+            started: None,
+            progress: None,
             commands: tx,
             events,
             cancel,
@@ -461,16 +477,27 @@ impl Studio {
                     Some("executing") => "실행 중",
                     _ => "준비 중",
                 };
-                self.status = match (words.next(), words.next()) {
-                    (Some(current), Some(total)) if total != "0" => {
+                let done = words.next().and_then(|w| w.parse::<u32>().ok());
+                let total = words.next().and_then(|w| w.parse::<u32>().ok());
+                self.status = match (done, total) {
+                    (Some(current), Some(total)) if total > 0 => {
                         format!("{phase}   {current} / {total}")
                     }
                     _ => phase.to_owned(),
                 };
+                match (done, total) {
+                    (Some(done), Some(total)) if total > 0 => {
+                        self.progress = Some((phase, done, total));
+                    }
+                    _ if self.progress.is_some_and(|(p, ..)| p != phase) => self.progress = None,
+                    _ => {}
+                }
             }
             Event::Done(result, last) => {
                 self.busy = !last;
                 self.warm = result.is_ok();
+                self.progress = None;
+                self.started = (!last).then(Instant::now);
                 match result {
                     Ok((v, video)) => {
                         let path = PathBuf::from(v["path"].as_str().unwrap_or_default());
@@ -618,9 +645,15 @@ impl Studio {
                     .saturating_sub(y0),
             ]
         });
+        let prompt = self.prompt.read(cx).text();
+        let prompt = if self.enhance {
+            enhance_prompt(&prompt)
+        } else {
+            prompt
+        };
         let req = Request {
             model: model.id.clone(),
-            prompt: self.prompt.read(cx).text(),
+            prompt,
             negative: self.negative.read(cx).text(),
             input: self.input.clone(),
             mask: self.mask.clone(),
@@ -648,6 +681,8 @@ impl Studio {
         self.commands.send(Command::Render(jobs))?;
         self.busy = true;
         self.error = false;
+        self.started = Some(Instant::now());
+        self.progress = None;
         self.status = "CUDA 준비 중…".into();
         Ok(())
     }
@@ -762,6 +797,33 @@ impl Studio {
         self.mp.update(cx, |f, cx| f.set_text(text, cx));
         let (w, h) = size_from(mp, self.aspect.0, self.aspect.1);
         self.set_dims(w, h, cx);
+    }
+    fn timing(&self) -> Option<String> {
+        let started = self.started?;
+        let elapsed = started.elapsed();
+        let (remain, total) = match self.progress {
+            Some((_, done, total)) if done > 0 && total > 0 => {
+                let steps = total.saturating_sub(done);
+                let remain = elapsed.mul_f64(steps as f64 / done as f64);
+                (Some(remain), Some(elapsed + remain))
+            }
+            _ => (None, None),
+        };
+        Some(format!(
+            "경과 {}   ·   남음 {}   ·   총 {}",
+            fmt_duration(elapsed),
+            remain.map_or_else(|| "–".to_string(), fmt_duration),
+            total.map_or_else(|| "–".to_string(), fmt_duration),
+        ))
+    }
+    fn percent(&self) -> Option<f32> {
+        self.started?;
+        Some(match self.progress {
+            Some((_, done, total)) if total > 0 => {
+                (done as f32 / total as f32 * 100.).clamp(0., 100.)
+            }
+            _ => 0.,
+        })
     }
     fn size_controls(&self, cx: &mut Context<Self>) -> Div {
         let mp = self.mp.read(cx).text().trim().parse::<f32>().unwrap_or(1.);
@@ -1684,7 +1746,27 @@ impl Render for Studio {
             .child(
                 row()
                     .justify_between()
-                    .child(label("프롬프트   ·   Ctrl + Enter"))
+                    .child(
+                        row()
+                            .child(label("프롬프트   ·   Ctrl + Enter"))
+                            .child(
+                                button(
+                                    "enhance",
+                                    if self.enhance {
+                                        "☑ Enhance"
+                                    } else {
+                                        "☐ Enhance"
+                                    },
+                                    self.enhance,
+                                )
+                                .h(px(24.))
+                                .w(px(96.))
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    s.enhance ^= true;
+                                    cx.notify()
+                                })),
+                            ),
+                    )
                     .child(row().child(label("연속 생성")).children(
                         [1u32, 2, 4, 8].into_iter().map(|n| {
                             button(("count", n as usize), n.to_string(), self.count == n)
@@ -1815,10 +1897,60 @@ impl Render for Studio {
                             .when(!self.history.is_empty(), |c| c.child(history))
                             .child(footer)
                             .child(
-                                label(self.status.clone())
-                                    .text_color(rgb(if self.error { 0xff927e } else { SOFT }))
-                                    .max_h(px(48.))
-                                    .overflow_hidden(),
+                                column()
+                                    .gap(px(4.))
+                                    .child(
+                                        row()
+                                            .justify_between()
+                                            .items_start()
+                                            .child(
+                                                label(self.status.clone())
+                                                    .text_color(rgb(if self.error {
+                                                        0xff927e
+                                                    } else {
+                                                        SOFT
+                                                    }))
+                                                    .max_h(px(48.))
+                                                    .overflow_hidden(),
+                                            )
+                                            .when_some(self.timing(), |d, timing| {
+                                                d.child(
+                                                    label(timing)
+                                                        .flex_none()
+                                                        .whitespace_nowrap(),
+                                                )
+                                            }),
+                                    )
+                                    .when_some(self.percent(), |c, percent| {
+                                        // The bar always spans the status line; only the fill moves.
+                                        c.child(
+                                            row()
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .h(px(5.))
+                                                        .rounded(px(3.))
+                                                        .bg(rgb(0x293240))
+                                                        .child(
+                                                            div()
+                                                                .h_full()
+                                                                .w(relative(percent / 100.))
+                                                                .rounded(px(3.))
+                                                                .bg(rgb(ACCENT)),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_none()
+                                                        .w(px(40.))
+                                                        .text_size(px(11.))
+                                                        .text_color(rgb(ACCENT))
+                                                        .whitespace_nowrap()
+                                                        .child(format!("{percent:.0}%")),
+                                                ),
+                                        )
+                                    }),
                             ),
                     ),
             )
