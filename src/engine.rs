@@ -108,6 +108,12 @@ api! {
  sd_result_get_image(Ptr,usize)->Ptr;
  sd_result_get_video(Ptr)->*const Video;
  sd_result_free(Ptr);
+ sd_ctx_get_dgl_ctx(Ptr)->Ptr;
+ sd_dgl_run(Ptr,Str,Ptr,usize,*mut Ptr)->i32;
+ sd_dgl_result_free(Ptr);
+ sd_dgl_result_root(Ptr)->Ptr;
+ sd_dgl_value_get_string(Ptr,*mut Str,*mut usize)->i32;
+ sd_dgl_error()->Str;
  sd_ctx_set_progress_callback(Ptr,extern "C" fn(*const Progress,Ptr),Ptr,Ptr)->i32;
  sd_set_log_callback(extern "C" fn(i32,Str,Ptr),Ptr,bool);
 }
@@ -209,46 +215,10 @@ impl Engine {
         j.validate()?;
         fs::create_dir_all(j.output.parent().unwrap())?;
         let inputs = media::Inputs::new(j)?;
-        let a = &self.api;
         let s = &j.settings;
         let video = j.model.video();
-        let key =
-            serde_json::to_string(&(&j.model.files, s.vram, &j.adapters, s.sage, s.batched_cfg))?;
-        let warm = self.ctx.is_some() && key == self.key;
-        if !warm {
-            self.ctx = None;
-            let opts = a.options(unsafe { (a.sd_ctx_opt_create)() })?;
-            for (k, p) in &j.model.files {
-                opts.set(k, p.to_string_lossy().as_ref())?
-            }
-            opts.set("backend", "cuda0")?;
-            opts.set("max_vram", s.vram.to_string())?;
-            opts.set("auto_fit", true)?;
-            // Standalone SDXL VAEs do not inherit the scale used by embedded VAEs.
-            if j.model.family == Family::Sdxl && j.model.files.contains_key("vae_path") {
-                opts.set("force_sdxl_vae_conv_scale", true)?;
-            }
-            if s.sage {
-                opts.set("attn_type", "sage3")?
-            } else {
-                opts.set("flash_attn", true)?
-            }
-            opts.set("batched_cfg", s.batched_cfg)?;
-            if j.model.family == Family::Sdxl {
-                opts.set("conv_direct_mode", "auto,diffusion=off")?;
-            }
-            opts.set("enable_mmap", std::env::var_os("IW_MMAP").is_some())?;
-            opts.set("conditioning_cache_size", 2)?;
-            opts.set("n_threads", 8)?;
-            let mut ctx = null_mut();
-            a.check(unsafe { (a.sd_ctx_create)(opts.1.0, &mut ctx) })?;
-            let owned = Owned(ctx, a.sd_ctx_free);
-            a.check(unsafe {
-                (a.sd_ctx_set_progress_callback)(ctx, progress, null_mut(), null_mut())
-            })?;
-            self.ctx = Some(owned);
-            self.key = key;
-        }
+        let warm = self.context(&j.model, s, &j.adapters)?;
+        let a = &self.api;
         let ctx = self.ctx.as_ref().unwrap().0;
         let opts = a.options(unsafe {
             if video {
@@ -364,4 +334,149 @@ impl Engine {
         }
         Ok(metadata)
     }
+
+    fn context(
+        &mut self,
+        model: &Model,
+        s: &Settings,
+        adapters: &[(PathBuf, f32, bool)],
+    ) -> Result<bool> {
+        let a = &self.api;
+        let key = serde_json::to_string(&(&model.files, s.vram, adapters, s.sage, s.batched_cfg))?;
+        if self.ctx.is_some() && key == self.key {
+            return Ok(true);
+        }
+        self.ctx = None;
+        let opts = a.options(unsafe { (a.sd_ctx_opt_create)() })?;
+        for (k, p) in &model.files {
+            opts.set(k, p.to_string_lossy().as_ref())?
+        }
+        opts.set("backend", "cuda0")?;
+        opts.set("max_vram", s.vram.to_string())?;
+        opts.set("auto_fit", true)?;
+        // Standalone SDXL VAEs do not inherit the scale used by embedded VAEs.
+        if model.family == Family::Sdxl && model.files.contains_key("vae_path") {
+            opts.set("force_sdxl_vae_conv_scale", true)?;
+        }
+        if s.sage {
+            opts.set("attn_type", "sage3")?
+        } else {
+            opts.set("flash_attn", true)?
+        }
+        opts.set("batched_cfg", s.batched_cfg)?;
+        if model.family == Family::Sdxl {
+            opts.set("conv_direct_mode", "auto,diffusion=off")?;
+        }
+        opts.set("enable_mmap", std::env::var_os("IW_MMAP").is_some())?;
+        opts.set("conditioning_cache_size", 2)?;
+        opts.set("n_threads", 8)?;
+        let mut ctx = null_mut();
+        a.check(unsafe { (a.sd_ctx_create)(opts.1.0, &mut ctx) })?;
+        let owned = Owned(ctx, a.sd_ctx_free);
+        a.check(unsafe {
+            (a.sd_ctx_set_progress_callback)(ctx, progress, null_mut(), null_mut())
+        })?;
+        self.ctx = Some(owned);
+        self.key = key;
+        Ok(false)
+    }
+
+    pub fn generate_text(&mut self, j: &TextJob) -> Result<String> {
+        self.context(&j.model, &j.settings, &j.adapters)?;
+        let a = &self.api;
+        let dgl = unsafe { (a.sd_ctx_get_dgl_ctx)(self.ctx.as_ref().unwrap().0) };
+        ensure!(!dgl.is_null(), "텍스트 인코더 컨텍스트를 만들지 못했습니다");
+        let source = CString::new(text_gen_script(j)?)?;
+        let mut result = null_mut();
+        let status = unsafe { (a.sd_dgl_run)(dgl, source.as_ptr(), null_mut(), 0, &mut result) };
+        if status != 0 {
+            let error = unsafe { (a.sd_dgl_error)() };
+            let message = if error.is_null() {
+                String::new()
+            } else {
+                unsafe { CStr::from_ptr(error) }
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            bail!("프롬프트 확장 실패 ({status}) {message}");
+        }
+        let owned = Owned(result, a.sd_dgl_result_free);
+        let root = unsafe { (a.sd_dgl_result_root)(owned.0) };
+        let mut text: Str = std::ptr::null();
+        let mut size = 0usize;
+        let status = unsafe { (a.sd_dgl_value_get_string)(root, &mut text, &mut size) };
+        ensure!(
+            status == 0 && !text.is_null(),
+            "프롬프트 확장 결과를 읽지 못했습니다"
+        );
+        let bytes = unsafe { slice::from_raw_parts(text as *const u8, size) };
+        Ok(String::from_utf8_lossy(bytes).into_owned())
+    }
+}
+
+fn dgl_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => {}
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn dgl_path(path: &std::path::Path) -> String {
+    dgl_string(&path.to_string_lossy().replace('\\', "/"))
+}
+
+fn text_gen_script(j: &TextJob) -> Result<String> {
+    let llm = j
+        .model
+        .files
+        .get("llm_path")
+        .context("이 모델에는 LLM 텍스트 인코더가 없습니다")?;
+    let family = match j.model.family {
+        Family::Sdxl => "sdxl",
+        Family::Sd15 => "sd1",
+        Family::Ideogram46 => "ideogram4_6",
+        Family::MossImage => "moss_image",
+        Family::QwenImage21 => "qwen_image_2_1",
+        Family::ZImageTurbo => "z_image",
+        Family::Flux1 => "flux",
+        Family::Flux3Klein => "flux3_klein",
+        Family::Krea2 => "krea2",
+        Family::MiniMaxH3 => "minimax_h3",
+        Family::MiniMaxH3Image => "minimax_h3_image",
+        Family::Wan22 if j.model.id.to_lowercase().contains("i2v") => "wan2_2_i2v",
+        Family::Wan22 => "wan2_2_ti2v",
+    };
+    let mut loader = format!("path = {}, family = \"{family}\"", dgl_path(llm));
+    if let Some(tokenizer) = j.model.files.get("tokenizer") {
+        loader.push_str(&format!(", tokenizer = {}", dgl_path(tokenizer)));
+    }
+    let seed = if j.seed < 0 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| (d.as_nanos() % 2147483647) as i64)
+            .unwrap_or(0)
+    } else {
+        j.seed
+    };
+    Ok(format!(
+        "fn main() {{\n    encoder = load_text_encoder({loader})\n    return generate_text(encoder = encoder, prompt = {}, system = {}, max_length = {}, temperature = {}, top_k = {}, top_p = {}, min_p = {}, repetition_penalty = {}, seed = {})\n}}\n",
+        dgl_string(&j.prompt),
+        dgl_string(&j.system),
+        j.max_tokens,
+        j.temperature,
+        j.top_k,
+        j.top_p,
+        j.min_p,
+        j.repetition_penalty,
+        seed,
+    ))
 }

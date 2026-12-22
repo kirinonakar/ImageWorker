@@ -204,6 +204,7 @@ fn mcp_config() -> String {
 }
 enum Command {
     Render(Vec<Job>),
+    Enhance(TextJob),
     Clear,
 }
 enum Event {
@@ -211,6 +212,7 @@ enum Event {
     Progress(String),
     Poster(PathBuf, image::RgbaImage),
     Done(Result<(Value, bool)>, bool),
+    Enhanced(Result<String>),
     Cleared,
     Status(sysmon::Status),
 }
@@ -314,6 +316,10 @@ impl Studio {
                     Command::Clear => {
                         session.clear();
                         let _ = send.send_blocking(Event::Cleared);
+                    }
+                    Command::Enhance(job) => {
+                        let result = session.generate_text(&job);
+                        let _ = send.send_blocking(Event::Enhanced(result));
                     }
                 }
             }
@@ -439,6 +445,23 @@ impl Studio {
         }
         match event {
             Event::Status(s) => self.stats = s,
+            Event::Enhanced(result) => {
+                self.busy = false;
+                match result {
+                    Ok(text) if !text.trim().is_empty() => {
+                        let text = text.trim().to_string();
+                        self.prompt.update(cx, |field, cx| field.set_text(text, cx));
+                        if let Err(e) = self.start(cx) {
+                            self.fail(e)
+                        }
+                    }
+                    Ok(_) => {
+                        self.error = true;
+                        self.status = "프롬프트 확장 결과가 비어 있습니다".into();
+                    }
+                    Err(e) => self.fail(e),
+                }
+            }
             Event::Poster(path, mut image) => {
                 if self.result.as_ref() == Some(&path) {
                     for pixel in image.pixels_mut() {
@@ -625,6 +648,46 @@ impl Studio {
     }
     fn run(&mut self, cx: &mut Context<Self>) -> Result<()> {
         ensure!(!self.busy, "이미 생성 중입니다");
+        if self.enhance && !self.prompt.read(cx).text().trim().is_empty() {
+            let s = self.read(cx)?;
+            let model = self.cat.models.get(self.current).context("모델을 선택하세요")?;
+            let adapters = self
+                .settings
+                .loras
+                .iter()
+                .filter_map(|l| {
+                    self.cat
+                        .loras
+                        .get(&l.name)
+                        .map(|p| (p.clone(), l.weight, l.high))
+                })
+                .collect();
+            let job = TextJob {
+                model: model.clone(),
+                settings: s,
+                adapters,
+                prompt: self.prompt.read(cx).text().trim().to_string(),
+                system: ENHANCE_SYSTEM_PROMPT.to_string(),
+                max_tokens: 320,
+                temperature: 0.7,
+                top_k: 64,
+                top_p: 0.95,
+                min_p: 0.05,
+                repetition_penalty: 1.0,
+                seed: -1,
+            };
+            self.cancel.store(false, Ordering::Relaxed);
+            self.commands.send(Command::Enhance(job))?;
+            self.busy = true;
+            self.error = false;
+            self.started = Some(Instant::now());
+            self.progress = None;
+            self.status = "프롬프트 확장 중…".into();
+            return Ok(());
+        }
+        self.start(cx)
+    }
+    fn start(&mut self, cx: &mut Context<Self>) -> Result<()> {
         let s = self.read(cx)?;
         let model = self
             .cat
@@ -646,11 +709,6 @@ impl Studio {
             ]
         });
         let prompt = self.prompt.read(cx).text();
-        let prompt = if self.enhance {
-            enhance_prompt(&prompt)
-        } else {
-            prompt
-        };
         let req = Request {
             model: model.id.clone(),
             prompt,

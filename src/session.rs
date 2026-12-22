@@ -21,7 +21,19 @@ pub fn worker() -> Result<()> {
     });
     let mut engine = engine::Engine::new()?;
     while let Ok(line) = rx.recv_timeout(IDLE) {
-        let j: Job = serde_json::from_str(&line)?;
+        let value: Value = serde_json::from_str(&line)?;
+        if let Some(text_job) = value.get("text_generation") {
+            let job: TextJob = serde_json::from_value(text_job.clone())?;
+            let start = Instant::now();
+            let result = match engine.generate_text(&job) {
+                Ok(text) => json!({"text": text, "seconds": start.elapsed().as_secs_f64()}),
+                Err(e) => json!({"error": format!("{e:#}")}),
+            };
+            println!("@text {result}");
+            std::io::stdout().flush()?;
+            continue;
+        }
+        let j: Job = serde_json::from_value(value)?;
         let start = Instant::now();
         let result = match engine.run(&j) {
             Ok(mut info) => {
@@ -70,30 +82,34 @@ impl Session {
         }
         self.process.is_some()
     }
+    fn spawn(&mut self) -> Result<()> {
+        let exe = std::env::current_exe()?.with_file_name("iw.exe");
+        let mut paths = vec![PathBuf::from(
+            r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0\bin\x64",
+        )];
+        paths.extend(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        ));
+        let mut child = Command::new(exe)
+            .arg("worker")
+            .env("PATH", std::env::join_paths(paths)?)
+            .creation_flags(0x08000000)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()?;
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        self.process = Some(Process {
+            child,
+            stdout,
+            last: Instant::now(),
+        });
+        Ok(())
+    }
     pub fn run(&mut self, job: &Job, mut update: impl FnMut(&str) -> bool) -> Result<Value> {
         job.validate()?;
         if !self.active() {
-            let exe = std::env::current_exe()?.with_file_name("iw.exe");
-            let mut paths = vec![PathBuf::from(
-                r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0\bin\x64",
-            )];
-            paths.extend(std::env::split_paths(
-                &std::env::var_os("PATH").unwrap_or_default(),
-            ));
-            let mut child = Command::new(exe)
-                .arg("worker")
-                .env("PATH", std::env::join_paths(paths)?)
-                .creation_flags(0x08000000)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::inherit())
-                .spawn()?;
-            let stdout = BufReader::new(child.stdout.take().unwrap());
-            self.process = Some(Process {
-                child,
-                stdout,
-                last: Instant::now(),
-            });
+            self.spawn()?;
         }
         let mut p = self.process.take().unwrap();
         let stdin = p.child.stdin.as_mut().unwrap();
@@ -118,6 +134,33 @@ impl Session {
             }
             if let Some((_, s)) = line.split_once("@progress ") {
                 ensure!(update(s.trim()), "취소됨")
+            }
+        }
+    }
+    pub fn generate_text(&mut self, job: &TextJob) -> Result<String> {
+        if !self.active() {
+            self.spawn()?;
+        }
+        let mut p = self.process.take().unwrap();
+        let stdin = p.child.stdin.as_mut().unwrap();
+        serde_json::to_writer(&mut *stdin, &json!({ "text_generation": job }))?;
+        stdin.write_all(b"\n")?;
+        stdin.flush()?;
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if p.stdout.read_line(&mut line)? == 0 {
+                let status = p.child.wait()?;
+                bail!("CUDA 작업 프로세스 종료 {status}. DLL과 CUDA 설치를 확인하세요")
+            }
+            if let Some((_, body)) = line.split_once("@text ") {
+                let result: Value = serde_json::from_str(body)?;
+                if let Some(error) = result.get("error") {
+                    bail!("{}", error.as_str().unwrap_or("prompt enhance failed"))
+                }
+                p.last = Instant::now();
+                self.process = Some(p);
+                return Ok(result["text"].as_str().unwrap_or_default().to_string());
             }
         }
     }
