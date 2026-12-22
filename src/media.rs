@@ -8,6 +8,7 @@ use std::{
 pub struct Inputs {
     pub rgb: Option<RgbImage>,
     pub mask: Option<GrayImage>,
+    region: Option<[u32; 4]>,
 }
 impl Inputs {
     pub fn new(j: &Job) -> Result<Self> {
@@ -28,26 +29,29 @@ impl Inputs {
                     .into_luma8(),
             )
         } else if let Some([x, y, a, b]) = j.region {
-            // Soft edge: blend ramps across the rectangle border so edits meet the original.
-            let feather = (a.min(b) / 6).clamp(4, 48) as f32;
-            let (cx, cy) = (x as f32 + a as f32 * 0.5, y as f32 + b as f32 * 0.5);
-            let (hw, hh) = (a as f32 * 0.5, b as f32 * 0.5);
-            Some(GrayImage::from_fn(w, h, |i, k| {
-                let qx = (i as f32 + 0.5 - cx).abs() - hw;
-                let qy = (k as f32 + 0.5 - cy).abs() - hh;
-                let sd =
-                    (qx.max(0.).powi(2) + qy.max(0.).powi(2)).sqrt() + qx.max(qy).min(0.);
-                let t = (0.5 - sd / (2. * feather)).clamp(0., 1.);
-                let alpha = t * t * (3. - 2. * t);
-                image::Luma([(alpha * 255.).round() as u8])
-            }))
+            ensure!(
+                a > 0 && b > 0 && x.saturating_add(a) <= w && y.saturating_add(b) <= h,
+                "영역 범위를 확인하세요"
+            );
+            // Give the sampler the entire selection. Feather only once at compositing.
+            let mut mask = GrayImage::new(w, h);
+            for row in mask.rows_mut().skip(y as usize).take(b as usize) {
+                for pixel in row.skip(x as usize).take(a as usize) {
+                    pixel[0] = 255;
+                }
+            }
+            Some(mask)
         } else {
             None
         };
         if let Some(m) = &mask {
             ensure!(m.iter().any(|v| *v != 0), "빈 마스크입니다")
         }
-        Ok(Self { rgb, mask })
+        Ok(Self {
+            rgb,
+            mask,
+            region: j.region,
+        })
     }
     pub fn blend(&self, out: &mut RgbImage) -> Result<()> {
         if let (Some(src), Some(mask)) = (&self.rgb, &self.mask) {
@@ -55,6 +59,10 @@ impl Inputs {
                 src.dimensions() == out.dimensions() && src.dimensions() == mask.dimensions(),
                 "출력과 마스크 크기가 다릅니다"
             );
+            if let Some(region) = self.region {
+                blend_region(src, out, region);
+                return Ok(());
+            }
             for ((dst, orig), alpha) in out.pixels_mut().zip(src.pixels()).zip(mask.iter()) {
                 let a = *alpha as u32;
                 for i in 0..3 {
@@ -65,6 +73,89 @@ impl Inputs {
         Ok(())
     }
 }
+pub(crate) fn edit_prompt(j: &Job) -> std::borrow::Cow<'_, str> {
+    let (w, h) = (j.settings.width, j.settings.height);
+    let Some([x, y, a, b]) = j.region else {
+        return (&j.prompt).into();
+    };
+    if !j.model.reference() || (a, b) == (w, h) {
+        return (&j.prompt).into();
+    }
+    let percent = |v: u32, total: u32| 100.0 * v as f32 / total as f32;
+    format!("{}\nEdit only the area from {:.1}% to {:.1}% across from the left and {:.1}% to {:.1}% down from the top. Keep the framing and surroundings unchanged. Match the surrounding lighting, perspective and texture. Continue edges naturally.",
+        j.prompt, percent(x,w), percent(x+a,w), percent(y,h), percent(y+b,h)).into()
+}
+
+// Estimate local colour drift from unchanged pixels immediately outside each side.
+// Reject large differences (moved objects) and taper the correction into the edit.
+fn blend_region(src: &RgbImage, out: &mut RgbImage, [x, y, w, h]: [u32; 4]) {
+    let (width, height) = src.dimensions();
+    let (right, bottom) = (x + w, y + h);
+    if (w, h) == (width, height) {
+        return;
+    }
+    // Keep tiny selections usable and leave edges touching the canvas opaque.
+    let feather = (w.min(h) / 6).min(48);
+    // Only sample outside the rectangle, before those pixels are restored.
+    if feather >= 2 {
+        for j in y..bottom {
+            for i in x..right {
+                let sides = [
+                    (i - x, x > 0, -1, 0),
+                    (right - 1 - i, right < width, 1, 0),
+                    (j - y, y > 0, 0, -1),
+                    (bottom - 1 - j, bottom < height, 0, 1),
+                ];
+                let mut alpha = 1.0_f32;
+                let mut delta = [0.0; 3];
+                let mut weight = 0.0;
+                for (distance, active, dx, dy) in sides {
+                    if !active || distance >= feather {
+                        continue;
+                    }
+                    let t = (distance as f32 + 0.5) / feather as f32;
+                    let fade = t * t * (3.0 - 2.0 * t);
+                    alpha *= fade;
+                    let radius = feather as i32 / 2;
+                    for k in -2..=2 {
+                        let offset = k * radius / 2;
+                        let step = distance as i32 + 1;
+                        let u = i
+                            .saturating_add_signed(dx * step + dy * offset)
+                            .min(width - 1);
+                        let v = j
+                            .saturating_add_signed(dy * step + dx * offset)
+                            .min(height - 1);
+                        let a = src.get_pixel(u, v);
+                        let b = out.get_pixel(u, v);
+                        weight += 1.0 - fade;
+                        if (0..3).all(|c| a[c].abs_diff(b[c]) <= 40) {
+                            for c in 0..3 {
+                                delta[c] += (1.0 - fade) * (a[c] as f32 - b[c] as f32);
+                            }
+                        }
+                    }
+                }
+                if weight > 0.0 {
+                    let dst = out.get_pixel_mut(i, j);
+                    let orig = src.get_pixel(i, j);
+                    for c in 0..3 {
+                        let corrected = dst[c] as f32 + (1.0 - alpha) * delta[c] / weight;
+                        dst[c] = (orig[c] as f32 * (1.0 - alpha) + corrected * alpha).round() as u8;
+                    }
+                }
+            }
+        }
+    }
+    for (j, (dst, orig)) in out.rows_mut().zip(src.rows()).enumerate() {
+        for (i, (d, s)) in dst.zip(orig).enumerate() {
+            if !(y..bottom).contains(&(j as u32)) || !(x..right).contains(&(i as u32)) {
+                *d = *s;
+            }
+        }
+    }
+}
+
 pub fn decode_image(
     width: u32,
     height: u32,
@@ -96,11 +187,7 @@ pub fn flatten_image(inputs: &Inputs, pixels: image::DynamicImage) -> Result<ima
     }
     Ok(pixels)
 }
-pub fn save_image(
-    path: &Path,
-    format: &str,
-    pixels: impl Into<image::DynamicImage>,
-) -> Result<()> {
+pub fn save_image(path: &Path, format: &str, pixels: impl Into<image::DynamicImage>) -> Result<()> {
     let pixels = pixels.into();
     let pixels = if format == "jpeg" && pixels.color().has_alpha() {
         pixels.into_rgb8().into()
@@ -261,4 +348,43 @@ pub fn save_video(
     drop(sound);
     tmp.persist_noclobber(path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod region_tests {
+    use super::*;
+    use image::Rgb;
+
+    #[test]
+    fn smooths_local_cast_without_changing_center_or_exterior() {
+        let src = RgbImage::from_pixel(96, 96, Rgb([100; 3]));
+        let mut out = RgbImage::from_pixel(96, 96, Rgb([132, 68, 100]));
+        blend_region(&src, &mut out, [12, 12, 72, 72]);
+        for (x, y, p) in out.enumerate_pixels() {
+            if !(12..84).contains(&x) || !(12..84).contains(&y) {
+                assert_eq!(*p, src[(x, y)]);
+            }
+        }
+        // Halfway through the transition, ordinary feathering leaves a ~16 level cast.
+        for xy in [(17, 48), (78, 48), (48, 17), (48, 78)] {
+            let [r, g, b] = out[xy].0;
+            assert!((101..112).contains(&r) && (89..100).contains(&g));
+            assert_eq!(b, 100);
+        }
+        assert_eq!(out[(48, 48)].0, [132, 68, 100]);
+    }
+
+    #[test]
+    fn only_feathers_sides_with_neighbors() {
+        let src = RgbImage::new(64, 64);
+        let edited = RgbImage::from_pixel(64, 64, Rgb([220; 3]));
+        let mut out = edited.clone();
+        blend_region(&src, &mut out, [0, 0, 64, 64]);
+        assert_eq!(out, edited);
+        blend_region(&src, &mut out, [0, 0, 48, 48]);
+        assert_eq!(out[(0, 0)], edited[(0, 0)]);
+        assert!(out[(47, 20)][0] < out[(44, 20)][0]);
+        assert!(out[(44, 20)][0] < out[(40, 20)][0]);
+        assert_eq!(out[(48, 20)], src[(48, 20)]);
+    }
 }

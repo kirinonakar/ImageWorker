@@ -38,6 +38,33 @@ fn catalog(root: &Path) -> Result<Catalog> {
     Catalog::scan(root)
 }
 #[test]
+fn enhance_uses_moss_encoder_without_moss_weights() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    catalog(root)?;
+    fs::write(root.join("text_encoders/qwen_3_4b.gguf"), [])?;
+    fs::create_dir(root.join("tokenizers"))?;
+    let tokenizer = root.join("tokenizers/tokenizer_qwen3.5.json");
+    fs::write(&tokenizer, [])?;
+    let cat = Catalog::scan(root)?;
+    assert!(cat.find("z_image")?.files.contains_key("llm_path"));
+    let error = cat.enhance_job("cat", -1.5).unwrap_err();
+    assert!(error.to_string().contains("qwen3.5_9b_int8"));
+
+    let encoder = root.join("text_encoders/qwen3.5_9b_int8_convrot.safetensors");
+    fs::write(&encoder, [])?;
+    let job = Catalog::scan(root)?.enhance_job("cat", -1.5)?;
+    assert_eq!(job.llm_path, encoder);
+    assert_eq!(job.tokenizer, tokenizer);
+    fs::write(root.join("diffusion_models/moss_image.safetensors"), [])?;
+    let cat = Catalog::scan(root)?;
+    let moss = cat.find("moss_image")?;
+    assert_eq!(moss.files["llm_path"], job.llm_path);
+    assert_eq!(moss.files["tokenizer"], job.tokenizer);
+    Ok(())
+}
+
+#[test]
 fn scan_and_pair() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let cat = catalog(dir.path())?;

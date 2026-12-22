@@ -693,32 +693,11 @@ impl Studio {
         ensure!(!self.busy, "이미 생성 중입니다");
         if self.enhance && !self.prompt.read(cx).text().trim().is_empty() {
             let s = self.read(cx)?;
-            let model = self.cat.models.get(self.current).context("모델을 선택하세요")?;
-            let adapters = self
-                .settings
-                .loras
-                .iter()
-                .filter_map(|l| {
-                    self.cat
-                        .loras
-                        .get(&l.name)
-                        .map(|p| (p.clone(), l.weight, l.high))
-                })
-                .collect();
-            let job = TextJob {
-                model: model.clone(),
-                settings: s,
-                adapters,
-                prompt: self.prompt.read(cx).text().trim().to_string(),
-                system: ENHANCE_SYSTEM_PROMPT.to_string(),
-                max_tokens: 320,
-                temperature: 0.7,
-                top_k: 64,
-                top_p: 0.95,
-                min_p: 0.05,
-                repetition_penalty: 1.0,
-                seed: -1,
-            };
+            self.cat
+                .models
+                .get(self.current)
+                .context("모델을 선택하세요")?;
+            let job = self.cat.enhance_job(&self.prompt.read(cx).text(), s.vram)?;
             self.cancel.store(false, Ordering::Relaxed);
             self.commands.send(Command::Enhance(job))?;
             self.busy = true;

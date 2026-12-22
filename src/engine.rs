@@ -109,6 +109,9 @@ api! {
  sd_result_get_video(Ptr)->*const Video;
  sd_result_free(Ptr);
  sd_ctx_get_dgl_ctx(Ptr)->Ptr;
+ sd_dgl_ctx_create_once()->Ptr;
+ sd_dgl_ctx_free(Ptr);
+ sd_dgl_ctx_set(Ptr,Str,Str)->bool;
  sd_dgl_run(Ptr,Str,Ptr,usize,*mut Ptr)->i32;
  sd_dgl_result_free(Ptr);
  sd_dgl_result_root(Ptr)->Ptr;
@@ -234,7 +237,8 @@ impl Engine {
                 (a.sd_img_gen_opt_create)()
             }
         })?;
-        opts.set("prompt", j.prompt.as_str())?;
+        let prompt = media::edit_prompt(j);
+        opts.set("prompt", prompt.as_ref())?;
         opts.set("negative_prompt", j.negative.as_str())?;
         opts.set("seed", s.seed)?;
         opts.set("width", s.width)?;
@@ -550,11 +554,24 @@ impl Engine {
     }
 
     pub fn generate_text(&mut self, j: &TextJob) -> Result<String> {
-        self.context(&j.model, &j.settings, &j.adapters)?;
+        // Free cached image weights before loading the standalone MOSS encoder.
+        self.ctx = None;
         let a = &self.api;
-        let dgl = unsafe { (a.sd_ctx_get_dgl_ctx)(self.ctx.as_ref().unwrap().0) };
+        let dgl = unsafe { (a.sd_dgl_ctx_create_once)() };
         ensure!(!dgl.is_null(), "텍스트 인코더 컨텍스트를 만들지 못했습니다");
-        let source = CString::new(text_gen_script(j)?)?;
+        let _ctx = Owned(dgl, a.sd_dgl_ctx_free);
+        let vram = CString::new(j.vram.to_string())?;
+        for (key, value) in [
+            (c"auto_fit", c"true"),
+            (c"max_vram", vram.as_c_str()),
+            (c"n_threads", c"8"),
+        ] {
+            ensure!(
+                unsafe { (a.sd_dgl_ctx_set)(dgl, key.as_ptr(), value.as_ptr()) },
+                "MOSS Image 설정 실패 {key:?}"
+            );
+        }
+        let source = CString::new(text_gen_script(j))?;
         let mut result = null_mut();
         let status = unsafe { (a.sd_dgl_run)(dgl, source.as_ptr(), null_mut(), 0, &mut result) };
         if status != 0 {
@@ -602,31 +619,12 @@ fn dgl_path(path: &std::path::Path) -> String {
     dgl_string(&path.to_string_lossy().replace('\\', "/"))
 }
 
-fn text_gen_script(j: &TextJob) -> Result<String> {
-    let llm = j
-        .model
-        .files
-        .get("llm_path")
-        .context("이 모델에는 LLM 텍스트 인코더가 없습니다")?;
-    let family = match j.model.family {
-        Family::Sdxl => "sdxl",
-        Family::Sd15 => "sd1",
-        Family::Ideogram46 => "ideogram4_6",
-        Family::MossImage => "moss_image",
-        Family::QwenImage21 => "qwen_image_2_1",
-        Family::ZImageTurbo => "z_image",
-        Family::Flux1 => "flux",
-        Family::Flux3Klein => "flux3_klein",
-        Family::Krea2 => "krea2",
-        Family::MiniMaxH3 => "minimax_h3",
-        Family::MiniMaxH3Image => "minimax_h3_image",
-        Family::Wan22 if j.model.id.to_lowercase().contains("i2v") => "wan2_2_i2v",
-        Family::Wan22 => "wan2_2_ti2v",
-    };
-    let mut loader = format!("path = {}, family = \"{family}\"", dgl_path(llm));
-    if let Some(tokenizer) = j.model.files.get("tokenizer") {
-        loader.push_str(&format!(", tokenizer = {}", dgl_path(tokenizer)));
-    }
+fn text_gen_script(j: &TextJob) -> String {
+    let loader = format!(
+        "path = {}, family = \"moss_image\", tokenizer = {}, backend = \"cuda0\"",
+        dgl_path(&j.llm_path),
+        dgl_path(&j.tokenizer)
+    );
     let seed = if j.seed < 0 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -635,7 +633,7 @@ fn text_gen_script(j: &TextJob) -> Result<String> {
     } else {
         j.seed
     };
-    Ok(format!(
+    format!(
         "fn main() {{\n    encoder = load_text_encoder({loader})\n    return generate_text(encoder = encoder, prompt = {}, system = {}, max_length = {}, temperature = {}, top_k = {}, top_p = {}, min_p = {}, repetition_penalty = {}, seed = {})\n}}\n",
         dgl_string(&j.prompt),
         dgl_string(&j.system),
@@ -646,7 +644,7 @@ fn text_gen_script(j: &TextJob) -> Result<String> {
         j.min_p,
         j.repetition_penalty,
         seed,
-    ))
+    )
 }
 
 /// Target size for a scale factor, keeping the stable-diffusion.cpp limits.

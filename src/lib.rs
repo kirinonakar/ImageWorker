@@ -25,7 +25,7 @@ pub fn home() -> PathBuf {
                 .to_owned()
         })
 }
-/// Rule-based positive prompt expansion used by the UI Enhance checkbox.
+/// Rule-based positive prompt expansion.
 pub fn enhance_prompt(prompt: &str) -> String {
     let base = prompt.trim().trim_end_matches(['.', '!']).trim();
     if base.is_empty() {
@@ -282,8 +282,15 @@ impl Model {
         }
     }
 }
+const MOSS_LLM: &str = "qwen3.5_9b_int8";
+const MOSS_TOKENIZER: &str = "tokenizer_qwen3.5.json";
+
 #[derive(Default, Serialize, Debug)]
 pub struct Catalog {
+    #[serde(skip)]
+    moss_llm: Option<PathBuf>,
+    #[serde(skip)]
+    moss_tokenizer: Option<PathBuf>,
     pub models: Vec<Model>,
     pub loras: BTreeMap<String, PathBuf>,
     pub upscalers: BTreeMap<String, Upscaler>,
@@ -337,6 +344,16 @@ impl Catalog {
                 }
             }
         }
+        cat.moss_llm = parts
+            .iter()
+            .find(|(name, _)| name.starts_with(MOSS_LLM))
+            .map(|(_, path)| path.clone());
+        cat.moss_tokenizer = [
+            root.join("tokenizers").join(MOSS_TOKENIZER),
+            std::env::current_exe()?.with_file_name(MOSS_TOKENIZER),
+        ]
+        .into_iter()
+        .find(|path| path.is_file());
         let flux_vae = parts
             .iter()
             .find(|(name, _)| name.starts_with("ae."))
@@ -428,7 +445,7 @@ impl Catalog {
                         ("", "vae-ft-mse-")
                     }
                     Ideogram46 => ("qwen3vl_8b", "flux2-vae"),
-                    MossImage => ("qwen3.5_9b_int8", "flux2-vae"),
+                    MossImage => ("", "flux2-vae"),
                     QwenImage21 => ("qwen3vl_8b", "qwen_image_2.1_vae"),
                     ZImageTurbo => ("qwen_3_4b", "ae."),
                     Flux1 => {
@@ -453,17 +470,15 @@ impl Catalog {
                 }
                 part("vae_path", vae);
                 if family == MossImage {
-                    let name = "tokenizer_qwen3.5.json";
-                    if let Some(path) = [
-                        root.join("tokenizers").join(name),
-                        std::env::current_exe()?.with_file_name(name),
-                    ]
-                    .into_iter()
-                    .find(|p| p.is_file())
-                    {
-                        m.files.insert("tokenizer".into(), path);
-                    } else {
-                        m.missing.push(name.into())
+                    for (key, name, file) in [
+                        ("llm_path", MOSS_LLM, &cat.moss_llm),
+                        ("tokenizer", MOSS_TOKENIZER, &cat.moss_tokenizer),
+                    ] {
+                        if let Some(path) = file {
+                            m.files.insert(key.into(), path.clone());
+                        } else {
+                            m.missing.push(name.into());
+                        }
                     }
                 }
                 if family == Wan22 {
@@ -491,6 +506,28 @@ impl Catalog {
             )
         });
         Ok(cat)
+    }
+    pub fn enhance_job(&self, prompt: &str, vram: f64) -> Result<TextJob> {
+        Ok(TextJob {
+            llm_path: self
+                .moss_llm
+                .clone()
+                .with_context(|| format!("MOSS Image 텍스트 인코더 누락: {MOSS_LLM}"))?,
+            tokenizer: self
+                .moss_tokenizer
+                .clone()
+                .with_context(|| format!("MOSS Image 토크나이저 누락: {MOSS_TOKENIZER}"))?,
+            vram,
+            prompt: prompt.trim().to_owned(),
+            system: ENHANCE_SYSTEM_PROMPT.to_string(),
+            max_tokens: 320,
+            temperature: 0.7,
+            top_k: 64,
+            top_p: 0.95,
+            min_p: 0.05,
+            repetition_penalty: 1.0,
+            seed: -1,
+        })
     }
     pub fn find(&self, query: &str) -> Result<&Model> {
         ensure!(!query.trim().is_empty(), "모델을 선택하세요");
@@ -600,9 +637,9 @@ impl UpscaleJob {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TextJob {
-    pub model: Model,
-    pub settings: Settings,
-    pub adapters: Vec<(PathBuf, f32, bool)>,
+    pub llm_path: PathBuf,
+    pub tokenizer: PathBuf,
+    pub vram: f64,
     pub prompt: String,
     pub system: String,
     pub max_tokens: u32,
