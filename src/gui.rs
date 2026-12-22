@@ -144,6 +144,15 @@ fn display_name(id: &str) -> String {
         .trim_end_matches(".safetensors")
         .to_string()
 }
+const MIN_ZOOM: f32 = 0.1;
+const MAX_ZOOM: f32 = 16.;
+/// 배율을 슬라이더 위치(0~1)로, 또는 그 반대로 바꾼다(로그 스케일).
+fn zoom_fraction(zoom: f32) -> f32 {
+    (zoom.clamp(MIN_ZOOM, MAX_ZOOM) / MIN_ZOOM).ln() / (MAX_ZOOM / MIN_ZOOM).ln()
+}
+fn zoom_from_fraction(f: f32) -> f32 {
+    MIN_ZOOM * (MAX_ZOOM / MIN_ZOOM).powf(f.clamp(0., 1.))
+}
 fn app_icon() -> Option<Arc<RenderImage>> {
     let source = image::load_from_memory(include_bytes!("../app.png"))
         .ok()?
@@ -303,6 +312,13 @@ struct Studio {
     bounds: Rc<Cell<Bounds<Pixels>>>,
     start: Option<(f32, f32)>,
     region: Option<[f32; 4]>,
+    zoom: f32,
+    center: (f32, f32),
+    pan: Option<(Point<Pixels>, (f32, f32))>,
+    zoom_track: Rc<Cell<Bounds<Pixels>>>,
+    zoom_drag: bool,
+    fit: Rc<Cell<(f32, f32)>>,
+    area: Rc<Cell<(f32, f32)>>,
     status: String,
     busy: bool,
     count: u32,
@@ -476,6 +492,13 @@ impl Studio {
             bounds: Default::default(),
             start: None,
             region: None,
+            zoom: 1.,
+            center: (0.5, 0.5),
+            pan: None,
+            zoom_track: Default::default(),
+            zoom_drag: false,
+            fit: Default::default(),
+            area: Default::default(),
             status: t("모델 목록을 읽는 중…", "Reading model list…").into(),
             busy: false,
             count: 1,
@@ -644,6 +667,7 @@ impl Studio {
                         self.video_result = video;
                         self.poster = None;
                         self.source = false;
+                        self.reset_view();
                         if video {
                             let send = self.events.clone();
                             thread::spawn(move || {
@@ -680,6 +704,7 @@ impl Studio {
                         self.video_result = false;
                         self.poster = None;
                         self.source = false;
+                        self.reset_view();
                         self.history.insert(0, path);
                         self.history.truncate(12)
                     }
@@ -938,6 +963,70 @@ impl Studio {
         self.status = t("업스케일 준비 중…", "Preparing upscale…").into();
         Ok(())
     }
+    /// 확대 배율과 중심을 표시 영역 안으로 맞춘다.
+    fn clamp_view(&mut self) {
+        self.zoom = self.zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+        let (vw, vh) = self.area.get();
+        let (pw, ph) = self.fit.get();
+        let (sw, sh) = (pw * self.zoom, ph * self.zoom);
+        let half_x = if sw > vw && sw > 0. { vw / 2. / sw } else { 0.5 };
+        let half_y = if sh > vh && sh > 0. { vh / 2. / sh } else { 0.5 };
+        self.center = (
+            self.center.0.clamp(half_x, 1. - half_x),
+            self.center.1.clamp(half_y, 1. - half_y),
+        );
+    }
+    /// 배율을 한 단계 확대/축소한다.
+    fn zoom_by(&mut self, factor: f32) {
+        self.zoom = (self.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+        self.clamp_view();
+    }
+    /// 슬라이더 위치로 확대 배율을 정한다.
+    fn zoom_slider(&mut self, pos: Point<Pixels>) {
+        let b = self.zoom_track.get();
+        let width = f32::from(b.size.width);
+        if width <= 0. {
+            return;
+        }
+        let f = (f32::from(pos.x - b.origin.x) / width).clamp(0., 1.);
+        self.zoom = zoom_from_fraction(f);
+        self.clamp_view();
+    }
+    /// 커서 위치를 기준으로 이미지를 확대/축소한다.
+    fn zoom_at(&mut self, pos: Point<Pixels>, delta: f32) {
+        let next = (self.zoom * (delta * 0.0015).exp()).clamp(0.1, 16.);
+        let factor = next / self.zoom;
+        if (factor - 1.).abs() < f32::EPSILON {
+            return;
+        }
+        let b = self.bounds.get();
+        let (sw, sh) = (f32::from(b.size.width), f32::from(b.size.height));
+        self.zoom = next;
+        if sw > 0. && sh > 0. {
+            let cursor = (f32::from(pos.x), f32::from(pos.y));
+            let origin = (f32::from(b.origin.x), f32::from(b.origin.y));
+            let (px, py) = ((cursor.0 - origin.0) / sw, (cursor.1 - origin.1) / sh);
+            let view = (
+                origin.0 + self.center.0 * sw,
+                origin.1 + self.center.1 * sh,
+            );
+            self.center = (
+                px - (cursor.0 - view.0) / (sw * factor),
+                py - (cursor.1 - view.1) / (sh * factor),
+            );
+        }
+        self.clamp_view();
+    }
+    /// 확대/축소와 이동을 초기 상태로 되돌린다.
+    fn reset_view(&mut self) {
+        self.zoom = 1.;
+        self.center = (0.5, 0.5);
+        self.pan = None;
+    }
+    fn start_pan(&mut self, pos: Point<Pixels>) {
+        self.pan = Some((pos, self.center));
+        self.start = None;
+    }
     fn point(&self, pos: Point<Pixels>) -> (f32, f32) {
         let b = self.bounds.get();
         (
@@ -981,6 +1070,7 @@ impl Studio {
         self.region = None;
         self.mask = None;
         self.start = None;
+        self.reset_view();
     }
     fn pair(&self, a: (&str, &str), b: (&str, &str)) -> Div {
         let item = |(k, label_text): (&str, &str)| {
@@ -1867,17 +1957,35 @@ impl Studio {
         let w = (f32::from(viewport.width) - 406.).max(100.);
         let h = (f32::from(viewport.height) - if self.history.is_empty() { 365. } else { 425. })
             .max(80.);
+        panel = panel.child(self.viewer(path, w, h, cx));
+        panel
+    }
+    /// 이미지 표시 영역. w×h 전체를 뷰포트로 쓰고 그 안에 배율을 적용한 이미지를 배치한다.
+    fn viewer(&self, path: &PathBuf, w: f32, h: f32, cx: &mut Context<Self>) -> Stateful<Div> {
         let ratio = image::image_dimensions(path)
             .map(|(x, y)| x as f32 / y as f32)
             .unwrap_or(1.);
         let (pw, ph) = (w.min(h * ratio), h.min(w / ratio));
+        self.fit.set((pw, ph));
+        self.area.set((w, h));
         let bounds = self.bounds.clone();
+        let region_mode =
+            self.source && !self.cat.models.get(self.current).is_some_and(Model::video);
+        let zoom = self.zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+        let (sw, sh) = (pw * zoom, ph * zoom);
+        let half_x = if sw > w && sw > 0. { w / 2. / sw } else { 0.5 };
+        let half_y = if sh > h && sh > 0. { h / 2. / sh } else { 0.5 };
+        let center = (
+            self.center.0.clamp(half_x, 1. - half_x),
+            self.center.1.clamp(half_y, 1. - half_y),
+        );
         let mut surface = div()
             .id("surface")
-            .relative()
-            .flex_none()
-            .w(px(pw))
-            .h(px(ph))
+            .absolute()
+            .left(px(w / 2. - center.0 * sw))
+            .top(px(h / 2. - center.1 * sh))
+            .w(px(sw))
+            .h(px(sh))
             .child(img(path.clone()).size_full().object_fit(ObjectFit::Fill))
             .child(
                 canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {})
@@ -1885,32 +1993,176 @@ impl Studio {
                     .inset_0()
                     .size_full(),
             );
-        if self.source && !self.cat.models.get(self.current).is_some_and(Model::video) {
-            surface = surface.cursor(CursorStyle::Crosshair).on_mouse_down(
+        if region_mode && let Some([x, y, a, b]) = self.region {
+            surface = surface.child(
+                div()
+                    .absolute()
+                    .left(px(sw * x))
+                    .top(px(sh * y))
+                    .w(px(a * sw))
+                    .h(px(b * sh))
+                    .border_2()
+                    .border_color(rgb(ACCENT))
+                    .bg(rgba(0x4da3ff33)),
+            );
+        }
+        let cursor = if self.pan.is_some() {
+            CursorStyle::ClosedHand
+        } else if region_mode {
+            CursorStyle::Crosshair
+        } else if zoom > 1. {
+            CursorStyle::OpenHand
+        } else {
+            CursorStyle::Arrow
+        };
+        let mut viewport = div()
+            .id("viewport")
+            .relative()
+            .flex_none()
+            .w(px(w))
+            .h(px(h))
+            .overflow_hidden()
+            .cursor(cursor)
+            .on_scroll(cx.listener(|s, e: &ScrollEvent, _, cx| {
+                let delta = match e.delta {
+                    ScrollDelta::Pixels(p) => f32::from(p.y),
+                    ScrollDelta::Lines(p) => p.y * 40.,
+                };
+                s.zoom_at(e.position, delta);
+                cx.notify()
+            }))
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|s, e: &MouseDownEvent, _, cx| {
+                    s.start_pan(e.position);
+                    cx.notify()
+                }),
+            )
+            .child(surface);
+        if region_mode {
+            viewport = viewport.on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|s, e: &MouseDownEvent, _, cx| {
+                    if !s.bounds.get().contains(&e.position) {
+                        return;
+                    }
                     s.start = Some(s.point(e.position));
+                    s.pan = None;
                     s.region = None;
                     s.mask = None;
                     cx.notify()
                 }),
             );
-            if let Some([x, y, a, b]) = self.region {
-                surface = surface.child(
-                    div()
-                        .absolute()
-                        .left(px(pw * x))
-                        .top(px(ph * y))
-                        .w(px(a * pw))
-                        .h(px(b * ph))
-                        .border_2()
-                        .border_color(rgb(ACCENT))
-                        .bg(rgba(0x4da3ff33)),
-                )
-            }
+        } else {
+            viewport = viewport.on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|s, e: &MouseDownEvent, _, cx| {
+                    s.start_pan(e.position);
+                    cx.notify()
+                }),
+            );
         }
-        panel = panel.child(surface);
-        panel
+        viewport
+    }
+    /// 확대/축소 단계 버튼.
+    fn zoom_buttons(&self, cx: &mut Context<Self>) -> Div {
+        row()
+            .flex_none()
+            .gap(px(4.))
+            .child(
+                button("zoom-out", "−", false)
+                    .w(px(30.))
+                    .px(px(0.))
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.zoom_by(1. / 1.25);
+                        cx.notify()
+                    })),
+            )
+            .child(
+                button("zoom-in", "+", false)
+                    .w(px(30.))
+                    .px(px(0.))
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.zoom_by(1.25);
+                        cx.notify()
+                    })),
+            )
+    }
+    /// 슬라이더와 배율 표시. 슬라이더는 로그 스케일이다.
+    fn zoom_controls(&self, cx: &mut Context<Self>) -> Div {
+        let zoom = self.zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+        let fraction = zoom_fraction(zoom);
+        let track = self.zoom_track.clone();
+        row()
+            .flex_none()
+            .gap(px(6.))
+            .child(self.zoom_buttons(cx))
+            .child(
+                div()
+                    .id("zoom-track")
+                    .relative()
+                    .flex_none()
+                    .w(px(150.))
+                    .h(px(24.))
+                    .cursor_pointer()
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .top(px(10.))
+                            .h(px(4.))
+                            .rounded(px(2.))
+                            .bg(rgb(0x293240)),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top(px(10.))
+                            .h(px(4.))
+                            .w(relative(fraction))
+                            .rounded(px(2.))
+                            .bg(rgb(ACCENT)),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(relative(fraction))
+                            .top(px(5.))
+                            .ml(px(-6.))
+                            .size(px(12.))
+                            .rounded(px(6.))
+                            .bg(rgb(TEXT)),
+                    )
+                    .child(
+                        canvas(move |b, _, _| track.set(b), |_, _, _, _| {})
+                            .absolute()
+                            .inset_0()
+                            .size_full(),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|s, e: &MouseDownEvent, _, cx| {
+                            s.zoom_drag = true;
+                            s.zoom_slider(e.position);
+                            cx.notify()
+                        }),
+                    ),
+            )
+            .child(
+                button(
+                    "zoom-reset",
+                    format!("{:.0}%", zoom * 100.),
+                    (zoom - 1.).abs() > 0.001,
+                )
+                .w(px(58.))
+                .px(px(0.))
+                .on_click(cx.listener(|s, _, _, cx| {
+                    s.reset_view();
+                    cx.notify()
+                })),
+            )
     }
     fn open(&mut self, mask: bool, cx: &mut Context<Self>) {
         self.pick(Pick::Image(mask), cx)
@@ -2143,6 +2395,8 @@ impl Render for Studio {
                             let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
                         }))),
             );
+        let zoomable =
+            (self.input.is_some() || self.result.is_some()) && (self.source || !self.video_result);
         let toolbar = row()
             .flex_none()
             .child(
@@ -2170,6 +2424,7 @@ impl Render for Studio {
                     button("src", t("원본", "Source"), self.source)
                         .on_click(cx.listener(|s, _, _, cx| {
                             s.source = true;
+                            s.reset_view();
                             cx.notify()
                         })),
                 )
@@ -2179,6 +2434,7 @@ impl Render for Studio {
                     button("result", t("결과", "Result"), !self.source).on_click(
                         cx.listener(|s, _, _, cx| {
                             s.source = false;
+                            s.reset_view();
                             cx.notify()
                         }),
                     ),
@@ -2238,6 +2494,9 @@ impl Render for Studio {
                             cx.notify()
                         })),
                 )
+            })
+            .when(zoomable, |r| {
+                r.child(div().flex_1()).child(self.zoom_controls(cx))
             });
         let note = if self.mcp_open {
             String::new()
@@ -2410,7 +2669,22 @@ impl Render for Studio {
                 }
             }))
             .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| {
-                if s.start.is_some() {
+                if s.zoom_drag {
+                    s.zoom_slider(e.position);
+                    cx.notify()
+                } else if let Some((start, center)) = s.pan {
+                    let b = s.bounds.get();
+                    let (sw, sh) = (
+                        f32::from(b.size.width).max(1.),
+                        f32::from(b.size.height).max(1.),
+                    );
+                    s.center = (
+                        center.0 - f32::from(e.position.x - start.x) / sw,
+                        center.1 - f32::from(e.position.y - start.y) / sh,
+                    );
+                    s.clamp_view();
+                    cx.notify()
+                } else if s.start.is_some() {
                     s.drag(e.position);
                     cx.notify()
                 }
@@ -2418,12 +2692,29 @@ impl Render for Studio {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|s, e: &MouseUpEvent, _, cx| {
+                    if s.zoom_drag {
+                        s.zoom_drag = false;
+                        cx.notify()
+                    }
+                    if s.pan.is_some() {
+                        s.pan = None;
+                        cx.notify()
+                    }
                     if s.start.is_some() {
                         s.drag(e.position);
                         s.start = None;
                         if s.region.is_some_and(|r| r[2] < 0.002 || r[3] < 0.002) {
                             s.region = None
                         }
+                        cx.notify()
+                    }
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Middle,
+                cx.listener(|s, _, _, cx| {
+                    if s.pan.is_some() {
+                        s.pan = None;
                         cx.notify()
                     }
                 }),
