@@ -526,6 +526,7 @@ impl Studio {
         }
         self.page = Page::Controls;
         let m = &self.cat.models[i];
+        let changed = self.cfg.last != m.id;
         self.cfg.last = m.id.clone();
         self.status = if m.missing.is_empty() {
             m.id.clone()
@@ -534,6 +535,9 @@ impl Studio {
         };
         self.error = !m.missing.is_empty();
         self.load(self.cfg.settings(m), cx);
+        if changed && let Err(e) = self.cfg.save() {
+            self.fail(e)
+        }
     }
     fn load(&mut self, s: Settings, cx: &mut Context<Self>) {
         self.fields.clear();
