@@ -149,6 +149,9 @@ pub struct Config {
     pub presets: BTreeMap<String, Settings>,
     #[serde(default)]
     pub last: String,
+    /// Last upscale model chosen in the editor toolbar.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub upscale: String,
     /// UI language ("ko" or "en"); unset follows the Windows display language.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lang: Option<String>,
@@ -161,6 +164,7 @@ impl Default for Config {
             size: None,
             presets: BTreeMap::new(),
             last: String::new(),
+            upscale: String::new(),
             lang: None,
         }
     }

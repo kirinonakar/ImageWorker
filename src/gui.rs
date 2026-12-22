@@ -725,6 +725,19 @@ impl Studio {
             self.fail(e)
         }
     }
+    /// 업스케일 모델 선택을 저장해 다음 실행에서도 이어지게 한다.
+    fn remember_upscale(&mut self, id: String) {
+        self.settings.upscale = id.clone();
+        if self.cfg.upscale == id {
+            return;
+        }
+        let mut updated = self.cfg.clone();
+        updated.upscale = id;
+        match updated.save() {
+            Ok(()) => self.cfg = updated,
+            Err(e) => self.fail(e),
+        }
+    }
     fn load(&mut self, s: Settings, cx: &mut Context<Self>) {
         self.fields.clear();
         for (k, v) in json!(&s).as_object().unwrap() {
@@ -761,6 +774,9 @@ impl Studio {
         self.mp.update(cx, |f, cx| f.set_text(text, cx));
         self.ratio_open = false;
         self.settings = s;
+        if !self.cfg.upscale.is_empty() && self.cat.upscalers.contains_key(&self.cfg.upscale) {
+            self.settings.upscale = self.cfg.upscale.clone();
+        }
         self.apply_input_size(cx);
     }
     fn read(&self, cx: &App) -> Result<Settings> {
@@ -1336,7 +1352,7 @@ impl Studio {
                             .hover(|d| d.bg(rgb(0x354455)))
                             .child(t("사용 안 함", "None"))
                             .on_click(cx.listener(|s, _, _, cx| {
-                                s.settings.upscale.clear();
+                                s.remember_upscale(String::new());
                                 s.page = Page::Controls;
                                 cx.notify()
                             })),
@@ -1361,7 +1377,7 @@ impl Studio {
                             .child(label(u.arch.clone()).text_color(rgb(ACCENT)))
                             .child(div().text_size(px(12.)).child(name.clone()))
                             .on_click(cx.listener(move |s, _, _, cx| {
-                                s.settings.upscale = name.clone();
+                                s.remember_upscale(name.clone());
                                 s.page = Page::Controls;
                                 cx.notify()
                             })),
