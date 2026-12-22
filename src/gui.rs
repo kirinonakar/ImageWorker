@@ -93,6 +93,16 @@ fn fmt_num(v: f32) -> String {
 fn mp_text(w: u32, h: u32) -> String {
     fmt_num(w as f32 * h as f32 / MEGAPIXEL)
 }
+fn size_status(prefix: &str, path: &std::path::Path) -> String {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    match image::image_dimensions(path) {
+        Ok((w, h)) => format!("{prefix}{name}   ·   {w} × {h}"),
+        Err(e) => format!("{prefix}{name}   ·   {e}"),
+    }
+}
 fn parse_ratio(text: &str) -> Option<(f32, f32)> {
     let t = text.trim().to_lowercase().replace(['x', '×', ':', '/'], ":");
     let mut parts = t.split(':').map(str::trim).filter(|s| !s.is_empty());
@@ -647,6 +657,9 @@ impl Studio {
         }
     }
     fn input(&mut self, path: Option<PathBuf>) {
+        if let Some(p) = &path {
+            self.status = size_status("", p);
+        }
         self.input = path;
         self.source = self.input.is_some();
         self.region = None;
@@ -1341,6 +1354,7 @@ impl Studio {
             path.display()
         );
         if mask {
+            self.status = size_status("마스크  ·  ", &path);
             self.mask = Some(path);
             self.region = None;
             self.source = true;
