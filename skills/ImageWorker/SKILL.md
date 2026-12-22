@@ -72,10 +72,10 @@ LoRA strength ranges from -4 to 4.
 
 ### Output and extension rules
 
-- If `-o` is omitted, the file is saved in the output folder under a unique name `iw-<timestamp>.<format>`. The default is the app's `output` folder; `--output-dir <path>` or the GUI output folder setting changes it.
+- If `-o` is omitted, the file is saved in the output folder under a name like `iw_<yyyyMMdd>_<hhmmss>.<format>` (local time; standalone upscale adds `-up` right before the extension, e.g. `iw_<yyyyMMdd>_<hhmmss>-up.<format>`). The default is the app's `output` folder; `--output-dir <path>` or the GUI output folder setting changes it.
 - If `--format` is omitted and `-o` has an extension, that extension is used as the format (`.jpg` means `jpeg`).
 - If `--format` and the `-o` extension differ, it is an error. Video models allow only `mp4`/`webp`/`avif`, and image models allow only `png`/`jpeg`/`webp`.
-- If a file already exists at the same path, the run fails, so use a new file name.
+- Auto-named files never overwrite: if the name is taken, `_01`, `_02` … is appended (`iw_<yyyyMMdd>_<hhmmss>_01.<format>`, `iw_<yyyyMMdd>_<hhmmss>-up_01.<format>`). An explicit `-o`/`output` path that already exists is an error.
 
 ### Editing and video rules
 

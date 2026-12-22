@@ -898,9 +898,12 @@ impl Studio {
                     .seed
                     .checked_add(i as i64)
                     .context(t("시드 범위 초과", "Seed out of range"))?;
-                next.output =
-                    job.output
-                        .with_extension(format!("{}.{}", i + 1, next.settings.format));
+                let stem = job.output.file_stem().unwrap_or_default().to_string_lossy();
+                next.output = unique_path(job.output.with_file_name(format!(
+                    "{stem}_{:02}.{}",
+                    i + 1,
+                    next.settings.format
+                )));
             }
             jobs.push(next);
         }
@@ -934,13 +937,11 @@ impl Studio {
         } else {
             "png".into()
         };
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos();
-        let output = self
-            .cfg
-            .output_dir()
-            .join(format!("iw-up-{stamp}.{format}"));
+        let output = unique_path(
+            self.cfg
+                .output_dir()
+                .join(format!("iw_{}-up.{format}", file_stamp())),
+        );
         let job = UpscaleJob {
             input: source,
             output: std::path::absolute(output)?,

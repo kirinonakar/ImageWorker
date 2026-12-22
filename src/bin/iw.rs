@@ -5,7 +5,6 @@ use serde_json::{Value, json};
 use std::{
     io::{BufRead, Write},
     path::PathBuf,
-    time::{SystemTime, UNIX_EPOCH},
 };
 #[derive(Parser)]
 #[command(version, about = "ImageWorker • native CUDA image and video studio")]
@@ -441,7 +440,6 @@ fn upscale_job(
         "output과 output_dir 중 하나만 지정하세요"
     );
     let upscaler = cat.upscaler(model)?;
-    let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let format = match format {
         Some(f) => f.to_ascii_lowercase(),
         None => output
@@ -458,7 +456,9 @@ fn upscale_job(
             .unwrap_or_else(|| "png".into()),
     };
     let dir = output_dir.unwrap_or_else(|| cfg.output_dir());
-    let output = output.unwrap_or_else(|| dir.join(format!("iw-up-{stamp}.{format}")));
+    let output = output.unwrap_or_else(|| {
+        unique_path(dir.join(format!("iw_{}-up.{format}", file_stamp())))
+    });
     let job = UpscaleJob {
         input: std::path::absolute(input)?,
         output: std::path::absolute(output)?,

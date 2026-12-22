@@ -25,6 +25,51 @@ pub fn home() -> PathBuf {
                 .to_owned()
         })
 }
+/// 파일명에 넣을 현재 로컬 시각을 `yyyyMMdd_HHmmss` 형식으로 만든다.
+pub fn file_stamp() -> String {
+    #[repr(C)]
+    #[derive(Default)]
+    struct WinTime {
+        year: u16,
+        month: u16,
+        day_of_week: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        milliseconds: u16,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetLocalTime(time: *mut WinTime);
+    }
+    let mut t = WinTime::default();
+    unsafe { GetLocalTime(&mut t) };
+    format!(
+        "{:04}{:02}{:02}_{:02}{:02}{:02}",
+        t.year, t.month, t.day, t.hour, t.minute, t.second
+    )
+}
+/// 같은 이름의 파일이 이미 있으면 뒤에 `_01`, `_02` … 를 붙여 빈 경로를 찾는다.
+pub fn unique_path(path: PathBuf) -> PathBuf {
+    if !path.exists() {
+        return path;
+    }
+    let stem = path
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let ext = path
+        .extension()
+        .map(|x| format!(".{}", x.to_string_lossy()))
+        .unwrap_or_default();
+    let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+    (1u32..)
+        .map(|i| dir.join(format!("{stem}_{i:02}{ext}")))
+        .find(|p| !p.exists())
+        .unwrap()
+}
 /// Rule-based positive prompt expansion.
 pub fn enhance_prompt(prompt: &str) -> String {
     let base = prompt.trim().trim_end_matches(['.', '!']).trim();
@@ -877,7 +922,9 @@ impl Request {
             s.seed = (stamp % 2147483647) as i64
         }
         let dir = self.output_dir.unwrap_or_else(|| cfg.output_dir());
-        let output = self.output.unwrap_or_else(|| dir.join(format!("iw-{stamp}.{}", s.format)));
+        let output = self
+            .output
+            .unwrap_or_else(|| unique_path(dir.join(format!("iw_{}.{}", file_stamp(), s.format))));
         let mut adapters = vec![];
         for l in &s.loras {
             adapters.push((
