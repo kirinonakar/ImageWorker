@@ -104,6 +104,13 @@ fn size_status(prefix: &str, path: &std::path::Path) -> String {
         Err(e) => format!("{prefix}{name}   ·   {e}"),
     }
 }
+fn display_name(id: &str) -> String {
+    id.rsplit('/')
+        .next()
+        .unwrap_or(id)
+        .trim_end_matches(".safetensors")
+        .to_string()
+}
 fn fmt_duration(d: Duration) -> String {
     let secs = d.as_secs();
     let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
@@ -269,6 +276,8 @@ struct Studio {
     enhance: bool,
     started: Option<Instant>,
     progress: Option<(&'static str, u32, u32)>,
+    loading: String,
+    diffusion_upscale: bool,
     commands: mpsc::Sender<Command>,
     events: Sender<Event>,
     cancel: Arc<AtomicBool>,
@@ -435,6 +444,8 @@ impl Studio {
             enhance: false,
             started: None,
             progress: None,
+            loading: String::new(),
+            diffusion_upscale: false,
             commands: tx,
             events,
             cancel,
@@ -511,27 +522,43 @@ impl Studio {
             Event::Loaded(Err(e)) => self.fail(e),
             Event::Progress(s) => {
                 let mut words = s.split_whitespace();
-                let phase = match words.next() {
-                    Some("sampling") => "샘플링",
-                    Some("loading") => "모델 불러오는 중",
-                    Some("vae_decode") => "이미지 디코딩",
-                    Some("executing") => "실행 중",
+                let stage = words.next().unwrap_or_default();
+                let phase = match stage {
+                    "sampling" => "샘플링",
+                    "loading" => "모델 불러오는 중",
+                    "vae_encode" => "이미지 인코딩",
+                    "vae_decode" => "이미지 디코딩",
+                    "executing" => "실행 중",
                     _ => "준비 중",
                 };
                 let done = words.next().and_then(|w| w.parse::<u32>().ok());
                 let total = words.next().and_then(|w| w.parse::<u32>().ok());
-                self.status = match (done, total) {
-                    (Some(current), Some(total)) if total > 0 => {
-                        format!("{phase}   {current} / {total}")
+                if self.diffusion_upscale && stage != "loading" {
+                    // The DGL tile pipeline alternates vae_encode/vae_decode per tile;
+                    // keep one steady label while the diffusion upscaler runs.
+                    self.status = "업스케일 중".into();
+                    self.progress = None;
+                } else {
+                    let mut text = if stage == "loading" && !self.loading.is_empty() {
+                        format!("{phase}   ·   {}", self.loading)
+                    } else {
+                        phase.to_owned()
+                    };
+                    if let (Some(current), Some(total)) = (done, total)
+                        && total > 0
+                    {
+                        text.push_str(&format!("   {current} / {total}"));
                     }
-                    _ => phase.to_owned(),
-                };
-                match (done, total) {
-                    (Some(done), Some(total)) if total > 0 => {
-                        self.progress = Some((phase, done, total));
+                    self.status = text;
+                    match (done, total) {
+                        (Some(done), Some(total)) if total > 0 => {
+                            self.progress = Some((phase, done, total));
+                        }
+                        _ if self.progress.is_some_and(|(p, ..)| p != phase) => {
+                            self.progress = None
+                        }
+                        _ => {}
                     }
-                    _ if self.progress.is_some_and(|(p, ..)| p != phase) => self.progress = None,
-                    _ => {}
                 }
             }
             Event::Done(result, last) => {
@@ -578,6 +605,7 @@ impl Studio {
                 self.warm = result.is_ok();
                 self.progress = None;
                 self.started = None;
+                self.diffusion_upscale = false;
                 match result {
                     Ok(v) => {
                         let path = PathBuf::from(v["path"].as_str().unwrap_or_default());
@@ -698,12 +726,22 @@ impl Studio {
                 .get(self.current)
                 .context("모델을 선택하세요")?;
             let job = self.cat.enhance_job(&self.prompt.read(cx).text(), s.vram)?;
+            self.loading = job
+                .llm_path
+                .file_name()
+                .map(|n| {
+                    n.to_string_lossy()
+                        .trim_end_matches(".safetensors")
+                        .to_string()
+                })
+                .unwrap_or_else(|| "MOSS".into());
             self.cancel.store(false, Ordering::Relaxed);
             self.commands.send(Command::Enhance(job))?;
             self.busy = true;
             self.error = false;
             self.started = Some(Instant::now());
             self.progress = None;
+            self.diffusion_upscale = false;
             self.status = "프롬프트 확장 중…".into();
             return Ok(());
         }
@@ -718,6 +756,8 @@ impl Studio {
             .models
             .get(self.current)
             .context("모델을 선택하세요")?;
+        self.loading = display_name(&model.id);
+        self.diffusion_upscale = false;
         let region = self.region.map(|[x, y, w, h]| {
             let x0 = (x * s.width as f32) as u32;
             let y0 = (y * s.height as f32) as u32;
@@ -784,6 +824,8 @@ impl Studio {
         .context("업스케일할 이미지가 없습니다")?;
         let settings = self.read(cx)?;
         let upscaler = self.cat.upscaler(&self.settings.upscale)?;
+        self.loading = display_name(&self.settings.upscale);
+        self.diffusion_upscale = upscaler.diffusion();
         let format = if matches!(settings.format.as_str(), "png" | "jpeg" | "webp") {
             settings.format.clone()
         } else {
@@ -1587,21 +1629,9 @@ impl Studio {
         let w = (f32::from(viewport.width) - 406.).max(100.);
         let h = (f32::from(viewport.height) - if self.history.is_empty() { 365. } else { 425. })
             .max(80.);
-        let ratio = if self.source {
-            let dim = |k: &str| {
-                self.fields[k]
-                    .read(cx)
-                    .text()
-                    .parse::<u32>()
-                    .unwrap_or(1024)
-                    .clamp(64, 4096) as f32
-            };
-            dim("width") / dim("height")
-        } else {
-            image::image_dimensions(path)
-                .map(|(x, y)| x as f32 / y as f32)
-                .unwrap_or(1.)
-        };
+        let ratio = image::image_dimensions(path)
+            .map(|(x, y)| x as f32 / y as f32)
+            .unwrap_or(1.);
         let (pw, ph) = (w.min(h * ratio), h.min(w / ratio));
         let bounds = self.bounds.clone();
         let mut surface = div()

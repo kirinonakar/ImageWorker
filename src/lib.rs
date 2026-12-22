@@ -278,7 +278,7 @@ impl Model {
             batched_cfg: false,
             loras: vec![],
             upscale: String::new(),
-            upscale_scale: 0.,
+            upscale_scale: 2.,
         }
     }
 }

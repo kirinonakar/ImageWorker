@@ -59,7 +59,7 @@ For `-m/--model`, pass the full ID from the `models` list or a unique substring.
 | `--high-lora <name[:weight]>` | For Wan 2.2 high-noise, only when the family is Wan22 |
 | `--count <n>` | 1–100. With `-o`, only count=1 is allowed |
 | `--upscale <id>` | Upscaler ID from the `upscalers` list, applied to the result image |
-| `--upscale-scale <n>` | Total scale for the upscale pass. 0 (default) uses the model scale once |
+| `--upscale-scale <n>` | Total scale for the upscale pass. Default 2; 0 uses the model scale once |
 
 LoRA strength ranges from -4 to 4.
 
