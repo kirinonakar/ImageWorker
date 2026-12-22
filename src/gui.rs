@@ -2463,7 +2463,7 @@ impl Render for Studio {
             .child(
                 row()
                     .child(
-                        button("lang", t("EN", "한글"), false)
+                        button("lang", t("EN", "KO"), false)
                             .h(px(28.))
                             .on_click(cx.listener(|s, _, _, cx| {
                                 let en = !english();
@@ -2504,6 +2504,14 @@ impl Render for Studio {
                                 cx.notify()
                             })),
                     )
+                    .child(
+                        button("mcp", t("MCP 설정", "MCP Settings"), self.mcp_open).on_click(
+                            cx.listener(|s, _, _, cx| {
+                                s.mcp_open ^= true;
+                                cx.notify()
+                            }),
+                        ),
+                    )
                     .child(button("root", t("모델 폴더", "Model folder"), false).on_click(
                         cx.listener(|s, _, _, cx| s.pick(Pick::Root, cx)),
                     ))
@@ -2526,17 +2534,9 @@ impl Render for Studio {
                 button("open", t("＋ 이미지 열기", "＋ Open image"), false)
                     .on_click(cx.listener(|s, _, _, cx| s.open(false, cx))),
             )
-            .child(
-                button("mcp", t("MCP 설정", "MCP Settings"), self.mcp_open).on_click(cx.listener(
-                    |s, _, _, cx| {
-                        s.mcp_open ^= true;
-                        cx.notify()
-                    },
-                )),
-            )
             .when(self.input.is_some(), |r| {
                 r.child(
-                    button("close", t("입력 제거", "Remove input"), false).on_click(
+                    button("close", t("닫기", "Close"), false).on_click(
                         cx.listener(|s, _, _, cx| {
                             s.input(None, cx);
                             cx.notify()
