@@ -621,6 +621,8 @@ struct Studio {
     mcp_open: bool,
     about_open: bool,
     enhance: bool,
+    /// 확장 후 바로 생성을 이어갈지 여부.
+    enhance_generate: bool,
     started: Option<Instant>,
     progress: Option<(&'static str, u32, u32)>,
     loading: String,
@@ -810,6 +812,7 @@ impl Studio {
             mcp_open: false,
             about_open: false,
             enhance: false,
+            enhance_generate: false,
             started: None,
             progress: None,
             loading: String::new(),
@@ -847,12 +850,18 @@ impl Studio {
             Event::Status(s) => self.stats = s,
             Event::Enhanced(result) => {
                 self.busy = false;
+                let generate = std::mem::take(&mut self.enhance_generate);
                 match result {
                     Ok(text) if !text.trim().is_empty() => {
                         let text = text.trim().to_string();
                         self.prompt.update(cx, |field, cx| field.set_text(text, cx));
-                        if let Err(e) = self.start(cx) {
-                            self.fail(e)
+                        if generate {
+                            if let Err(e) = self.start(cx) {
+                                self.fail(e)
+                            }
+                        } else {
+                            self.status =
+                                t("프롬프트를 확장했습니다", "Prompt enhanced").into();
                         }
                     }
                     Ok(_) => {
@@ -1127,32 +1136,43 @@ impl Studio {
     fn run(&mut self, cx: &mut Context<Self>) -> Result<()> {
         ensure!(!self.busy, t("이미 생성 중입니다", "Already generating"));
         if self.enhance && !self.prompt.read(cx).text().trim().is_empty() {
-            let s = self.read(cx)?;
-            self.cat
-                .models
-                .get(self.current)
-                .context(t("모델을 선택하세요", "Select a model"))?;
-            let job = self.cat.enhance_job(&self.prompt.read(cx).text(), s.vram)?;
-            self.loading = job
-                .llm_path
-                .file_name()
-                .map(|n| {
-                    n.to_string_lossy()
-                        .trim_end_matches(".safetensors")
-                        .to_string()
-                })
-                .unwrap_or_else(|| "MOSS".into());
-            self.cancel.store(false, Ordering::Relaxed);
-            self.commands.send(Command::Enhance(job))?;
-            self.busy = true;
-            self.error = false;
-            self.started = Some(Instant::now());
-            self.progress = None;
-            self.diffusion_upscale = false;
-            self.status = t("프롬프트 확장 중…", "Enhancing prompt…").into();
-            return Ok(());
+            return self.enhance_now(cx, true);
         }
         self.start(cx)
+    }
+    /// 프롬프트를 확장한다. `generate`가 참이면 확장 후 바로 생성을 시작한다.
+    fn enhance_now(&mut self, cx: &mut Context<Self>, generate: bool) -> Result<()> {
+        ensure!(!self.busy, t("이미 생성 중입니다", "Already generating"));
+        let prompt = self.prompt.read(cx).text();
+        ensure!(
+            !prompt.trim().is_empty(),
+            t("프롬프트를 입력하세요", "Enter a prompt")
+        );
+        let s = self.read(cx)?;
+        self.cat
+            .models
+            .get(self.current)
+            .context(t("모델을 선택하세요", "Select a model"))?;
+        let job = self.cat.enhance_job(&prompt, s.vram)?;
+        self.enhance_generate = generate;
+        self.loading = job
+            .llm_path
+            .file_name()
+            .map(|n| {
+                n.to_string_lossy()
+                    .trim_end_matches(".safetensors")
+                    .to_string()
+            })
+            .unwrap_or_else(|| "MOSS".into());
+        self.cancel.store(false, Ordering::Relaxed);
+        self.commands.send(Command::Enhance(job))?;
+        self.busy = true;
+        self.error = false;
+        self.started = Some(Instant::now());
+        self.progress = None;
+        self.diffusion_upscale = false;
+        self.status = t("프롬프트 확장 중…", "Enhancing prompt…").into();
+        Ok(())
     }
     /// 현재 설정으로 실행할 작업 묶음을 만든다.
     fn jobs(&mut self, cx: &mut Context<Self>) -> Result<Vec<Job>> {
@@ -3392,6 +3412,17 @@ impl Render for Studio {
                                     s.enhance ^= true;
                                     cx.notify()
                                 })),
+                            )
+                            .child(
+                                button("enhance-now", t("지금 확장", "Enhance now"), false)
+                                    .h(px(24.))
+                                    .text_size(px(12.))
+                                    .on_click(cx.listener(|s, _, _, cx| {
+                                        if let Err(e) = s.enhance_now(cx, false) {
+                                            s.fail(e)
+                                        }
+                                        cx.notify()
+                                    })),
                             ),
                     )
                     .child(row().child(label(t("연속 생성", "Batch count"))).children(
