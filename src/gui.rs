@@ -1728,14 +1728,14 @@ impl Render for Studio {
             )
             .when(self.input.is_some(), |r| {
                 r.child(
-                    button("src", "원본", self.source).on_click(cx.listener(|s, _, _, cx| {
-                        s.source = true;
+                    button("close", "입력 제거", false).on_click(cx.listener(|s, _, _, cx| {
+                        s.input(None);
                         cx.notify()
                     })),
                 )
                 .child(
-                    button("close", "입력 제거", false).on_click(cx.listener(|s, _, _, cx| {
-                        s.input(None);
+                    button("src", "원본", self.source).on_click(cx.listener(|s, _, _, cx| {
+                        s.source = true;
                         cx.notify()
                     })),
                 )
