@@ -855,7 +855,7 @@ impl Settings {
 }
 
 /// Reads safetensors tensor names without touching tensor data.
-fn safetensors_keys(path: &Path) -> Option<Vec<String>> {
+fn safetensors_header(path: &Path) -> Option<serde_json::Value> {
     use std::io::Read;
     let mut file = fs::File::open(path).ok()?;
     let mut len = [0u8; 8];
@@ -866,7 +866,11 @@ fn safetensors_keys(path: &Path) -> Option<Vec<String>> {
     }
     let mut buf = vec![0u8; size as usize];
     file.read_exact(&mut buf).ok()?;
-    let value: serde_json::Value = serde_json::from_slice(&buf).ok()?;
+    serde_json::from_slice(&buf).ok()
+}
+
+fn safetensors_keys(path: &Path) -> Option<Vec<String>> {
+    let value = safetensors_header(path)?;
     let keys = value
         .as_object()?
         .keys()
@@ -876,18 +880,11 @@ fn safetensors_keys(path: &Path) -> Option<Vec<String>> {
     Some(keys)
 }
 
-/// Kandinsky ImageSR weights the bundled stable-diffusion.cpp can load store baked
-/// modulation tables per block. ComfyUI conversions keep a linear modulation or
-/// dotted tensor names, which this build cannot read.
-pub fn kandinsky_compatible(path: &Path) -> bool {
-    let Some(keys) = safetensors_keys(path) else {
-        return true;
-    };
-    let has = |name: &str| {
-        keys.iter()
-            .any(|key| key == name || key.ends_with(&format!(".{name}")))
-    };
-    has("visual_modulation_table") && has("xattn_bias_table")
+/// Older ImageSR exports omit the seven lowest timesteps.
+fn kandinsky_short_schedule(path: &Path) -> bool {
+    safetensors_header(path)
+        .and_then(|h| h["time_embed_table"]["shape"][0].as_u64())
+        == Some(19)
 }
 
 /// Mirrors the image upscalers bundled stable-diffusion.cpp can load.

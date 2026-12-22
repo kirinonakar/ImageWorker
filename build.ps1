@@ -3,7 +3,6 @@ $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 $commit='b76a6c3a84194cfbfd3cc36c368a825c40129e48'
 $sd='native/sd'
-$patch=Join-Path $PSScriptRoot 'stable-diffusion.patch'
 function Invoke-GitQuiet([string[]]$Arguments) {
     $ErrorActionPreference = 'Continue'
     & git @Arguments 2>$null | Out-Null
@@ -19,16 +18,22 @@ if (!(Test-Path "$sd/.git")) {
     if ($LASTEXITCODE) { throw "Failed to select the supported C ABI" }
 }
 if ((git -C $sd rev-parse HEAD) -ne $commit) {throw "Please use stable-diffusion.cpp $commit"}
-if (!(Test-Path $patch)) { throw "Missing stable-diffusion.patch" }
 $patched=$false
-if ((Invoke-GitQuiet @('-C', $sd, 'apply', '--reverse', '--check', $patch)) -ne 0) {
-    git -C $sd apply $patch
-    if ($LASTEXITCODE) { throw "Failed to apply stable-diffusion.patch" }
-    $patched=$true
+foreach ($name in 'stable-diffusion.patch','kandinsky.patch') {
+    $patch=Join-Path $PSScriptRoot $name
+    if (!(Test-Path $patch)) { throw "Missing $name" }
+    if ((Invoke-GitQuiet @('-C', $sd, 'apply', '--reverse', '--check', $patch)) -ne 0) {
+        git -C $sd apply $patch
+        if ($LASTEXITCODE) { throw "Failed to apply $name" }
+        $patched=$true
+    }
 }
 if ($RebuildNative -or $patched -or !(Test-Path native/cuda/bin/stable-diffusion.dll)) {
     git -C $sd submodule update --init --depth 1 ggml thirdparty/cutlass
     if ($LASTEXITCODE) { throw "Failed to fetch ggml / CUTLASS" }
+    # Ninja may miss header dependencies in localized MSVC /showIncludes output.
+    $pch='native/cuda/CMakeFiles/stable-diffusion.dir/cmake_pch.hxx'
+    if (Test-Path $pch) { (Get-Item $pch).LastWriteTime=Get-Date }
     & .\build-native.cmd
     if ($LASTEXITCODE) { throw "CUDA build failed" }
 }

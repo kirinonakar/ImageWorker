@@ -1,0 +1,154 @@
+diff --git a/src/model/diffusion/kandinsky_imagesr.hpp b/src/model/diffusion/kandinsky_imagesr.hpp
+index 9d08487..9cf5898 100644
+--- a/src/model/diffusion/kandinsky_imagesr.hpp
++++ b/src/model/diffusion/kandinsky_imagesr.hpp
+@@ -29,6 +29,9 @@ namespace KandinskyImageSR {
+         };
+ 
+         bool flash = false;
++        bool linear_mod = false;
++        bool table_mod = false;
++        int rows = num_timesteps;
+         std::vector<Layer> layers;
+ 
+         static ImageSRConfig detect_from_weights(const String2TensorStorage& weights, const std::string& prefix) {
+@@ -36,6 +39,14 @@ namespace KandinskyImageSR {
+             const auto blocks = prefix + ".visual_transformer_blocks.";
+             config.flash      = weights.count(blocks + "0.self_attention.qkv.weight") != 0;
+             if (!config.flash) {
++                config.linear_mod = weights.count(blocks + "0.visual_modulation.out_layer.weight") != 0;
++                config.table_mod = weights.count(blocks + "0.visual_modulation.table") != 0;
++                auto time = weights.find(prefix + ".time_embed_table");
++                if (time == weights.end())
++                    throw std::runtime_error("missing ImageSR time table");
++                config.rows = int(time->second.ne[1]);
++                if (config.rows != num_timesteps && config.rows != 19)
++                    throw std::runtime_error("unsupported ImageSR time table");
+                 config.layers.resize(50, {model_dim / head_dim, 10240});
+                 return config;
+             }
+@@ -71,11 +82,16 @@ namespace KandinskyImageSR {
+     }
+ 
+     class VisualBlock : public GGMLBlock {
+-        int heads_;
++        int heads_, rows_;
++        bool table_mod_;
++        std::shared_ptr<Linear> modulation_;
+ 
+         void init_params(ggml_context* ctx, const String2TensorStorage&, std::string) override {
+-            params["visual_modulation_table"] = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 6 * model_dim, num_timesteps);
+-            params["xattn_bias_table"]        = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, model_dim, num_timesteps);
++            if (table_mod_)
++                params["visual_modulation.table"] = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 9 * model_dim, rows_);
++            else if (!modulation_)
++                params["visual_modulation_table"] = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 6 * model_dim, rows_);
++            params["xattn_bias_table"]        = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, model_dim, rows_);
+         }
+ 
+         ggml_tensor* project(GGMLRunnerContext* ctx, const char* name, ggml_tensor* x) {
+@@ -83,9 +99,12 @@ namespace KandinskyImageSR {
+         }
+ 
+     public:
+-        VisualBlock(const ImageSRConfig::Layer& layer, bool flash) : heads_(layer.heads) {
++        VisualBlock(const ImageSRConfig::Layer& layer, const ImageSRConfig& config)
++            : heads_(layer.heads), rows_(config.rows), table_mod_(config.table_mod) {
++            if (config.linear_mod)
++                blocks["visual_modulation.out_layer"] = modulation_ = std::make_shared<Linear>(time_dim, 9 * model_dim);
+             const int inner = heads_ * head_dim;
+-            if (flash) {
++            if (config.flash) {
+                 blocks["self_attention.qkv"] = std::make_shared<Linear>(model_dim, 3 * inner);
+             } else {
+                 for (const char* name : {"to_query", "to_key", "to_value"})
+@@ -99,11 +118,15 @@ namespace KandinskyImageSR {
+             blocks["feed_forward.out_layer"] = std::make_shared<Linear>(layer.ff_dim, model_dim, false);
+         }
+ 
+-        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* pe, int row, const VSR::LocalAttention* local) {
++        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* pe, int row, ggml_tensor* time, const VSR::LocalAttention* local) {
+             auto g          = ctx->ggml_ctx;
+-            auto modulation = params.at("visual_modulation_table");
++            auto modulation = modulation_ ? modulation_->forward(ctx, time)
++                                          : params.at(table_mod_ ? "visual_modulation.table" : "visual_modulation_table");
+             auto part       = [&](int index) {
+-                return ggml_view_1d(g, modulation, model_dim, row * modulation->nb[1] + index * model_dim * modulation->nb[0]);
++                // ComfyUI retains the cross-attention triplet. Its contribution is baked into xattn_bias_table.
++                if ((modulation_ || table_mod_) && index >= 3)
++                    index += 3;
++                return ggml_view_1d(g, modulation, model_dim, (modulation_ ? 0 : row) * modulation->nb[1] + index * model_dim * modulation->nb[0]);
+             };
+             auto h     = modulate(g, x, part(0), part(1));
+             auto heads = [&](ggml_tensor* t) {
+@@ -134,24 +157,28 @@ namespace KandinskyImageSR {
+     };
+ 
+     class Transformer : public GGMLBlock {
++        int rows_;
+         std::vector<std::shared_ptr<VisualBlock>> layers_;
+         std::shared_ptr<Linear> input_, modulation_, output_, bridge_;
+ 
+         void init_params(ggml_context* ctx, const String2TensorStorage&, std::string) override {
+-            params["time_embed_table"] = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, time_dim, num_timesteps);
++            params["time_embed_table"] = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, time_dim, rows_);
++            if (!modulation_)
++                params["out_layer.modulation.table"] = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2 * model_dim, rows_);
+             if (bridge_)
+                 params["bridge_bias"] = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, model_dim);
+         }
+ 
+     public:
+-        explicit Transformer(const ImageSRConfig& config) {
++        explicit Transformer(const ImageSRConfig& config) : rows_(config.rows) {
+             blocks["visual_embeddings.in_layer"] = input_ = std::make_shared<Linear>(64, model_dim);
+-            blocks["out_layer.modulation.out_layer"] = modulation_ = std::make_shared<Linear>(time_dim, 2 * model_dim);
++            if (!config.table_mod)
++                blocks["out_layer.modulation.out_layer"] = modulation_ = std::make_shared<Linear>(time_dim, 2 * model_dim);
+             blocks["out_layer.out_layer"] = output_ = std::make_shared<Linear>(model_dim, 64);
+             if (config.flash)
+                 blocks["bridge"] = bridge_ = std::make_shared<Linear>(model_dim, model_dim, false);
+             for (size_t i = 0; i < config.layers.size(); ++i) {
+-                layers_.push_back(std::make_shared<VisualBlock>(config.layers[i], config.flash));
++                layers_.push_back(std::make_shared<VisualBlock>(config.layers[i], config));
+                 blocks["visual_transformer_blocks." + std::to_string(i)] = layers_.back();
+             }
+         }
+@@ -166,13 +193,15 @@ namespace KandinskyImageSR {
+                 const auto before = ggml_used_mem(g);
+                 if (bridge_ && i == 35)
+                     x = ggml_add(g, ggml_add(g, x, bridge_->forward(ctx, x)), params.at("bridge_bias"));
+-                x = layers_[i]->forward(ctx, x, pe, row, local);
++                x = layers_[i]->forward(ctx, x, pe, row, time, local);
+                 // The fallback builds a masked attention graph per tile. Avoid exhausting the fixed ggml arena.
+                 if (local && !local->tiles.empty() && ggml_get_mem_size(g) - ggml_used_mem(g) < ggml_used_mem(g) - before)
+                     throw std::runtime_error("Kandinsky ImageSR Flash attention graph too large for this backend, reduce the output size");
+                 sd::ggml_graph_cut::mark_graph_cut(x, "imagesr.block." + std::to_string(i), "x");
+             }
+-            auto m = modulation_->forward(ctx, time);
++            auto m = modulation_ ? modulation_->forward(ctx, time) : params.at("out_layer.modulation.table");
++            if (!modulation_)
++                m = ggml_view_1d(g, m, 2 * model_dim, row * m->nb[1]);
+             x      = modulate(g, x, ggml_view_1d(g, m, model_dim, 0), ggml_view_1d(g, m, model_dim, model_dim * m->nb[0]));
+             return DiT::unpatchify(ctx, output_->forward(ctx, x), latent->ne[1] / 2, latent->ne[0] / 2, 2, 2, true);
+         }
+@@ -214,7 +243,9 @@ namespace KandinskyImageSR {
+             } else if (shape[0] != 128 || shape[1] != 128) {
+                 throw std::runtime_error("Kandinsky ImageSR requires a 128x128 latent");
+             }
+-            const auto row = std::find_if(std::begin(baked_timesteps), std::end(baked_timesteps),
++            // The 19-row release starts at sigma 0.07, omitting the low-noise 1x schedule.
++            const auto first = std::end(baked_timesteps) - config.rows;
++            const auto row = std::find_if(first, std::end(baked_timesteps),
+                                           [&](float t) { return std::abs(t - times[0]) <= 1e-3f; });
+             if (row == std::end(baked_timesteps))
+                 throw std::runtime_error("timestep is not baked in the Kandinsky ImageSR checkpoint");
+@@ -225,7 +256,7 @@ namespace KandinskyImageSR {
+                 auto gf       = new_graph_custom(config.flash ? MAX_GRAPH_SIZE : 1 << 16);
+                 auto ctx      = get_context(gf);
+                 auto rotation = config.flash ? local.inputs.rope(&ctx, width, height, {0}, {32, 48, 48}) : make_input(pe);
+-                auto out      = model.forward(&ctx, make_input(latent), rotation, int(row - baked_timesteps), config.flash ? &local : nullptr);
++                auto out      = model.forward(&ctx, make_input(latent), rotation, int(row - first), config.flash ? &local : nullptr);
+                 ggml_build_forward_expand(gf, out);
+                 return gf;
+             };

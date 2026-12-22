@@ -200,7 +200,17 @@ fn mcp_stdio() -> Result<()> {
         .collect::<Result<Vec<_>, _>>()?;
     assert_eq!(lines.len(), 5);
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "imageworker");
-    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 4);
+    let mut names = lines[1]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        ["generate", "loras", "models", "release_memory", "upscale", "upscalers"]
+    );
     assert_eq!(lines[2]["result"]["isError"], false);
     assert_eq!(lines[3]["result"]["isError"], true);
     assert_eq!(lines[4]["result"]["isError"], false);

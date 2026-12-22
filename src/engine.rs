@@ -452,13 +452,6 @@ impl Engine {
         factor: u32,
         vram: f64,
     ) -> Result<image::RgbImage> {
-        ensure!(
-            kandinsky_compatible(dit),
-            "{} 는 현재 엔진이 읽을 수 없는 Kandinsky ImageSR 형식입니다(ComfyUI 변환본). \
-             공식 Kandinsky-ImageSR-2.0 체크포인트(INT8-ConvRot 또는 BF16 transformer)를 \
-             diffusion_models 폴더에 넣고 선택하세요.",
-            dit.file_name().unwrap_or_default().to_string_lossy()
-        );
         let (w, h) = image.dimensions();
         let (tw, th) = scaled_dimensions(w, h, factor as f32)?;
         let dir = tempfile::tempdir()?;
@@ -667,7 +660,7 @@ var {
     input_path = @INPUT@
     output_path = @OUTPUT@
     upscale_factor = @FACTOR@
-    creativity = 4
+    creativity = @LEVEL@
 }
 
 fn calibrated_timestep(factor, level) {
@@ -765,10 +758,41 @@ fn kandinsky_upscale_script(
     output: &Path,
     factor: u32,
 ) -> String {
+    // At 1x, level 5 (sigma 0.07) is the first available row in 19-step exports.
+    let level = if factor == 1 && kandinsky_short_schedule(dit) {
+        "5"
+    } else {
+        "4"
+    };
     KANDINSKY_UPSCALE
+        .replace("@LEVEL@", level)
         .replace("@DIT@", &dgl_path(dit))
         .replace("@VAE@", &dgl_path(vae))
         .replace("@INPUT@", &dgl_path(input))
         .replace("@OUTPUT@", &dgl_path(output))
         .replace("@FACTOR@", &factor.to_string())
+}
+
+#[cfg(test)]
+mod kandinsky_tests {
+    use super::*;
+
+    #[test]
+    fn selects_available_timestep_for_each_export() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("dit.safetensors");
+        for rows in [19, 26] {
+            let header = serde_json::json!({"time_embed_table": {"shape": [rows, 512]}});
+            let data = serde_json::to_vec(&header)?;
+            let mut file = (data.len() as u64).to_le_bytes().to_vec();
+            file.extend(data);
+            std::fs::write(&path, file)?;
+            for factor in [1, 2, 4] {
+                let script = kandinsky_upscale_script(&path, &path, &path, &path, factor);
+                let level = if rows == 19 && factor == 1 { 5 } else { 4 };
+                assert!(script.contains(&format!("creativity = {level}")));
+            }
+        }
+        Ok(())
+    }
 }

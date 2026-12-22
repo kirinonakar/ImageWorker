@@ -63,6 +63,8 @@ Windows x64용 Rust + GPUI 이미지 및 동영상 생성 앱입니다. 추론�
 
 업스케일은 `upscale_models`·`upscalers`·`esrgan` 폴더(RealESRGAN, MoSR)와 `diffusion_models`의 Kandinsky ImageSR을 자동으로 찾습니다. `generate`에는 `--upscale <id>`와 `--upscale-scale <배율>`(0이면 모델 기본 배율)을, 별도 실행에는 `iw.exe upscale -i 입력 -m <id> --scale <배율>`을 사용합니다. 모델 파일이 지원 아키텍처가 아니면 목록에 나오지 않습니다(예: DAT, SwinIR, HAT).
 
+Kandinsky ImageSR 2.0은 공식 가중치와 ComfyUI용 BF16 및 FP8 파일을 변환 없이 읽습니다. FLUX VAE(`ae.safetensors`)가 필요합니다. 19개 시점만 저장된 모델은 1배 보정에서 사용 가능한 최소 노이즈 값(0.07)을 사용합니다. 2배와 4배는 기존 설정을 유지합니다.
+
 `iw.exe batch`의 표준 입력에 한 줄에 하나씩 JSON 요청을 보냅니다. 요청의 `output`으로 저장 파일을, `output_dir`로 자동 이름 저장 폴더를 지정할 수 있습니다. `clear` 한 줄은 해당 세션의 추론 메모리를 정리합니다.
 
 ```json
@@ -89,6 +91,6 @@ MCP 클라이언트의 stdio 서버 설정 예시입니다. GUI 툴바의 **MCP 
 
 ## 소스 빌드
 
-Windows x64, Rust 1.100.1 MSVC, Visual Studio 2026 Community의 MSVC 14.44 및 Ninja, CMake, CUDA Toolkit 13.0, Git, FFmpeg와 FFprobe를 사용합니다. 소스 루트에서 `.\build.ps1 -Test`를 실행합니다. 첫 빌드에는 네트워크가 필요합니다. `native` 폴더는 백업하지 않아도 되며 없거나 손상되면 `build.ps1`이 stable-diffusion.cpp를 다시 클론해 `stable-diffusion.patch`를 적용합니다. 네이티브 엔진을 다시 빌드하려면 `-RebuildNative`를 추가합니다. `tests/live-mcp.ps1`은 실제 GPU로 Z-Image Turbo 세 장을 생성하며 캐시 및 60초 만료를 검사합니다.
+Windows x64, Rust 1.100.1 MSVC, Visual Studio 2026 Community의 MSVC 14.44 및 Ninja, CMake, CUDA Toolkit 13.0, Git, FFmpeg와 FFprobe를 사용합니다. 소스 루트에서 `.\build.ps1 -Test`를 실행합니다. 첫 빌드에는 네트워크가 필요합니다. `native` 폴더는 백업하지 않아도 되며 없거나 손상되면 `build.ps1`이 stable-diffusion.cpp를 다시 클론해 `stable-diffusion.patch`와 `kandinsky.patch`를 적용합니다. 네이티브 엔진을 다시 빌드하려면 `-RebuildNative`를 추가합니다. `tests/live-mcp.ps1`은 실제 GPU로 Z-Image Turbo 세 장을 생성하며 캐시 및 60초 만료를 검사합니다.
 
 엔진은 [stable-diffusion.cpp b76a6c3](https://github.com/leejet/stable-diffusion.cpp/tree/b76a6c3a84194cfbfd3cc36c368a825c40129e48)와 해당 버전의 GGML, CUTLASS입니다. 토크나이저는 [OpenMOSS-Team/MOSS-Image-Base](https://huggingface.co/OpenMOSS-Team/MOSS-Image-Base/tree/main/tokenizer)에서 받습니다. 모델 가중치는 포함하지 않으며 각 모델의 사용 조건을 따릅니다.
