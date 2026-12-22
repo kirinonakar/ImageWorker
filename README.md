@@ -1,6 +1,6 @@
 # ImageWorker
 
-An image and video generation app for Windows x64, built with Rust + GPUI. Inference is powered by [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp) and GGML CUDA. It runs without Python, a ComfyUI server, or an internet connection.
+An image and video generation app for Windows x64, built with Rust + GPUI. Inference is powered by [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp) and GGML CUDA.
 
 [Download for Windows](https://github.com/kirinonakar/ImageWorker/releases/latest)
 
