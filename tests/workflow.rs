@@ -79,6 +79,25 @@ fn scan_and_pair() -> Result<()> {
     Ok(())
 }
 #[test]
+fn hires_fix_is_opt_in_for_sdxl_only() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cat = catalog(dir.path())?;
+    let model = cat.find("/a.")?;
+    let mut settings = model.defaults();
+    assert!(!settings.hires_fix);
+    settings.hires_fix = true;
+    assert!(settings.validate(cat.find("z_image")?).is_err());
+    let req = json!({
+        "model":model.id, "prompt":"generate",
+        "output":dir.path().join("result.png"),
+        "settings":{"width":320,"height":240,"hires_fix":true}
+    });
+    let job = serde_json::from_value::<Request>(req)?.job(&cat, &Config::default())?;
+    assert!(job.settings.hires_fix);
+    Ok(())
+}
+
+#[test]
 fn settings_override_and_mask() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let cat = catalog(dir.path())?;

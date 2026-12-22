@@ -1622,6 +1622,17 @@ impl Studio {
                     )),
                 )
             })
+            .when(model.is_some_and(|m| m.family == Family::Sdxl), |c| {
+                c.child(
+                    row().justify_between().child(label("Hires fix")).child(
+                        button("hires-fix", "1.5×", self.settings.hires_fix)
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.settings.hires_fix ^= true;
+                                cx.notify()
+                            })),
+                    ),
+                )
+            })
             .child(self.pair(("steps", t("스텝", "Steps")), ("cfg", "CFG")))
             .child(self.pair(
                 ("sampler", t("샘플러", "Sampler")),

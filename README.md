@@ -57,6 +57,8 @@ Video encoding requires FFmpeg on `PATH`. MP4 uses H.264 with AAC when available
 
 For SDXL, drag a rectangle on the source or use `--region x,y,width,height` in output pixels. ImageWorker crops the selection with surrounding context, enlarges small crops toward 1024×1024 pixels of working area, and samples with a mask. It scales the result back, adjusts local color at the seam and feathers inside the selection. Describe the desired local detail and use Strength to control how much it changes. For exact preservation outside the selection, match the input dimensions and save as PNG without upscaling. Full-frame selections and file masks use the regular canvas.
 
+Enable **Hires fix 1.5×** in the SDXL settings, pass `--hires-fix` to `generate`, or set `"hires_fix": true` in JSON settings. It defaults to off. A second diffusion pass refines the enlarged latent at 0.35 denoising strength for up to 12 steps. A 1024×768 canvas becomes 1536×1152 before any optional external upscaler. Region coordinates still refer to the base canvas. With a selection, only the crop gets the second pass and the surrounding image is resized to match.
+
 ## CLI
 
 Run from the distribution folder in PowerShell. `--root` temporarily overrides the model folder and `--output-dir` the output folder for that invocation. The `IMAGEWORKER_HOME` environment variable changes where settings and default outputs are stored.

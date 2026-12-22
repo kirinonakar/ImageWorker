@@ -77,6 +77,9 @@ enum Cmd {
         /// Combine positive and negative guidance (uses more VRAM)
         #[arg(long)]
         batched_cfg: bool,
+        /// SDXL second diffusion pass at 1.5x resolution
+        #[arg(long)]
+        hires_fix: bool,
         #[arg(long, help = "relative filename[:weight], repeatable")]
         lora: Vec<String>,
         #[arg(long)]
@@ -183,6 +186,7 @@ fn main() -> Result<()> {
             tile,
             sage,
             batched_cfg,
+            hires_fix,
             lora,
             high_lora,
             count,
@@ -217,7 +221,12 @@ fn main() -> Result<()> {
             if let Some(x) = scale {
                 settings.insert("cfg".into(), json!(x));
             }
-            for (k, enabled) in [("tile", tile), ("sage", sage), ("batched_cfg", batched_cfg)] {
+            for (k, enabled) in [
+                ("tile", tile),
+                ("sage", sage),
+                ("batched_cfg", batched_cfg),
+                ("hires_fix", hires_fix),
+            ] {
                 if enabled {
                     settings.insert(k.into(), json!(true));
                 }
@@ -318,6 +327,7 @@ fn tools() -> Value {
     props["tile"] = json!({"type":"boolean"});
     props["sage"] = json!({"type":"boolean"});
     props["batched_cfg"] = json!({"type":"boolean"});
+    props["hires_fix"] = json!({"type":"boolean"});
     props["loras"] = json!({"type":"array","items":{"type":"object","required":["name","weight"],"properties":{"name":{"type":"string"},"weight":{"type":"number"},"high":{"type":"boolean"}}}});
     json!({"tools":[
     {"name":"models","description":"List model IDs, missing components, defaults and current settings","inputSchema":empty},

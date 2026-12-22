@@ -134,6 +134,8 @@ pub struct Settings {
     #[serde(default)]
     pub batched_cfg: bool,
     #[serde(default)]
+    pub hires_fix: bool,
+    #[serde(default)]
     pub loras: Vec<Lora>,
     /// Upscaler id from the catalog; empty disables upscaling.
     #[serde(default)]
@@ -356,6 +358,7 @@ impl Model {
             tile: self.video(),
             sage: false,
             batched_cfg: false,
+            hires_fix: false,
             loras: vec![],
             upscale: String::new(),
             upscale_scale: 2.,
@@ -979,6 +982,10 @@ impl Request {
 impl Settings {
     pub fn validate(&self, m: &Model) -> Result<()> {
         let s = self;
+        ensure!(
+            !s.hires_fix || m.family == Family::Sdxl,
+            "Hires fix는 SDXL에서만 사용할 수 있습니다"
+        );
         ensure!(
             (64..=4096).contains(&s.width)
                 && (64..=4096).contains(&s.height)

@@ -248,6 +248,14 @@ impl Engine {
             .map_or((s.width, s.height), |img| img.dimensions());
         opts.set("width", width)?;
         opts.set("height", height)?;
+        if s.hires_fix {
+            opts.set("hires.enabled", true)?;
+            opts.set("hires.upscaler", "latent_bicubic")?;
+            opts.set("hires.target_width", media::hires_size(width))?;
+            opts.set("hires.target_height", media::hires_size(height))?;
+            opts.set("hires.steps", s.steps.min(12))?;
+            opts.set("hires.denoising_strength", 0.35_f64)?;
+        }
         opts.set("sample.steps", s.steps)?;
         opts.set("sample.guidance.txt_cfg", s.cfg)?;
         opts.set("sample.method", s.sampler.as_str())?;
@@ -357,7 +365,11 @@ impl Engine {
             }
         }
         if let Some(pixels) = still {
-            let pixels = media::flatten_image(&inputs, pixels)?;
+            let pixels = if s.hires_fix {
+                inputs.finish_hires(pixels, s.width, s.height)?
+            } else {
+                media::flatten_image(&inputs, pixels)?
+            };
             let pixels: image::DynamicImage = match &j.upscale {
                 Some(ups) => {
                     let (rgb, _) = self.upscale_image(ups, pixels.to_rgb8(), s.vram)?;

@@ -16,7 +16,48 @@ struct Detail {
     canvas: RgbImage,
     crop: [u32; 4],
 }
+
+pub(crate) fn hires_size(n: u32) -> u32 {
+    n * 3 / 2
+}
+
+fn hires_rect([x, y, w, h]: [u32; 4]) -> [u32; 4] {
+    let left = hires_size(x);
+    let top = hires_size(y);
+    [left, top, hires_size(x + w) - left, hires_size(y + h) - top]
+}
+
 impl Inputs {
+    pub(crate) fn finish_hires(
+        mut self,
+        pixels: image::DynamicImage,
+        width: u32,
+        height: u32,
+    ) -> Result<image::DynamicImage> {
+        let (w, h) = (hires_size(width), hires_size(height));
+        self.region = self.region.map(hires_rect);
+        if let Some(detail) = &mut self.detail {
+            // The second pass refined only the crop. Composite it directly
+            // onto the larger canvas to preserve the newly sampled detail.
+            detail.canvas = image::imageops::resize(&detail.canvas, w, h, FilterType::Lanczos3);
+            detail.crop = hires_rect(detail.crop);
+            let mut rgb = pixels.into_rgb8();
+            self.blend(&mut rgb)?;
+            return Ok(rgb.into());
+        }
+        if let (Some(src), Some(mask)) = (&mut self.rgb, &mut self.mask) {
+            *src = image::imageops::resize(src, w, h, FilterType::Lanczos3);
+            *mask = image::imageops::resize(mask, w, h, FilterType::Nearest);
+        }
+        // The backend rounds diffusion dimensions to its model alignment.
+        let pixels = if (pixels.width(), pixels.height()) == (w, h) {
+            pixels
+        } else {
+            pixels.resize_exact(w, h, FilterType::Lanczos3)
+        };
+        flatten_image(&self, pixels)
+    }
+
     pub fn new(j: &Job) -> Result<Self> {
         let (w, h) = (j.settings.width, j.settings.height);
         let rgb = if let Some(p) = &j.input {
@@ -521,6 +562,32 @@ mod region_tests {
         restore_subtle_background(&src, &mut out, [8, 8, 48, 48]);
         assert_eq!(out[(32, 32)], src[(32, 32)]);
         assert_eq!(out[(31, 32)].0, [220, 180, 219]);
+    }
+
+    #[test]
+    fn hires_preserves_scaled_selection_and_mask_after_alignment() -> Result<()> {
+        let src = RgbImage::from_pixel(320, 240, Rgb([20; 3]));
+        let inputs = Inputs::sdxl_detail(src.clone(), [255, 175, 65, 65]);
+        let generated = RgbImage::from_pixel(512, 384, Rgb([220; 3]));
+        let out = inputs.finish_hires(generated.clone().into(), 320, 240)?.into_rgb8();
+        assert_eq!(out.dimensions(), (480, 360));
+        assert_eq!(out[(381, 359)].0, [20; 3]);
+        assert_eq!(out[(479, 261)].0, [20; 3]);
+        assert_eq!(out[(479, 359)].0, [220; 3]);
+
+        let inputs = Inputs {
+            rgb: Some(src),
+            mask: Some(GrayImage::from_fn(320, 240, |x, _| {
+                image::Luma([if x < 160 { 0 } else { 255 }])
+            })),
+            region: None,
+            detail: None,
+        };
+        let out = inputs.finish_hires(generated.into(), 320, 240)?.into_rgb8();
+        assert_eq!(out.dimensions(), (480, 360));
+        assert_eq!(out[(239, 180)].0, [20; 3]);
+        assert_eq!(out[(240, 180)].0, [220; 3]);
+        Ok(())
     }
 
     #[test]
