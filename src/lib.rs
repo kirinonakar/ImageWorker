@@ -219,6 +219,12 @@ pub struct Config {
     /// UI language ("ko" or "en"); unset follows the Windows display language.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lang: Option<String>,
+    /// CUDA runtime folder prepended to the worker PATH; empty keeps the default.
+    #[serde(default, skip_serializing_if = "empty_path")]
+    pub cuda: PathBuf,
+}
+fn empty_path(path: &PathBuf) -> bool {
+    path.as_os_str().is_empty()
 }
 impl Default for Config {
     fn default() -> Self {
@@ -230,6 +236,7 @@ impl Default for Config {
             last: String::new(),
             upscale: String::new(),
             lang: None,
+            cuda: PathBuf::new(),
         }
     }
 }

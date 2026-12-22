@@ -9,6 +9,8 @@ use std::{
     time::{Duration, Instant},
 };
 pub const IDLE: Duration = Duration::from_secs(600);
+pub const DEFAULT_CUDA: &str =
+    r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0\bin\x64";
 pub fn worker() -> Result<()> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
@@ -86,10 +88,17 @@ impl Drop for Process {
 #[derive(Default)]
 pub struct Session {
     process: Option<Process>,
+    cuda: PathBuf,
 }
 impl Session {
     pub fn clear(&mut self) {
         self.process = None
+    }
+    pub fn set_cuda(&mut self, cuda: PathBuf) {
+        if self.cuda != cuda {
+            self.cuda = cuda;
+            self.clear();
+        }
     }
     pub fn active(&mut self) -> bool {
         if self
@@ -103,9 +112,12 @@ impl Session {
     }
     fn spawn(&mut self) -> Result<()> {
         let exe = std::env::current_exe()?.with_file_name("iw.exe");
-        let mut paths = vec![PathBuf::from(
-            r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0\bin\x64",
-        )];
+        let cuda = if self.cuda.as_os_str().is_empty() {
+            PathBuf::from(DEFAULT_CUDA)
+        } else {
+            self.cuda.clone()
+        };
+        let mut paths = vec![cuda];
         paths.extend(std::env::split_paths(
             &std::env::var_os("PATH").unwrap_or_default(),
         ));

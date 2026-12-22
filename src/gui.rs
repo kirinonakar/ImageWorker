@@ -280,6 +280,7 @@ enum Command {
     Render(Vec<Job>),
     Enhance(TextJob),
     Upscale(UpscaleJob),
+    Cuda(PathBuf),
     Clear,
 }
 enum Event {
@@ -304,6 +305,7 @@ enum Pick {
     Image(bool),
     Root,
     Output,
+    Cuda,
 }
 struct Studio {
     cfg: Config,
@@ -408,6 +410,7 @@ impl Studio {
                         session.clear();
                         let _ = send.send_blocking(Event::Cleared);
                     }
+                    Command::Cuda(cuda) => session.set_cuda(cuda),
                     Command::Enhance(job) => {
                         let result = session.generate_text(&job);
                         let _ = send.send_blocking(Event::Enhanced(result));
@@ -604,6 +607,7 @@ impl Studio {
                     .position(|m| m.id == cfg.last)
                     .unwrap_or_default();
                 self.cfg = cfg;
+                let _ = self.commands.send(Command::Cuda(self.cfg.cuda.clone()));
                 apply_language(self.cfg.lang.as_deref());
                 self.cat = cat;
                 self.select(self.current, cx);
@@ -2416,6 +2420,23 @@ impl Studio {
                             Err(e) => s.fail(e),
                         }
                     }
+                    Pick::Cuda => {
+                        let mut updated = s.cfg.clone();
+                        updated.cuda = path.clone();
+                        match updated.save() {
+                            Ok(()) => {
+                                s.cfg = updated;
+                                let _ = s.commands.send(Command::Cuda(path.clone()));
+                                s.error = false;
+                                s.status = tr!(
+                                    "CUDA 경로  ·  {}",
+                                    "CUDA path  ·  {}",
+                                    path.display()
+                                );
+                            }
+                            Err(e) => s.fail(e),
+                        }
+                    }
                 }
                 cx.notify()
             });
@@ -2573,6 +2594,11 @@ impl Render for Studio {
                                 s.mcp_open ^= true;
                                 cx.notify()
                             }),
+                        ),
+                    )
+                    .child(
+                        button("cuda", t("CUDA 경로", "CUDA path"), false).on_click(
+                            cx.listener(|s, _, _, cx| s.pick(Pick::Cuda, cx)),
                         ),
                     )
                     .child(button("root", t("모델 폴더", "Model folder"), false).on_click(
