@@ -368,6 +368,7 @@ impl Studio {
             id: String::new(),
             family: Family::ZImageTurbo,
             missing: vec![],
+            preset_lora: None,
             files: BTreeMap::new(),
         }
         .defaults();
@@ -661,7 +662,7 @@ impl Studio {
         self.page = Page::Controls;
         let m = &self.cat.models[i];
         let changed = self.cfg.last != m.id;
-        let keep_size = !m.video();
+        let keep_size = !m.video() && m.preset_lora.is_none();
         self.cfg.last = m.id.clone();
         self.status = if m.missing.is_empty() {
             m.id.clone()
@@ -713,6 +714,7 @@ impl Studio {
         self.mp.update(cx, |f, cx| f.set_text(text, cx));
         self.ratio_open = false;
         self.settings = s;
+        self.apply_input_size(cx);
     }
     fn read(&self, cx: &App) -> Result<Settings> {
         let mut v = json!(&self.settings);
@@ -886,7 +888,15 @@ impl Studio {
             self.region = Some([a.min(x), b.min(y), (a - x).abs(), (b - y).abs()]);
         }
     }
-    fn input(&mut self, path: Option<PathBuf>) {
+    fn apply_input_size(&mut self, cx: &mut Context<Self>) {
+        if let Some(m) = self.cat.models.get(self.current)
+            && !self.cfg.presets.contains_key(&m.id)
+            && let Some((w, h)) = self.input.as_deref().and_then(|p| m.input_size(p))
+        {
+            self.set_size(w, h, cx);
+        }
+    }
+    fn input(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
         match &path {
             Some(p) => self.status = size_status("", p),
             None => {
@@ -903,6 +913,7 @@ impl Studio {
             }
         }
         self.input = path;
+        self.apply_input_size(cx);
         self.source = self.input.is_some();
         self.region = None;
         self.mask = None;
@@ -957,7 +968,12 @@ impl Studio {
         self.remember_size(mp);
     }
     fn remember_size(&mut self, mp: f32) {
-        if self.cat.models.get(self.current).is_none_or(Model::video) {
+        if self
+            .cat
+            .models
+            .get(self.current)
+            .is_none_or(|m| m.video() || m.preset_lora.is_some())
+        {
             return;
         }
         let size = SizeChoice {
@@ -1702,7 +1718,7 @@ impl Studio {
     fn open(&mut self, mask: bool, cx: &mut Context<Self>) {
         self.pick(Pick::Image(mask), cx)
     }
-    fn set_image(&mut self, path: PathBuf, mask: bool) -> Result<()> {
+    fn set_image(&mut self, path: PathBuf, mask: bool, cx: &mut Context<Self>) -> Result<()> {
         let ext = path
             .extension()
             .and_then(|x| x.to_str())
@@ -1719,7 +1735,7 @@ impl Studio {
             self.region = None;
             self.source = true;
         } else {
-            self.input(Some(path));
+            self.input(Some(path), cx);
         }
         Ok(())
     }
@@ -1748,7 +1764,7 @@ impl Studio {
             let _ = this.update(cx, |s, cx| {
                 match kind {
                     Pick::Image(mask) => {
-                        if let Err(e) = s.set_image(path, mask) {
+                        if let Err(e) = s.set_image(path, mask, cx) {
                             s.fail(e)
                         }
                     }
@@ -1914,7 +1930,7 @@ impl Render for Studio {
             .when(self.input.is_some(), |r| {
                 r.child(
                     button("close", "입력 제거", false).on_click(cx.listener(|s, _, _, cx| {
-                        s.input(None);
+                        s.input(None, cx);
                         cx.notify()
                     })),
                 )
@@ -2020,7 +2036,7 @@ impl Render for Studio {
                     .hover(|d| d.border_color(rgb(ACCENT)))
                     .child(img(p.clone()).size_full().object_fit(ObjectFit::Cover))
                     .on_click(cx.listener(move |s, _, _, cx| {
-                        s.input(Some(path.clone()));
+                        s.input(Some(path.clone()), cx);
                         cx.notify()
                     }))
             }))
@@ -2130,7 +2146,7 @@ impl Render for Studio {
                         )
                     })
                 }) {
-                    s.input(Some(path.to_owned()));
+                    s.input(Some(path.to_owned()), cx);
                     cx.notify()
                 }
             }))

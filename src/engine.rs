@@ -93,6 +93,7 @@ api! {
  sd_opt_set_bool(Ptr,Str,bool)->i32;
  sd_opt_set_int(Ptr,Str,i64)->i32;
  sd_opt_set_float(Ptr,Str,f64)->i32;
+ sd_opt_set_floats(Ptr,Str,*const f32,usize)->i32;
  sd_opt_set_tensor(Ptr,Str,Ptr)->i32;
  sd_opt_set_tensors(Ptr,Str,*const Ptr,usize)->i32;
  sd_opt_set_loras(Ptr,Str,*const Adapter,usize)->i32;
@@ -247,6 +248,16 @@ impl Engine {
         opts.set("sample.guidance.txt_cfg", s.cfg)?;
         opts.set("sample.method", s.sampler.as_str())?;
         opts.set("sample.scheduler", s.scheduler.as_str())?;
+        if let Some(sigmas) = j.model.sigmas(s) {
+            a.check(unsafe {
+                (a.sd_opt_set_floats)(
+                    opts.1.0,
+                    c"sample.sigmas".as_ptr(),
+                    sigmas.as_ptr(),
+                    sigmas.len(),
+                )
+            })?;
+        }
         opts.set("vae_tiling.enabled", s.tile)?;
         if video {
             opts.set("video_frames", s.frames)?;
@@ -467,6 +478,7 @@ impl Engine {
             family: Family::Flux1,
             files,
             missing: vec![],
+            preset_lora: None,
         };
         let mut settings = model.defaults();
         settings.vram = if vram == 0. { -1.5 } else { vram };

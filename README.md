@@ -23,9 +23,14 @@ Windows x64용 Rust + GPUI 이미지 및 동영상 생성 앱입니다. 추론�
 | FLUX.1 dev | 20 / 1 | CLIP L + T5 XXL + ae |
 | FLUX.3 Image Klein | 16 / 1 | Qwen3-VL 4B + FLUX.2 VAE |
 | Krea 2 Turbo | 8 / 1 | Qwen3-VL 4B + Wan 2.1 VAE |
+| `p_h3_image` | 8 / 1 | FL2VA + P-H3 Image LoRA, er_sde, 3360×2496 |
+| `pika_h3_flex_fl2va` | 6 / 1 | FL2VA + Pika Flex LoRA, lcm, 첫 프레임 기준 0.6MP |
+| `pika_h3_flex_ref2va` | 6 / 1 | REF2VA + Pika Flex LoRA, lcm, 1344×768 |
 | MiniMax-H3 Image | 6 / 1 | P-H3 인코더 + MiniMax-H3 Image VAE |
 | MiniMax-H3 FL2VA / REF2VA | 20 / 1 | P-H3 인코더 + 영상·오디오 VAE |
 | Wan 2.2 A14B | 20 / 3.5 | T2V 또는 I2V의 High/Low 쌍 + UMT5 XXL + Wan 2.1 VAE |
+
+세 워크플로 모델은 해당 LoRA 파일이 있으면 별도 항목으로 표시됩니다. 기본 LoRA 강도는 1이며 기본 스텝 수와 스케줄러 `auto`를 함께 사용하면 워크플로의 수동 시그마 배열을 적용합니다. Pika 두 모델은 24fps, 124프레임입니다. FL2VA는 입력이 없으면 1344×768을 사용합니다. P-H3의 별도 프롬프트 업샘플러는 포함되지 않습니다.
 
 이미지는 기본 1024×1024입니다. SD 1.5는 512×512입니다. SDXL, Z-Image, FLUX.1 등은 초기 이미지와 변경 강도를 사용합니다. 전용 인페인트 모델에는 마스크가 필요합니다. Ideogram, MOSS, Qwen, FLUX.3, Krea, MiniMax-H3 Image는 입력을 참조 이미지로 전달합니다. 이 경우 변경 강도는 쓰이지 않으며 사각형을 선택하면 모델에 위치와 주변 조명·원근·질감을 맞추라는 지시를 추가합니다. 정확한 영역 제한은 결과 합성 단계에서 적용합니다. 모델별 편집 능력과 필요 LoRA가 다릅니다. 프롬프트 **Enhance**는 모델이 이미 쓰는 LLM 텍스트 인코더를 생성 모드로 실행합니다(lm_head 가중치가 있는 인코더만 지원하며, 별도 텍스트 인코더나 외부 API는 쓰지 않습니다).
 

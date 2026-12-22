@@ -219,8 +219,35 @@ pub struct Model {
     pub family: Family,
     pub files: BTreeMap<String, PathBuf>,
     pub missing: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset_lora: Option<String>,
 }
+const PH3: &str = "p_h3_image";
+const PIKA_FL: &str = "pika_h3_flex_fl2va";
+const PIKA_REF: &str = "pika_h3_flex_ref2va";
+
 impl Model {
+    pub fn input_size(&self, path: &Path) -> Option<(u32, u32)> {
+        if self.id != PIKA_FL {
+            return None;
+        }
+        let (w, h) = image::image_dimensions(path).ok()?;
+        let scale = (0.6 * 1024.0 * 1024.0 / (w as f64 * h as f64)).sqrt();
+        let snap = |x: u32| ((x as f64 * scale / 32.).round_ties_even() as u32).clamp(2, 128) * 32;
+        Some((snap(w), snap(h)))
+    }
+
+    fn sigmas(&self, s: &Settings) -> Option<&'static [f32]> {
+        let values: &[f32] = match self.id.as_str() {
+            PH3 => &[
+                1., 0.984753, 0.967905, 0.951688, 0.925372, 0.881923, 0.810083, 0.528718, 0.,
+            ],
+            PIKA_FL | PIKA_REF => &[1., 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0.],
+            _ => return None,
+        };
+        (s.scheduler == "auto" && s.steps as usize + 1 == values.len()).then_some(values)
+    }
+
     pub fn video(&self) -> bool {
         matches!(self.family, Wan22 | MiniMaxH3)
     }
@@ -250,7 +277,7 @@ impl Model {
             Sd15 => (512, 512, 1, 24),
             _ => (1024, 1024, 1, 24),
         };
-        Settings {
+        let mut settings = Settings {
             width,
             height,
             steps,
@@ -279,7 +306,28 @@ impl Model {
             loras: vec![],
             upscale: String::new(),
             upscale_scale: 2.,
+        };
+        if let Some(name) = &self.preset_lora {
+            settings.loras.push(Lora {
+                name: name.clone(),
+                weight: 1.,
+                high: false,
+            });
+            if self.id == PH3 {
+                settings.width = 3360;
+                settings.height = 2496;
+                settings.seed = 573653164445910;
+                settings.steps = 8;
+                settings.sampler = "er_sde".into();
+            } else {
+                settings.width = 1344;
+                settings.height = 768;
+                settings.frames = 124;
+                settings.steps = 6;
+                settings.sampler = "lcm".into();
+            }
         }
+        settings
     }
 }
 const MOSS_LLM: &str = "qwen3.5_9b_int8";
@@ -421,6 +469,7 @@ impl Catalog {
                 family,
                 files: BTreeMap::new(),
                 missing: vec![],
+                preset_lora: None,
             };
             if id.starts_with("checkpoints/") {
                 m.files.insert("model_path".into(), p.clone());
@@ -494,6 +543,66 @@ impl Catalog {
                 }
             }
             cat.models.push(m);
+        }
+        // Each workflow is independently selectable even when it shares the diffusion weights.
+        for (id, base, lora) in [
+            (PH3, "fl2va", "p-h3-image_lora_bf16.safetensors"),
+            (PIKA_FL, "fl2va", "pika_h3_flex_fl2va_v1_bf16.safetensors"),
+            (
+                PIKA_REF,
+                "ref2va",
+                "pika_h3_flex_ref2va_v1_bf16.safetensors",
+            ),
+        ] {
+            let Some((name, _)) = cat
+                .loras
+                .iter()
+                .find(|(_, p)| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(lora)))
+            else {
+                continue;
+            };
+            let filename = format!("minimax_h3_{base}_pruned_int8_convrot.safetensors");
+            let mut model = Model {
+                id: id.into(),
+                family: if id == PH3 { MiniMaxH3Image } else { MiniMaxH3 },
+                files: BTreeMap::new(),
+                missing: vec![],
+                preset_lora: Some(name.clone()),
+            };
+            let mut require = |key: &str, file: &str, path: Option<&PathBuf>| {
+                if let Some(path) = path {
+                    model.files.insert(key.into(), path.clone());
+                } else {
+                    model.missing.push(file.into());
+                }
+            };
+            require(
+                "diffusion_model_path",
+                &filename,
+                weights
+                    .iter()
+                    .find(|(_, n, _)| n == &filename)
+                    .map(|(_, _, p)| p),
+            );
+            let mut part = |key: &str, file: &str| {
+                require(
+                    key,
+                    file,
+                    parts.iter().find(|(n, _)| n == file).map(|(_, p)| p),
+                )
+            };
+            if id == PH3 {
+                part(
+                    "llm_path",
+                    "p-h3-image_text_encoder_int8_convrot.safetensors",
+                );
+                part("vae_path", "p-h3-image_vae_int8_convrot.safetensors");
+            } else {
+                part("llm_path", "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors");
+                part("vae_path", "minimax_h3_video_vae_int8_convrot.safetensors");
+                part("audio_vae_path", "minimax_h3_audio_vae_fp32.safetensors");
+            }
+            cat.models.push(model);
         }
         cat.models.sort_by_key(|m| {
             (
@@ -745,6 +854,14 @@ impl Request {
                 ext.into()
             };
         }
+        if !cfg.presets.contains_key(&m.id)
+            && !self.settings.contains_key("width")
+            && !self.settings.contains_key("height")
+            && let Some((w, h)) = self.input.as_deref().and_then(|p| m.input_size(p))
+        {
+            v["width"] = w.into();
+            v["height"] = h.into();
+        }
         v.as_object_mut().unwrap().extend(self.settings);
         let mut s: Settings = serde_json::from_value(v)?;
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
@@ -921,6 +1038,59 @@ pub fn upscaler_architecture(path: &Path) -> Option<(&'static str, bool)> {
 mod tests {
     use super::*;
     #[test]
+    fn h3_workflow_models() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        for file in [
+            "unet/minimax_h3_fl2va_pruned_int8_convrot",
+            "unet/minimax_h3_ref2va_pruned_int8_convrot",
+            "text_encoders/p-h3-image_text_encoder_int8_convrot",
+            "text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq",
+            "vae/p-h3-image_vae_int8_convrot",
+            "vae/minimax_h3_video_vae_int8_convrot",
+            "vae/minimax_h3_audio_vae_fp32",
+            "loras/h3/p-h3-image_lora_bf16",
+            "loras/h3/pika_h3_flex_fl2va_v1_bf16",
+            "loras/h3/pika_h3_flex_ref2va_v1_bf16",
+        ] {
+            let path = root.join(format!("{file}.safetensors"));
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, [])?;
+        }
+        let cat = Catalog::scan(root)?;
+        assert_eq!(cat.models.len(), 5);
+        let cfg = Config::read_from(root)?;
+        let input = root.join("input.png");
+        image::RgbImage::new(16, 9).save(&input)?;
+        for (id, sampler, steps, size) in [
+            (PH3, "er_sde", 8, (3360, 2496)),
+            (PIKA_FL, "lcm", 6, (1056, 608)),
+            (PIKA_REF, "lcm", 6, (1344, 768)),
+        ] {
+            let job = Request {
+                model: id.into(),
+                input: (id != PH3).then(|| input.clone()),
+                prompt: "test".into(),
+                ..Default::default()
+            }.job(&cat, &cfg)?;
+            let m = job.model;
+            let mut s = job.settings;
+            assert_eq!(m.video(), id != PH3);
+            assert_eq!(m.reference(), id != PIKA_FL);
+            assert_eq!((s.width, s.height), size);
+            assert_eq!(s.sampler, sampler);
+            assert_eq!(s.steps, steps);
+            assert_eq!(job.adapters.len(), 1);
+            assert_eq!(job.adapters[0].1, 1.);
+            assert!(s.loras[0].name.starts_with("h3/"));
+            assert_eq!(m.sigmas(&s).unwrap().len(), steps as usize + 1);
+            s.steps += 1;
+            assert!(m.sigmas(&s).is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn preset_round_trip_and_reset() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut config = Config::read_from(dir.path())?;
@@ -928,6 +1098,7 @@ mod tests {
             id: "example".into(),
             files: Default::default(),
             missing: vec![],
+            preset_lora: None,
             family: Family::Sdxl,
         };
         let mut s = m.defaults();

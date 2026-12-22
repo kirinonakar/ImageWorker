@@ -32,7 +32,7 @@ fn layout() -> Result<()> {
         s.page = Page::Controls;
         s.settings.format = "webp".into();
         assert_eq!(s.read(cx).unwrap().format, "webp");
-        s.input(Some(file));
+        s.input(Some(file), cx);
         s.prompt.update(cx, |f, cx| {
             f.replace_text_in_range(None, "푸른 바다 · Red lighthouse", w, cx);
             assert_eq!(f.text(), "푸른 바다 · Red lighthouse");
