@@ -1559,6 +1559,30 @@ impl Studio {
             self.set_size(w, h, cx);
         }
     }
+    /// 입력 이미지에 맞춰 출력 크기를 조정한다. 모델 전용 크기가 있으면 그 값을 쓴다.
+    fn match_input_size(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.input.clone() else {
+            return;
+        };
+        let model_size = match self.cat.models.get(self.current) {
+            Some(m) if !m.video() => m.input_size(&path),
+            _ => return,
+        };
+        let (w, h) = match model_size {
+            Some(size) => size,
+            None => match image::image_dimensions(&path) {
+                Ok((w, h)) => {
+                    let scale = (4096. / (w.max(h) as f32)).min(1.);
+                    (snap32(w as f32 * scale), snap32(h as f32 * scale))
+                }
+                Err(e) => {
+                    self.fail(e.into());
+                    return;
+                }
+            },
+        };
+        self.set_size(w, h, cx);
+    }
     /// 하단 썸네일 목록에 경로를 추가한다. 이미 있으면 맨 앞으로 옮긴다.
     fn remember(&mut self, path: PathBuf) {
         self.history.retain(|p| p != &path);
@@ -1582,7 +1606,7 @@ impl Studio {
             }
         }
         self.input = path;
-        self.apply_input_size(cx);
+        self.match_input_size(cx);
         self.source = self.input.is_some();
         self.region = None;
         self.mask = None;
@@ -2066,20 +2090,8 @@ impl Studio {
                     )
                     .on_click(cx.listener(
                         |s, _, _, cx| {
-                            if let Some(path) = &s.input {
-                                match image::image_dimensions(path) {
-                                    Ok((w, h)) => {
-                                        let scale = (4096. / (w.max(h) as f32)).min(1.);
-                                        s.set_size(
-                                            snap32(w as f32 * scale),
-                                            snap32(h as f32 * scale),
-                                            cx,
-                                        );
-                                    }
-                                    Err(e) => s.fail(e.into()),
-                                }
-                                cx.notify()
-                            }
+                            s.match_input_size(cx);
+                            cx.notify()
                         },
                     )),
                 )
