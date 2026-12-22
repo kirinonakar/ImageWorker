@@ -105,7 +105,7 @@ impl BlockEditor {
         cx.notify();
     }
     pub fn new(text: String, font: gpui::Font, cx: &mut Context<Self>) -> Self {
-        let mut highlight: Hsla = rgb(0x62ddbc).into();
+        let mut highlight: Hsla = rgb(0x4da3ff).into();
         highlight.a = 0.28;
         let cursor = text.len();
         Self {
@@ -117,7 +117,7 @@ impl BlockEditor {
             selecting: false,
             font,
             ink: rgb(0xe8edf5).into(),
-            caret: rgb(0x62ddbc).into(),
+            caret: rgb(0x4da3ff).into(),
             highlight,
             measured: Rc::new(RefCell::new(None)),
             bounds: None,
@@ -126,6 +126,14 @@ impl BlockEditor {
 
     pub fn text(&self) -> String {
         self.text.to_string()
+    }
+
+    pub fn set_text(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.text = text.into();
+        self.selection = self.text.len()..self.text.len();
+        self.reversed = false;
+        self.marked = None;
+        cx.notify();
     }
 
     fn cursor(&self) -> usize {
@@ -821,7 +829,7 @@ impl Render for BlockEditor {
             .rounded(px(7.))
             .border_1()
             .border_color(rgb(if self.focus.is_focused(window) {
-                0x62ddbc
+                0x4da3ff
             } else {
                 0x343b48
             }))

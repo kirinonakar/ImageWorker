@@ -10,8 +10,9 @@ use walkdir::WalkDir;
 pub mod engine;
 pub mod media;
 pub mod session;
+pub mod sysmon;
 
-pub const ROOT: &str = r"D:\ASUNA\ComfyUI_bin\models";
+pub const ROOT: &str = r"D:\ComfyUI_windows_portable\ComfyUI\models";
 pub fn home() -> PathBuf {
     std::env::var_os("IMAGEWORKER_HOME")
         .map(PathBuf::from)
@@ -58,6 +59,8 @@ pub struct Lora {
 pub struct Config {
     pub root: PathBuf,
     #[serde(default)]
+    pub output: PathBuf,
+    #[serde(default)]
     pub presets: BTreeMap<String, Settings>,
     #[serde(default)]
     pub last: String,
@@ -66,12 +69,20 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             root: ROOT.into(),
+            output: PathBuf::new(),
             presets: BTreeMap::new(),
             last: String::new(),
         }
     }
 }
 impl Config {
+    pub fn output_dir(&self) -> PathBuf {
+        if self.output.as_os_str().is_empty() {
+            home().join("output")
+        } else {
+            self.output.clone()
+        }
+    }
     pub fn read() -> Result<Self> {
         Self::read_from(&home())
     }
@@ -479,9 +490,7 @@ impl Request {
             s.seed = (stamp % 2147483647) as i64
         }
         let output = self.output.unwrap_or_else(|| {
-            home()
-                .join("output")
-                .join(format!("iw-{stamp}.{}", s.format))
+            cfg.output_dir().join(format!("iw-{stamp}.{}", s.format))
         });
         let mut adapters = vec![];
         for l in &s.loras {

@@ -28,12 +28,18 @@ impl Inputs {
                     .into_luma8(),
             )
         } else if let Some([x, y, a, b]) = j.region {
+            // Soft edge: blend ramps across the rectangle border so edits meet the original.
+            let feather = (a.min(b) / 6).clamp(4, 48) as f32;
+            let (cx, cy) = (x as f32 + a as f32 * 0.5, y as f32 + b as f32 * 0.5);
+            let (hw, hh) = (a as f32 * 0.5, b as f32 * 0.5);
             Some(GrayImage::from_fn(w, h, |i, k| {
-                image::Luma([if i >= x && i < x + a && k >= y && k < y + b {
-                    255
-                } else {
-                    0
-                }])
+                let qx = (i as f32 + 0.5 - cx).abs() - hw;
+                let qy = (k as f32 + 0.5 - cy).abs() - hh;
+                let sd =
+                    (qx.max(0.).powi(2) + qy.max(0.).powi(2)).sqrt() + qx.max(qy).min(0.);
+                let t = (0.5 - sd / (2. * feather)).clamp(0., 1.);
+                let alpha = t * t * (3. - 2. * t);
+                image::Luma([(alpha * 255.).round() as u8])
             }))
         } else {
             None

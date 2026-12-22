@@ -13,7 +13,7 @@ fn layout() -> Result<()> {
         test.update_window(handle.into(), |_, w, cx| w.draw(cx).clear(cx))?;
         let image = test.capture_screenshot(handle.into())?;
         image::imageops::thumbnail(&image, 1240, 850).save(format!("target/{name}.png"))?;
-        assert!(image.pixels().any(|p| p[1] > 190 && p[0] < 150));
+        assert!(image.pixels().any(|p| p[2] > 190 && p[0] < 150));
         Ok(())
     };
     capture(&mut test, "studio")?;

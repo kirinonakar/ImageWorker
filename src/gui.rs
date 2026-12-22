@@ -23,7 +23,7 @@ const PANEL: u32 = 0x1a202a;
 const BORDER: u32 = 0x303847;
 const TEXT: u32 = 0xe9eef7;
 const SOFT: u32 = 0x9eacbf;
-const MINT: u32 = 0x69e1be;
+const ACCENT: u32 = 0x4da3ff;
 const FONT: &str = "Malgun Gothic";
 type Field = Entity<BlockEditor>;
 fn field(text: impl ToString, cx: &mut Context<Studio>) -> Field {
@@ -51,10 +51,136 @@ fn button(id: impl Into<ElementId>, text: impl Into<SharedString>, active: bool)
         .h(px(34.))
         .flex_none()
         .text_size(px(13.))
-        .bg(rgb(if active { MINT } else { 0x293240 }))
-        .text_color(rgb(if active { 0x102722 } else { TEXT }))
-        .hover(move |s| s.bg(rgb(if active { 0x94f4d7 } else { 0x3b475a })))
+        .bg(rgb(if active { ACCENT } else { 0x293240 }))
+        .text_color(rgb(if active { 0x0b1c30 } else { TEXT }))
+        .hover(move |s| s.bg(rgb(if active { 0x86c1ff } else { 0x3b475a })))
         .child(text.into())
+}
+const RATIOS: [(&str, u32, u32); 12] = [
+    ("1:1", 1, 1),
+    ("5:4", 5, 4),
+    ("4:3", 4, 3),
+    ("3:2", 3, 2),
+    ("16:9", 16, 9),
+    ("21:9", 21, 9),
+    ("2:1", 2, 1),
+    ("4:5", 4, 5),
+    ("3:4", 3, 4),
+    ("2:3", 2, 3),
+    ("9:16", 9, 16),
+    ("9:21", 9, 21),
+];
+const MEGAPIXEL: f32 = 1024. * 1024.;
+fn snap32(v: f32) -> u32 {
+    (((v / 32.).round() as u32).max(2) * 32).clamp(64, 4096)
+}
+fn size_from(mp: f32, rw: f32, rh: f32) -> (u32, u32) {
+    let area = mp.clamp(0.05, 16.) * MEGAPIXEL;
+    let w = snap32((area * rw / rh).sqrt());
+    (w, snap32(w as f32 * rh / rw))
+}
+fn gcd(a: u32, b: u32) -> u32 {
+    if b == 0 { a } else { gcd(b, a % b) }
+}
+fn fmt_num(v: f32) -> String {
+    if (v - v.round()).abs() < 0.005 {
+        format!("{:.0}", v.round())
+    } else {
+        let s = format!("{v:.2}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+fn mp_text(w: u32, h: u32) -> String {
+    fmt_num(w as f32 * h as f32 / MEGAPIXEL)
+}
+fn parse_ratio(text: &str) -> Option<(f32, f32)> {
+    let t = text.trim().to_lowercase().replace(['x', '×', ':', '/'], ":");
+    let mut parts = t.split(':').map(str::trim).filter(|s| !s.is_empty());
+    let a: f32 = parts.next()?.parse().ok()?;
+    let b: f32 = match parts.next() {
+        Some(s) => s.parse().ok()?,
+        None => 1.,
+    };
+    (parts.next().is_none() && a > 0. && b > 0. && a <= 64. && b <= 64.).then_some((a, b))
+}
+fn ratio_name(rw: f32, rh: f32) -> String {
+    match RATIOS
+        .iter()
+        .find(|(_, w, h)| (*w as f32 / *h as f32 - rw / rh).abs() < 0.005)
+    {
+        Some((name, ..)) => (*name).to_string(),
+        None => format!("{}:{}", fmt_num(rw), fmt_num(rh)),
+    }
+}
+fn shape_box(rw: f32, rh: f32, side: f32) -> Div {
+    let (bw, bh) = if rw >= rh {
+        (side, side * rh / rw)
+    } else {
+        (side * rw / rh, side)
+    };
+    row()
+        .justify_center()
+        .items_center()
+        .flex_none()
+        .w(px(side + 6.))
+        .h(px(side + 6.))
+        .child(
+            div()
+                .w(px(bw.max(4.)))
+                .h(px(bh.max(4.)))
+                .rounded(px(3.))
+                .border_1()
+                .border_color(rgb(ACCENT))
+                .bg(rgb(0x1d3a57)),
+        )
+}
+fn apply_dark_titlebar() -> bool {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn FindWindowW(class: *const u16, title: *const u16) -> isize;
+    }
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: isize,
+            attr: u32,
+            value: *const core::ffi::c_void,
+            size: u32,
+        ) -> i32;
+    }
+    let title: Vec<u16> = "ImageWorker".encode_utf16().chain(std::iter::once(0)).collect();
+    let hwnd = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
+    if hwnd == 0 {
+        return false;
+    }
+    // DWMWA_USE_IMMERSIVE_DARK_MODE first, then caption colours matching the panel.
+    let on: i32 = 1;
+    let caption: u32 = 0x2a201a;
+    let border: u32 = 0x473830;
+    let text: u32 = 0xf7eee9;
+    unsafe {
+        DwmSetWindowAttribute(hwnd, 20, (&on as *const i32).cast(), 4);
+        DwmSetWindowAttribute(hwnd, 35, (&caption as *const u32).cast(), 4);
+        DwmSetWindowAttribute(hwnd, 34, (&border as *const u32).cast(), 4);
+        DwmSetWindowAttribute(hwnd, 36, (&text as *const u32).cast(), 4);
+    }
+    true
+}
+fn mcp_config() -> String {
+    let exe = std::env::current_exe()
+        .ok()
+        .map(|p| p.with_file_name("iw.exe"))
+        .unwrap_or_else(|| PathBuf::from("iw.exe"));
+    let command = exe.to_string_lossy().replace('\\', "/");
+    serde_json::to_string_pretty(&json!({
+        "mcpServers": {
+            "imageworker": {
+                "command": command,
+                "args": ["mcp"]
+            }
+        }
+    }))
+    .unwrap_or_default()
 }
 enum Command {
     Render(Vec<Job>),
@@ -66,12 +192,19 @@ enum Event {
     Poster(PathBuf, image::RgbaImage),
     Done(Result<(Value, bool)>, bool),
     Cleared,
+    Status(sysmon::Status),
 }
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
     Controls,
     Models,
     Loras,
+}
+#[derive(Clone, Copy)]
+enum Pick {
+    Image(bool),
+    Root,
+    Output,
 }
 struct Studio {
     cfg: Config,
@@ -98,6 +231,16 @@ struct Studio {
     count: u32,
     warm: bool,
     error: bool,
+    stats: sysmon::Status,
+    mp: Field,
+    ratio: Field,
+    aspect: (f32, f32),
+    landscape: bool,
+    ratio_open: bool,
+    mp_synced: String,
+    ratio_synced: String,
+    title_dark: bool,
+    mcp_open: bool,
     commands: mpsc::Sender<Command>,
     events: Sender<Event>,
     cancel: Arc<AtomicBool>,
@@ -170,8 +313,47 @@ impl Studio {
         .defaults();
         let search = field("", cx);
         cx.observe(&search, |_, _, cx| cx.notify()).detach();
+        let mp = field("1", cx);
+        let ratio = field("", cx);
+        cx.observe(&mp, |s, e, cx| {
+            let text = e.read(cx).text().trim().to_string();
+            if text == s.mp_synced {
+                return;
+            }
+            s.mp_synced = text.clone();
+            let value = text.parse::<f32>().unwrap_or(1.);
+            s.sync_size(value.max(0.05), cx);
+            cx.notify()
+        })
+        .detach();
+        cx.observe(&ratio, |s, e, cx| {
+            let text = e.read(cx).text().trim().to_string();
+            if text == s.ratio_synced {
+                return;
+            }
+            s.ratio_synced = text.clone();
+            if let Some(aspect) = parse_ratio(&text) {
+                s.aspect = aspect;
+                let value = s.mp.read(cx).text().trim().parse::<f32>().unwrap_or(1.);
+                s.sync_size(value.max(0.05), cx);
+                cx.notify()
+            }
+        })
+        .detach();
+        let monitor = events.clone();
+        thread::spawn(move || {
+            let mut sampler = sysmon::Monitor::new();
+            loop {
+                if monitor.send_blocking(Event::Status(sampler.sample())).is_err() {
+                    break;
+                }
+                thread::sleep(std::time::Duration::from_millis(1500));
+            }
+        });
         let mut s = Self {
             search,
+            mp,
+            ratio,
             cfg,
             cat: Catalog::default(),
             current: 0,
@@ -195,6 +377,14 @@ impl Studio {
             count: 1,
             warm: false,
             error: false,
+            stats: sysmon::Status::default(),
+            aspect: (1., 1.),
+            landscape: false,
+            ratio_open: false,
+            mp_synced: String::new(),
+            ratio_synced: String::new(),
+            title_dark: false,
+            mcp_open: false,
             commands: tx,
             events,
             cancel,
@@ -218,10 +408,11 @@ impl Studio {
         });
     }
     fn event(&mut self, event: Event, cx: &mut Context<Self>) {
-        if !matches!(event, Event::Poster(..) | Event::Cleared) {
+        if !matches!(event, Event::Poster(..) | Event::Cleared | Event::Status(..)) {
             self.error = false;
         }
         match event {
+            Event::Status(s) => self.stats = s,
             Event::Poster(path, mut image) => {
                 if self.result.as_ref() == Some(&path) {
                     for pixel in image.pixels_mut() {
@@ -352,6 +543,23 @@ impl Studio {
         for (i, l) in s.loras.iter().enumerate() {
             self.fields.insert(format!("l{i}"), field(l.weight, cx));
         }
+        let g = gcd(s.width, s.height).max(1);
+        let (rw, rh) = ((s.width / g) as f32, (s.height / g) as f32);
+        let preset = RATIOS
+            .iter()
+            .find(|(_, w, h)| (*w as f32 / *h as f32 - rw / rh).abs() < 0.005);
+        self.aspect = preset.map_or((rw, rh), |(_, w, h)| (*w as f32, *h as f32));
+        let custom = if preset.is_some() {
+            String::new()
+        } else {
+            format!("{}:{}", rw as u32, rh as u32)
+        };
+        self.ratio_synced = custom.clone();
+        self.ratio.update(cx, |f, cx| f.set_text(custom, cx));
+        let text = mp_text(s.width, s.height);
+        self.mp_synced = text.clone();
+        self.mp.update(cx, |f, cx| f.set_text(text, cx));
+        self.ratio_open = false;
         self.settings = s;
     }
     fn read(&self, cx: &App) -> Result<Settings> {
@@ -456,6 +664,167 @@ impl Studio {
         };
         row().child(item(a)).child(item(b))
     }
+    fn set_dims(&mut self, w: u32, h: u32, cx: &mut Context<Self>) {
+        for (k, v) in [("width", w), ("height", h)] {
+            let updated = self
+                .fields
+                .get(k)
+                .map(|f| f.update(cx, |f, cx| f.set_text(v.to_string(), cx)));
+            if updated.is_none() {
+                self.fields.insert(k.into(), field(v, cx));
+            }
+        }
+    }
+    fn sync_size(&mut self, mp: f32, cx: &mut Context<Self>) {
+        let (w, h) = size_from(mp, self.aspect.0, self.aspect.1);
+        self.set_dims(w, h, cx);
+    }
+    fn set_size(&mut self, w: u32, h: u32, cx: &mut Context<Self>) {
+        let g = gcd(w, h).max(1);
+        let (rw, rh) = ((w / g) as f32, (h / g) as f32);
+        let preset = RATIOS
+            .iter()
+            .find(|(_, pw, ph)| (*pw as f32 / *ph as f32 - rw / rh).abs() < 0.005);
+        self.aspect = preset.map_or((rw, rh), |(_, pw, ph)| (*pw as f32, *ph as f32));
+        let custom = if preset.is_some() {
+            String::new()
+        } else {
+            format!("{}:{}", rw as u32, rh as u32)
+        };
+        self.ratio_synced = custom.clone();
+        self.ratio.update(cx, |f, cx| f.set_text(custom, cx));
+        let text = mp_text(w, h);
+        self.mp_synced = text.clone();
+        self.mp.update(cx, |f, cx| f.set_text(text, cx));
+        self.set_dims(w, h, cx);
+    }
+    fn size_controls(&self, cx: &mut Context<Self>) -> Div {
+        let mp = self.mp.read(cx).text().trim().parse::<f32>().unwrap_or(1.);
+        let dim = |k: &str| {
+            self.fields
+                .get(k)
+                .and_then(|f| f.read(cx).text().trim().parse::<u32>().ok())
+                .unwrap_or(1024)
+        };
+        let (w, h) = (dim("width"), dim("height"));
+        let current = ratio_name(self.aspect.0, self.aspect.1);
+        let mut block = column()
+            .gap(px(6.))
+            .child(
+                row()
+                    .items_end()
+                    .child(
+                        column()
+                            .gap(px(3.))
+                            .flex_1()
+                            .min_w_0()
+                            .child(label("이미지 크기 (MP)"))
+                            .child(self.mp.clone()),
+                    )
+                    .child(
+                        button(
+                            "landscape",
+                            if self.landscape { "☑ 가로" } else { "☐ 가로" },
+                            self.landscape,
+                        )
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.landscape ^= true;
+                            let switch = if s.landscape {
+                                s.aspect.1 > s.aspect.0
+                            } else {
+                                s.aspect.0 > s.aspect.1
+                            };
+                            if switch {
+                                s.aspect = if s.landscape { (16., 9.) } else { (9., 16.) };
+                                s.ratio_synced.clear();
+                                s.ratio.update(cx, |f, cx| f.set_text("", cx));
+                                let mp = s.mp.read(cx).text().trim().parse::<f32>().unwrap_or(1.);
+                                s.sync_size(mp.max(0.05), cx);
+                            }
+                            cx.notify()
+                        })),
+                    ),
+            )
+            .child(
+                row()
+                    .id("ratio")
+                    .cursor_pointer()
+                    .justify_between()
+                    .rounded(px(8.))
+                    .p(px(9.))
+                    .bg(rgb(0x2b3544))
+                    .hover(|d| d.bg(rgb(0x364457)))
+                    .child(
+                        row()
+                            .gap(px(9.))
+                            .child(shape_box(self.aspect.0, self.aspect.1, 22.))
+                            .child(
+                                column()
+                                    .gap(px(1.))
+                                    .child(div().text_size(px(13.)).child(current))
+                                    .child(label(format!(
+                                        "{w} × {h}  ·  {:.2} MP",
+                                        w as f32 * h as f32 / MEGAPIXEL
+                                    ))),
+                            ),
+                    )
+                    .child("⌄")
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.ratio_open ^= true;
+                        cx.notify()
+                    })),
+            );
+        if self.ratio_open {
+            let mut list = column()
+                .id("ratios")
+                .gap(px(4.))
+                .max_h(px(228.))
+                .overflow_y_scroll()
+                .flex_none();
+            for (i, (name, rw, rh)) in RATIOS.into_iter().enumerate() {
+                // Square ratios stay visible in both modes.
+                if self.landscape && rw < rh || !self.landscape && rw > rh {
+                    continue;
+                }
+                let (pw, ph) = size_from(mp, rw as f32, rh as f32);
+                let selected =
+                    (self.aspect.0 / self.aspect.1 - rw as f32 / rh as f32).abs() < 0.005;
+                list = list.child(
+                    row()
+                        .id(("ratio-option", i))
+                        .flex_none()
+                        .cursor_pointer()
+                        .rounded(px(7.))
+                        .px(px(8.))
+                        .py(px(6.))
+                        .bg(rgb(if selected { 0x1d3a57 } else { 0x232b36 }))
+                        .hover(|d| d.bg(rgb(0x354455)))
+                        .child(shape_box(rw as f32, rh as f32, 22.))
+                        .child(div().text_size(px(12.)).w(px(46.)).child(name))
+                        .child(label(format!(
+                            "{pw} × {ph}  ·  {:.2} MP",
+                            pw as f32 * ph as f32 / MEGAPIXEL
+                        )))
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.aspect = (rw as f32, rh as f32);
+                            s.ratio_open = false;
+                            s.ratio_synced.clear();
+                            s.ratio.update(cx, |f, cx| f.set_text("", cx));
+                            let mp = s.mp.read(cx).text().trim().parse::<f32>().unwrap_or(1.);
+                            s.sync_size(mp.max(0.05), cx);
+                            cx.notify()
+                        })),
+                );
+            }
+            block = block.child(list);
+        }
+        block.child(
+            column()
+                .gap(px(3.))
+                .child(label("사용자 비율  ·  예: 16:9, 2.35"))
+                .child(self.ratio.clone()),
+        )
+    }
 }
 
 impl Studio {
@@ -473,7 +842,6 @@ impl Studio {
             .h_full()
             .p(px(16.))
             .gap(px(13.))
-            .overflow_y_scroll()
             .bg(rgb(PANEL));
         if self.page != Page::Controls {
             let models = self.page == Page::Models;
@@ -494,6 +862,13 @@ impl Studio {
             );
             let query = self.search.read(cx).text().trim().to_lowercase();
             col = col.child(label("이름 검색")).child(self.search.clone());
+            // Keep the search box pinned; only the list scrolls.
+            let mut list = column()
+                .id(if models { "model-list" } else { "lora-list" })
+                .gap(px(6.))
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll();
             if models {
                 for (i, m) in self.cat.models.iter().enumerate() {
                     if !format!("{:?} {}", m.family, m.id)
@@ -502,7 +877,7 @@ impl Studio {
                     {
                         continue;
                     }
-                    col = col.child(
+                    list = list.child(
                         column()
                             .id(("model", i))
                             .flex_none()
@@ -510,7 +885,7 @@ impl Studio {
                             .rounded(px(8.))
                             .p(px(9.))
                             .bg(rgb(if i == self.current {
-                                0x244942
+                                0x1d3a57
                             } else {
                                 0x232b36
                             }))
@@ -525,7 +900,7 @@ impl Studio {
                                         "· 누락"
                                     }
                                 ))
-                                .text_color(rgb(MINT)),
+                                .text_color(rgb(ACCENT)),
                             )
                             .child(div().text_size(px(12.)).child(m.id.clone()))
                             .on_click(cx.listener(move |s, _, _, cx| {
@@ -540,7 +915,7 @@ impl Studio {
                         continue;
                     }
                     let name = name.clone();
-                    col = col.child(
+                    list = list.child(
                         div()
                             .id(("adapter", i))
                             .cursor_pointer()
@@ -564,8 +939,9 @@ impl Studio {
                     )
                 }
             }
-            return col;
+            return col.child(list);
         }
+        let mut col = col.overflow_y_scroll();
         let desc = model
             .map(|m| format!("{:?}", m.family))
             .unwrap_or_else(|| "폴더 선택".into());
@@ -574,7 +950,7 @@ impl Studio {
                 row()
                     .justify_between()
                     .child(label("모델"))
-                    .child(label(desc).text_color(rgb(MINT))),
+                    .child(label(desc).text_color(rgb(ACCENT))),
             )
             .child(
                 row()
@@ -598,7 +974,7 @@ impl Studio {
                         cx.notify()
                     })),
             )
-            .child(self.pair(("width", "너비"), ("height", "높이")))
+            .child(self.size_controls(cx))
             .when(self.input.is_some() && !video, |d| {
                 d.child(
                     button("match", "입력 크기에 맞추기", false).on_click(cx.listener(
@@ -607,24 +983,11 @@ impl Studio {
                                 match image::image_dimensions(path) {
                                     Ok((w, h)) => {
                                         let scale = (4096. / (w.max(h) as f32)).min(1.);
-                                        let align = if s
-                                            .cat
-                                            .models
-                                            .get(s.current)
-                                            .is_some_and(|m| m.family == Family::QwenImage21)
-                                        {
-                                            32
-                                        } else {
-                                            16
-                                        };
-                                        for (k, n) in [("width", w), ("height", h)] {
-                                            let dim = (((n as f32 * scale).round() as u32
-                                                + align / 2)
-                                                / align
-                                                * align)
-                                                .clamp(64, 4096);
-                                            s.fields.insert(k.into(), field(dim, cx));
-                                        }
+                                        s.set_size(
+                                            snap32(w as f32 * scale),
+                                            snap32(h as f32 * scale),
+                                            cx,
+                                        );
                                     }
                                     Err(e) => s.fail(e.into()),
                                 }
@@ -768,7 +1131,63 @@ impl Studio {
             )
             .child(label(self.cfg.root.to_string_lossy().to_string()).text_size(px(11.)))
     }
+    fn mcp_panel(&self, cx: &mut Context<Self>) -> Div {
+        let config = mcp_config();
+        let copy = config.clone();
+        column()
+            .flex_1()
+            .min_h_0()
+            .gap(px(12.))
+            .child(
+                row()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(18.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("MCP 설정"),
+                    )
+                    .child(
+                        row()
+                            .child(button("mcp-copy", "JSON 복사", false).on_click(
+                                cx.listener(move |s, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                                    s.error = false;
+                                    s.status = "MCP 설정 JSON을 클립보드에 복사했습니다".into();
+                                    cx.notify()
+                                }),
+                            ))
+                            .child(button("mcp-close", "닫기", false).on_click(cx.listener(
+                                |s, _, _, cx| {
+                                    s.mcp_open = false;
+                                    cx.notify()
+                                },
+                            ))),
+                    ),
+            )
+            .child(label(
+                "MCP 클라이언트의 stdio 서버 설정에 붙여넣습니다. iw.exe는 이 실행 파일과 같은 폴더에 있어야 합니다.",
+            ))
+            .child(
+                div()
+                    .id("mcp-json")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .rounded(px(10.))
+                    .p(px(14.))
+                    .bg(rgb(0x141920))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .font_family("Consolas")
+                    .text_size(px(12.))
+                    .child(config),
+            )
+    }
     fn preview(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        if self.mcp_open {
+            return self.mcp_panel(cx);
+        }
         let mut panel = column()
             .flex_1()
             .min_h_0()
@@ -808,10 +1227,10 @@ impl Studio {
                                     .top(px(20.))
                                     .left(px(19.))
                                     .border_2()
-                                    .border_color(rgb(MINT))
-                                    .text_color(rgb(MINT))
+                                    .border_color(rgb(ACCENT))
+                                    .text_color(rgb(ACCENT))
                                     .text_size(px(30.))
-                                    .bg(rgb(0x1a3232))
+                                    .bg(rgb(0x14263a))
                                     .child("✦"),
                             ),
                     )
@@ -899,8 +1318,8 @@ impl Studio {
                         .w(px(a * pw))
                         .h(px(b * ph))
                         .border_2()
-                        .border_color(rgb(MINT))
-                        .bg(rgba(0x69e1be33)),
+                        .border_color(rgb(ACCENT))
+                        .bg(rgba(0x4da3ff33)),
                 )
             }
         }
@@ -908,25 +1327,125 @@ impl Studio {
         panel
     }
     fn open(&mut self, mask: bool, cx: &mut Context<Self>) {
-        if let Some(p) = rfd::FileDialog::new()
-            .add_filter("Image", &["png", "jpg", "jpeg", "webp"])
-            .pick_file()
-        {
-            if mask {
-                self.mask = Some(p);
-                self.region = None;
-                self.source = true;
-            } else {
-                self.input(Some(p))
-            }
-            cx.notify()
+        self.pick(Pick::Image(mask), cx)
+    }
+    fn set_image(&mut self, path: PathBuf, mask: bool) -> Result<()> {
+        let ext = path
+            .extension()
+            .and_then(|x| x.to_str())
+            .map(|x| x.to_ascii_lowercase())
+            .unwrap_or_default();
+        ensure!(
+            matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp"),
+            "이미지 파일이 아닙니다 {}",
+            path.display()
+        );
+        if mask {
+            self.mask = Some(path);
+            self.region = None;
+            self.source = true;
+        } else {
+            self.input(Some(path));
         }
+        Ok(())
+    }
+    // Native dialogs run on their own thread; blocking here re-enters the app loop and crashes.
+    fn pick(&mut self, kind: Pick, cx: &mut Context<Self>) {
+        let image = matches!(kind, Pick::Image(_));
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: image,
+            directories: !image,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn(async move |this, cx| {
+            let picked = match rx.await {
+                Ok(Ok(Some(mut paths))) => paths.pop(),
+                Ok(Ok(None)) => None,
+                Ok(Err(e)) => {
+                    let _ = this.update(cx, |s, _| s.fail(e));
+                    return;
+                }
+                Err(_) => None,
+            };
+            let Some(path) = picked else {
+                return;
+            };
+            let _ = this.update(cx, |s, cx| {
+                match kind {
+                    Pick::Image(mask) => {
+                        if let Err(e) = s.set_image(path, mask) {
+                            s.fail(e)
+                        }
+                    }
+                    Pick::Root => {
+                        s.scan(Some(path));
+                        s.error = false;
+                        s.status = "모델 목록을 읽는 중…".into();
+                    }
+                    Pick::Output => {
+                        let mut updated = s.cfg.clone();
+                        updated.output = path.clone();
+                        match updated.save() {
+                            Ok(()) => {
+                                s.cfg = updated;
+                                s.error = false;
+                                s.status = format!("출력 폴더  ·  {}", path.display());
+                            }
+                            Err(e) => s.fail(e),
+                        }
+                    }
+                }
+                cx.notify()
+            });
+        })
+        .detach();
     }
 }
 
 impl Render for Studio {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.title_dark {
+            self.title_dark = apply_dark_titlebar();
+        }
         let video = self.cat.models.get(self.current).is_some_and(Model::video);
+        let pct = |v: f32| {
+            if v.is_finite() {
+                format!("{v:.0}%")
+            } else {
+                "–".into()
+            }
+        };
+        let hot = |v: f32| v.is_finite() && v >= 90.;
+        let stat = |name: &'static str, value: String, alert: bool| {
+            row()
+                .gap(px(3.))
+                .flex_none()
+                .child(label(name).text_size(px(11.)).w(px(28.)))
+                .child(
+                    div()
+                        .w(px(34.))
+                        .text_size(px(11.))
+                        .text_color(rgb(if alert { 0xff6b6b } else { ACCENT }))
+                        .child(value),
+                )
+        };
+        let monitor = row()
+            .gap(px(8.))
+            .flex_none()
+            .child(stat("CPU", pct(self.stats.cpu), hot(self.stats.cpu)))
+            .child(stat("MEM", pct(self.stats.mem), hot(self.stats.mem)))
+            .child(stat("GPU", pct(self.stats.gpu), hot(self.stats.gpu)))
+            .child(stat("VRAM", pct(self.stats.vram), hot(self.stats.vram)))
+            .child(stat(
+                "TEMP",
+                if self.stats.temp.is_finite() {
+                    format!("{:.0}°C", self.stats.temp)
+                } else {
+                    "–".into()
+                },
+                false,
+            ));
         let top = row()
             .flex_none()
             .h(px(60.))
@@ -940,7 +1459,7 @@ impl Render for Studio {
                     .gap(px(11.))
                     .child(
                         div()
-                            .bg(rgb(MINT))
+                            .bg(rgb(ACCENT))
                             .text_color(rgb(BG))
                             .rounded(px(8.))
                             .px(px(8.))
@@ -965,7 +1484,7 @@ impl Render for Studio {
                         } else {
                             "○  대기 중"
                         })
-                        .text_color(rgb(MINT)),
+                        .text_color(rgb(ACCENT)),
                     )
                     .child(button("clear", "메모리 정리", false).on_click(cx.listener(
                         |s, _, _, cx| {
@@ -977,30 +1496,34 @@ impl Render for Studio {
                         },
                     )))
                     .child(button("root", "모델 폴더", false).on_click(cx.listener(
-                        |s, _, _, cx| {
-                            if let Some(root) = rfd::FileDialog::new()
-                                .set_directory(&s.cfg.root)
-                                .pick_folder()
-                            {
-                                s.scan(Some(root));
-                                s.status = "모델 목록을 읽는 중…".into();
-                                cx.notify()
-                            }
-                        },
+                        |s, _, _, cx| s.pick(Pick::Root, cx),
                     )))
-                    .child(button("out", "출력 폴더 ↗", false).on_click(cx.listener(
-                        |_, _, _, _| {
-                            let path = home().join("output");
+                    .child(
+                        button("out-pick", "출력 폴더", false).on_click(cx.listener(
+                            |s, _, _, cx| s.pick(Pick::Output, cx),
+                        )),
+                    )
+                    .child(button("out", "↗", false).on_click(cx.listener(|s, _, _, _| {
+                            let path = s.cfg.output_dir();
                             let _ = std::fs::create_dir_all(&path);
                             let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
-                        },
-                    ))),
+                        })))
+                    .child(div().w(px(1.)).h(px(22.)).bg(rgb(BORDER)))
+                    .child(monitor),
             );
         let toolbar = row()
             .flex_none()
             .child(
                 button("open", "＋ 이미지 열기", false)
                     .on_click(cx.listener(|s, _, _, cx| s.open(false, cx))),
+            )
+            .child(
+                button("mcp", "MCP 설정", self.mcp_open).on_click(cx.listener(
+                    |s, _, _, cx| {
+                        s.mcp_open ^= true;
+                        cx.notify()
+                    },
+                )),
             )
             .when(self.input.is_some(), |r| {
                 r.child(
@@ -1041,7 +1564,9 @@ impl Render for Studio {
                     )
                 })
             });
-        let note = if let Some(m) = &self.mask {
+        let note = if self.mcp_open {
+            String::new()
+        } else if let Some(m) = &self.mask {
             format!("마스크  ·  {}", m.display())
         } else if self.region.is_some() {
             "선택한 영역만 편집합니다".into()
@@ -1071,7 +1596,7 @@ impl Render for Studio {
                     .overflow_hidden()
                     .border_1()
                     .border_color(rgb(BORDER))
-                    .hover(|d| d.border_color(rgb(MINT)))
+                    .hover(|d| d.border_color(rgb(ACCENT)))
                     .child(img(p.clone()).size_full().object_fit(ObjectFit::Cover))
                     .on_click(cx.listener(move |s, _, _, cx| {
                         s.input(Some(path.clone()));
@@ -1106,7 +1631,7 @@ impl Render for Studio {
                         } else {
                             "이미지 생성"
                         })
-                        .text_color(rgb(MINT)),
+                        .text_color(rgb(ACCENT)),
                     ),
             )
             .child(
