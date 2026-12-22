@@ -693,8 +693,7 @@ impl Studio {
                                 }
                             });
                         } else {
-                            self.history.insert(0, path);
-                            self.history.truncate(12)
+                            self.remember(path)
                         }
                     }
                     Err(e) => self.fail(e),
@@ -722,8 +721,7 @@ impl Studio {
                         self.poster = None;
                         self.source = false;
                         self.reset_view();
-                        self.history.insert(0, path);
-                        self.history.truncate(12)
+                        self.remember(path)
                     }
                     Err(e) => self.fail(e),
                 }
@@ -1099,6 +1097,12 @@ impl Studio {
         {
             self.set_size(w, h, cx);
         }
+    }
+    /// 하단 썸네일 목록에 경로를 추가한다. 이미 있으면 맨 앞으로 옮긴다.
+    fn remember(&mut self, path: PathBuf) {
+        self.history.retain(|p| p != &path);
+        self.history.insert(0, path);
+        self.history.truncate(12)
     }
     fn input(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
         match &path {
@@ -2307,6 +2311,7 @@ impl Studio {
             self.region = None;
             self.source = true;
         } else {
+            self.remember(path.clone());
             self.input(Some(path), cx);
         }
         Ok(())
@@ -2782,6 +2787,7 @@ impl Render for Studio {
                         )
                     })
                 }) {
+                    s.remember(path.clone());
                     s.input(Some(path.to_owned()), cx);
                     cx.notify()
                 }
