@@ -314,7 +314,7 @@ impl Model {
     }
     pub fn defaults(&self) -> Settings {
         let (steps, cfg) = match self.family {
-            Sdxl => (25, 5.5),
+            Sdxl => (30, 7.),
             Sd15 => (25, 7.),
             Ideogram46 => (12, 1.),
             MossImage => (20, 3.),
@@ -329,6 +329,8 @@ impl Model {
         let (width, height, frames, fps) = match self.family {
             MiniMaxH3 => (864, 480, 56, 24),
             Wan22 => (832, 480, 81, 16),
+            // R13 uses the 1216 × 832 latent preset with invert enabled.
+            Sdxl => (832, 1216, 1, 24),
             Sd15 => (512, 512, 1, 24),
             _ => (1024, 1024, 1, 24),
         };
@@ -339,16 +341,16 @@ impl Model {
             cfg,
             strength: if self.family == Sdxl { 0.45 } else { 0.65 },
             seed: -1,
-            sampler: if matches!(self.family, Sdxl | Sd15) {
-                "dpm++2m"
-            } else {
-                "auto"
+            sampler: match self.family {
+                Sdxl => "euler_a",
+                Sd15 => "dpm++2m",
+                _ => "auto",
             }
             .into(),
-            scheduler: if matches!(self.family, Sdxl | Sd15) {
-                "karras"
-            } else {
-                "auto"
+            scheduler: match self.family {
+                Sdxl => "normal",
+                Sd15 => "karras",
+                _ => "auto",
             }
             .into(),
             format: if self.video() { "mp4" } else { "png" }.into(),

@@ -1,0 +1,51 @@
+diff --git a/src/api/generation_hires.cpp b/src/api/generation_hires.cpp
+index 7c11b21..b3dcc39 100644
+--- a/src/api/generation_hires.cpp
++++ b/src/api/generation_hires.cpp
+@@ -87,7 +87,8 @@ namespace sd::api {
+                 request.fields["hires_sample_options"] += ", base = hires_base, denoise_mask = hires_packed_mask, mask_input = true";
+             return;
+         }
+-        const bool rebuild                         = request.flags.value("inpaint_model", false) || request.flags.value("unet_edit", false) || request.flags.value("native_control", false) || request.flags.value("z_control", false);
++        request.values["hires_cfg_scale"] = hires.cfg_scale >= 0.f ? hires.cfg_scale : sampling.guidance.txt_cfg;
++        const bool rebuild                         = hires.cfg_scale >= 0.f || request.flags.value("inpaint_model", false) || request.flags.value("unet_edit", false) || request.flags.value("native_control", false) || request.flags.value("z_control", false);
+         request.flags["hires_rebuild"]             = rebuild;
+         request.fields["hires_positive_condition"] = request.fields.at("positive_condition");
+         request.fields["hires_negative_condition"] = request.fields.at("negative_condition");
+diff --git a/src/api/options.cpp b/src/api/options.cpp
+index fa555d2..b254515 100644
+--- a/src/api/options.cpp
++++ b/src/api/options.cpp
+@@ -461,6 +461,7 @@ static void add_hires_specs(std::vector<ParamSpec>& specs) {
+     hires.integer("hires.target_height", &sd::HiresConfig::target_height, 0, 16384);
+     hires.integer("hires.steps", &sd::HiresConfig::steps, 0, 10000);
+     hires.number("hires.denoising_strength", &sd::HiresConfig::denoising_strength, 0.0001, 1);
++    hires.number("hires.cfg_scale", &sd::HiresConfig::cfg_scale, 0, 50);
+     hires.integer("hires.upscale_tile_size", &sd::HiresConfig::upscale_tile_size, 1, INT32_MAX);
+     hires.array("hires.sigmas", &sd::HiresConfig::custom_sigmas, &sd::HiresConfig::custom_sigmas_count, valid_sigmas, "hires sigmas require at least two strictly decreasing nonnegative entries ending in zero, or an empty array");
+ }
+diff --git a/src/api/templates/image_hires.dgl b/src/api/templates/image_hires.dgl
+index 14c09a5..9ea9b91 100644
+--- a/src/api/templates/image_hires.dgl
++++ b/src/api/templates/image_hires.dgl
+@@ -96,7 +96,7 @@
+ {% if flags.image_guidance %}
+     hires_image_only = predictor(model, {{hires_image_only_condition}}{{hires_image_only_options}})
+ {% endif %}
+-    hires_guided = {{guidance_function}}(hires_pos, hires_neg, scale = cfg_scale{{hires_guidance_options}})
++    hires_guided = {{guidance_function}}(hires_pos, hires_neg, scale = hires_cfg_scale{{hires_guidance_options}})
+ {% endif %}
+ {% if flags.hires_custom_sigmas %}
+     hires_sigmas = tensor::vector(hires_custom_sigmas, dtype = "f32")
+diff --git a/src/config.h b/src/config.h
+index cc1777a..67d3f15 100644
+--- a/src/config.h
++++ b/src/config.h
+@@ -138,6 +138,7 @@ namespace sd {
+         int target_height{};
+         int steps{};
+         float denoising_strength = 0.7f;
++        float cfg_scale = -1.f;
+         int upscale_tile_size    = 128;
+         float* custom_sigmas{};
+         int custom_sigmas_count{};

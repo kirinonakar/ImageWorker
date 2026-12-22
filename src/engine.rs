@@ -248,13 +248,17 @@ impl Engine {
             .map_or((s.width, s.height), |img| img.dimensions());
         opts.set("width", width)?;
         opts.set("height", height)?;
+        if j.model.family == Family::Sdxl {
+            opts.set("clip_skip", 2)?;
+        }
         if s.hires_fix {
             opts.set("hires.enabled", true)?;
-            opts.set("hires.upscaler", "latent_bicubic")?;
+            opts.set("hires.upscaler", "latent_nearest_exact")?;
             opts.set("hires.target_width", media::hires_size(width))?;
             opts.set("hires.target_height", media::hires_size(height))?;
-            opts.set("hires.steps", s.steps.min(12))?;
-            opts.set("hires.denoising_strength", 0.35_f64)?;
+            opts.set("hires.steps", 20)?;
+            opts.set("hires.cfg_scale", 5.0_f64)?;
+            opts.set("hires.denoising_strength", 0.6_f64)?;
         }
         opts.set("sample.steps", s.steps)?;
         opts.set("sample.guidance.txt_cfg", s.cfg)?;

@@ -24,7 +24,7 @@ An image and video generation app for Windows x64, built with Rust + GPUI. Infer
 
 | Model | Default steps / CFG | Wiring |
 |---|---:|---|
-| SDXL | 25 / 5.5 | checkpoints/SDXL unified model, or sdxl-inpaint + CLIP L/G + SDXL VAE |
+| SDXL | 30 / 7 | checkpoints/SDXL unified model, or sdxl-inpaint + CLIP L/G + SDXL VAE |
 | Ideogram 4.6 | 12 / 1 | Qwen3-VL 8B + FLUX.2 VAE |
 | MOSS-Image SFT | 20 / 3 | Qwen3.5 9B + FLUX.2 VAE + Qwen3.5 tokenizer |
 | Qwen-Image 2.1 | 20 / 6 | Qwen3-VL 8B + dedicated 2.1 VAE |
@@ -43,7 +43,7 @@ The three workflow models appear as separate entries when their LoRA files are p
 
 Both Pika presets use `p-h3-image_text_encoder_int8_convrot.safetensors` with its built-in H3 connector. The bundled engine cannot load the block scales in the original Qwen3-VL 32B NVFP4-AWQ encoder. Prompt interpretation can differ from ComfyUI.
 
-Images default to 1024×1024; SD 1.5 uses 512×512. SDXL, Z-Image, FLUX.1, and similar models use a base image and denoise strength. Dedicated inpaint models require a mask. Ideogram, MOSS, Qwen, FLUX.3, Krea, and MiniMax-H3 Image pass the input as a reference image; denoise strength is unused in that case, and drawing a rectangle adds an instruction to match its position, lighting, perspective, and texture. Strict region masking is applied during the final compositing step. Edit capability and required LoRAs differ by model.
+SDXL defaults to 832×1216, Euler Ancestral (`euler_a`), Normal (`normal`) and CLIP skip 2. Saved dimensions and presets take precedence. SD 1.5 uses 512×512. Most other image models use 1024×1024. SDXL, Z-Image, FLUX.1, and similar models use a base image and denoise strength. Dedicated inpaint models require a mask. Ideogram, MOSS, Qwen, FLUX.3, Krea, and MiniMax-H3 Image pass the input as a reference image; denoise strength is unused in that case, and drawing a rectangle adds an instruction to match its position, lighting, perspective, and texture. Strict region masking is applied during the final compositing step. Edit capability and required LoRAs differ by model.
 
 Video encoding requires FFmpeg on `PATH`. MP4 uses H.264 with AAC when available; animated WebP and AVIF are silent. MiniMax-H3 defaults to 864×480, 56 frames, 24 fps, and Wan to 832×480, 81 frames, 16 fps. The actual frame count may vary to match the lengths a model supports. For Wan, T2V runs without input and I2V opens a first frame; for MiniMax, FL2VA uses text or a first frame and REF2VA is for reference images.
 
@@ -57,7 +57,7 @@ Video encoding requires FFmpeg on `PATH`. MP4 uses H.264 with AAC when available
 
 For SDXL, drag a rectangle on the source or use `--region x,y,width,height` in output pixels. ImageWorker crops the selection with surrounding context, enlarges small crops toward 1024×1024 pixels of working area, and samples with a mask. It scales the result back, adjusts local color at the seam and feathers inside the selection. Describe the desired local detail and use Strength to control how much it changes. For exact preservation outside the selection, match the input dimensions and save as PNG without upscaling. Full-frame selections and file masks use the regular canvas.
 
-Enable **Hires fix 1.5×** in the SDXL settings, pass `--hires-fix` to `generate`, or set `"hires_fix": true` in JSON settings. It defaults to off. A second diffusion pass refines the enlarged latent at 0.35 denoising strength for up to 12 steps. A 1024×768 canvas becomes 1536×1152 before any optional external upscaler. Region coordinates still refer to the base canvas. With a selection, only the crop gets the second pass and the surrounding image is resized to match.
+Enable **Hires fix 1.5×** in the SDXL settings, pass `--hires-fix` to `generate`, or set `"hires_fix": true` in JSON settings. It defaults to off. The second pass uses nearest-exact latent upscaling, 20 steps, CFG 5 and denoising strength 0.6 with the selected sampler and scheduler. An 832×1216 canvas becomes 1248×1824 before any optional external upscaler. Region coordinates still refer to the base canvas. With a selection, only the crop gets the second pass and the surrounding image is resized to match.
 
 ## CLI
 
@@ -113,6 +113,6 @@ The server exposes `models`, `loras`, `upscalers`, `upscale`, `generate`, and `r
 
 ## Building from Source
 
-Requirements: Windows x64, Rust 1.100.1 MSVC, MSVC 14.44 from Visual Studio 2026 Community, Ninja, CMake, CUDA Toolkit 13.0, Git, and FFmpeg/FFprobe. Run `.\build.ps1 -Test` from the source root. The first build requires internet access. The `native` folder does not need to be backed up: if it is missing or damaged, `build.ps1` clones stable-diffusion.cpp again and applies `stable-diffusion.patch` and `kandinsky.patch`. Add `-RebuildNative` to rebuild the native engine. `tests/live-mcp.ps1` generates three Z-Image Turbo images on a real GPU and checks caching and the 60-second expiry.
+Requirements: Windows x64, Rust 1.100.1 MSVC, MSVC 14.44 from Visual Studio 2026 Community, Ninja, CMake, CUDA Toolkit 13.0, Git, and FFmpeg/FFprobe. Run `.\build.ps1 -Test` from the source root. The first build requires internet access. The `native` folder does not need to be backed up: if it is missing or damaged, `build.ps1` clones stable-diffusion.cpp again and applies `stable-diffusion.patch`, `kandinsky.patch` and `hires-cfg.patch`. Add `-RebuildNative` to rebuild the native engine. `tests/live-mcp.ps1` generates three Z-Image Turbo images on a real GPU and checks caching and the 60-second expiry.
 
 The engine is [stable-diffusion.cpp b76a6c3](https://github.com/leejet/stable-diffusion.cpp/tree/b76a6c3a84194cfbfd3cc36c368a825c40129e48) with the matching GGML and CUTLASS versions. The tokenizer comes from [OpenMOSS-Team/MOSS-Image-Base](https://huggingface.co/OpenMOSS-Team/MOSS-Image-Base/tree/main/tokenizer). No model weights are included; each model is subject to its own license.

@@ -84,6 +84,11 @@ fn hires_fix_is_opt_in_for_sdxl_only() -> Result<()> {
     let cat = catalog(dir.path())?;
     let model = cat.find("/a.")?;
     let mut settings = model.defaults();
+    assert_eq!((settings.width, settings.height), (832, 1216));
+    assert_eq!((settings.steps, settings.cfg), (30, 7.0));
+    assert_eq!(settings.sampler, "euler_a");
+    assert_eq!(settings.scheduler, "normal");
+    assert_eq!(settings.strength, 0.45);
     assert!(!settings.hires_fix);
     settings.hires_fix = true;
     assert!(settings.validate(cat.find("z_image")?).is_err());
