@@ -2,12 +2,16 @@
 
 An image and video generation app for Windows x64, built with Rust + GPUI. Inference is powered by [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp) and GGML CUDA. It runs without Python, a ComfyUI server, or an internet connection.
 
+[Download for Windows](https://github.com/kirinonakar/ImageWorker/releases/latest)
+
+![screenshot](screenshot.png)
+
 ## Quick Start
 
 1. Launch `ImageWorker.exe` from the distribution folder. Keep `iw.exe`, `stable-diffusion.dll`, and `tokenizer_qwen3.5.json` in the same folder. This build targets SM120a for the RTX 5090 and requires CUDA 13 cuBLAS/cuBLASLt and the MSVC runtime. The default CUDA search path is `C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0\bin\x64`; add other install locations to `PATH`.
 2. The default model folder is `D:\ComfyUI_windows_portable\ComfyUI\models`. Change it with **Model Folder** in the toolbar, or reselect the same folder to rescan. Model files are never copied or modified. Checkpoints, split weights, and LoRAs are scanned recursively. Model families are identified by file and folder names, so renaming files may change the reported list or pairings.
 3. Click a model name on the left to search for models. The last selected model is restored on the next launch. Switching models applies per-file saved settings, or family defaults if none exist. **Save Model Settings** and **Restore Defaults** apply only to the current model. Enter `auto` for the sampler or scheduler to let the engine choose. A seed of `-1` is random.
-4. Enter a prompt and press **Generate** or `Ctrl+Enter`. The default negative prompt is `blurry ugly bad`. Enable **Enhance** to rewrite a short prompt into a scene caption using the model's own LLM text encoder. In sequential generation, the seed increments by 1 per image. Outputs are saved to `output` next to the executable by default; change this with **Output Folder**. Click a thumbnail at the bottom to use it as the input for the next edit. For videos, use **Open Video** below the first frame to play them.
+4. Enter a prompt and press **Generate** or `Ctrl+Enter`. Enable **Enhance** to rewrite a short prompt into a scene caption using LLM text encoder (Qwen3.5 9B). In sequential generation, the seed increments by 1 per image. Outputs are saved to `output` next to the executable by default; change this with **Output Folder**. Click a thumbnail at the bottom to use it as the input for the next edit. For videos, use **Open Video** below the first frame to play them.
 5. Enter the image size in megapixels and pick an aspect ratio from the list. **Landscape** shows landscape ratios when on and portrait ratios when off (1:1 is always shown). Each ratio displays its shape and pixel size, with pixels rounded to a multiple of 32. Enter custom ratios directly, such as `16:9` or `2.35`.
    - **Open Image** loads PNG, JPEG, or WebP, or drag a file onto the window.
    - **Match Input Size** applies the closest supported resolution to the source image.
@@ -37,7 +41,7 @@ An image and video generation app for Windows x64, built with Rust + GPUI. Infer
 
 The three workflow models appear as separate entries when their LoRA files are present. The default LoRA strength is 1, and using the default step count with the `auto` scheduler applies the workflow's manual sigma schedule. Both Pika models render 24 fps, 124 frames. FL2VA uses 1344×768 when no input is provided. P-H3's separate prompt upsampler is not included.
 
-Images default to 1024×1024; SD 1.5 uses 512×512. SDXL, Z-Image, FLUX.1, and similar models use a base image and denoise strength. Dedicated inpaint models require a mask. Ideogram, MOSS, Qwen, FLUX.3, Krea, and MiniMax-H3 Image pass the input as a reference image; denoise strength is unused in that case, and drawing a rectangle adds an instruction to match its position, lighting, perspective, and texture. Strict region masking is applied during the final compositing step. Edit capability and required LoRAs differ by model. Prompt **Enhance** runs the model's existing LLM text encoder in generation mode (only encoders with `lm_head` weights are supported; no separate text encoder or external API is used).
+Images default to 1024×1024; SD 1.5 uses 512×512. SDXL, Z-Image, FLUX.1, and similar models use a base image and denoise strength. Dedicated inpaint models require a mask. Ideogram, MOSS, Qwen, FLUX.3, Krea, and MiniMax-H3 Image pass the input as a reference image; denoise strength is unused in that case, and drawing a rectangle adds an instruction to match its position, lighting, perspective, and texture. Strict region masking is applied during the final compositing step. Edit capability and required LoRAs differ by model.
 
 Video encoding requires FFmpeg on `PATH`. MP4 uses H.264 with AAC when available; animated WebP and AVIF are silent. MiniMax-H3 defaults to 864×480, 56 frames, 24 fps, and Wan to 832×480, 81 frames, 16 fps. The actual frame count may vary to match the lengths a model supports. For Wan, T2V runs without input and I2V opens a first frame; for MiniMax, FL2VA uses text or a first frame and REF2VA is for reference images.
 
