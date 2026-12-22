@@ -153,6 +153,20 @@ fn zoom_fraction(zoom: f32) -> f32 {
 fn zoom_from_fraction(f: f32) -> f32 {
     MIN_ZOOM * (MAX_ZOOM / MIN_ZOOM).powf(f.clamp(0., 1.))
 }
+/// 막대 트랙 위 썸의 시작 위치와 길이. 확대하지 않아 스크롤할 내용이 없으면 None.
+fn scroll_thumb(track: f32, view: f32, content: f32, offset: f32) -> Option<(f32, f32)> {
+    if track <= 0. || content <= view {
+        return None;
+    }
+    let len = (track * view / content).clamp(24., track);
+    let travel = track - len;
+    let progress = if travel <= 0. {
+        0.
+    } else {
+        (offset / (content - view)).clamp(0., 1.)
+    };
+    Some((progress * travel, len))
+}
 fn app_icon() -> Option<Arc<RenderImage>> {
     let source = image::load_from_memory(include_bytes!("../app.png"))
         .ok()?
@@ -317,6 +331,8 @@ struct Studio {
     pan: Option<(Point<Pixels>, (f32, f32))>,
     zoom_track: Rc<Cell<Bounds<Pixels>>>,
     zoom_drag: bool,
+    /// 스크롤 막대 드래그: 축(0=가로, 1=세로), 시작 커서, 시작 중심.
+    scroll_drag: Option<(u8, Point<Pixels>, (f32, f32))>,
     fit: Rc<Cell<(f32, f32)>>,
     area: Rc<Cell<(f32, f32)>>,
     status: String,
@@ -497,6 +513,7 @@ impl Studio {
             pan: None,
             zoom_track: Default::default(),
             zoom_drag: false,
+            scroll_drag: None,
             fit: Default::default(),
             area: Default::default(),
             status: t("모델 목록을 읽는 중…", "Reading model list…").into(),
@@ -1023,10 +1040,44 @@ impl Studio {
         self.zoom = 1.;
         self.center = (0.5, 0.5);
         self.pan = None;
+        self.scroll_drag = None;
     }
     fn start_pan(&mut self, pos: Point<Pixels>) {
         self.pan = Some((pos, self.center));
+        self.scroll_drag = None;
         self.start = None;
+    }
+    /// 스크롤 막대 썸을 끌어 확대된 이미지를 이동한다. 썸이 커서를 따라가도록 이동량을 환산한다.
+    fn drag_scrollbar(
+        &mut self,
+        axis: u8,
+        start: Point<Pixels>,
+        from: (f32, f32),
+        pointer: Point<Pixels>,
+    ) {
+        let (vw, vh) = self.area.get();
+        let b = self.bounds.get();
+        let (sw, sh) = (f32::from(b.size.width), f32::from(b.size.height));
+        let (view, content, track, delta) = if axis == 0 {
+            (vw, sw, (vw - 4.).max(0.), f32::from(pointer.x - start.x))
+        } else {
+            (vh, sh, (vh - 4.).max(0.), f32::from(pointer.y - start.y))
+        };
+        if track <= 0. || content <= view || content <= 0. {
+            return;
+        }
+        let len = (track * view / content).clamp(24., track);
+        let travel = track - len;
+        if travel <= 0. {
+            return;
+        }
+        let shift = delta * (content - view) / (travel * content);
+        self.center = if axis == 0 {
+            (from.0 + shift, from.1)
+        } else {
+            (from.0, from.1 + shift)
+        };
+        self.clamp_view();
     }
     fn point(&self, pos: Point<Pixels>) -> (f32, f32) {
         let b = self.bounds.get();
@@ -2062,7 +2113,7 @@ impl Studio {
                 cx.notify()
             }))
             .on_mouse_down(
-                MouseButton::Middle,
+                MouseButton::Right,
                 cx.listener(|s, e: &MouseDownEvent, _, cx| {
                     s.start_pan(e.position);
                     cx.notify()
@@ -2078,18 +2129,60 @@ impl Studio {
                     }
                     s.start = Some(s.point(e.position));
                     s.pan = None;
+                    s.scroll_drag = None;
                     s.region = None;
                     s.mask = None;
                     cx.notify()
                 }),
             );
-        } else {
-            viewport = viewport.on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|s, e: &MouseDownEvent, _, cx| {
-                    s.start_pan(e.position);
-                    cx.notify()
-                }),
+        }
+        // 확대해 화면 밖으로 잘린 부분이 있으면 스크롤 막대를 그린다.
+        let dragging = self.scroll_drag.map(|(axis, _, _)| axis);
+        let bar = |axis: u8| rgb(if dragging == Some(axis) { 0x6f89a8 } else { 0x4a586e });
+        if let Some((pos, len)) = scroll_thumb(w - 4., w, sw, center.0 * sw - w / 2.) {
+            viewport = viewport.child(
+                div()
+                    .id("hscrollbar")
+                    .absolute()
+                    .left(px(2. + pos))
+                    .bottom(px(2.))
+                    .w(px(len))
+                    .h(px(8.))
+                    .rounded(px(4.))
+                    .bg(bar(0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|s, e: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            s.scroll_drag = Some((0, e.position, s.center));
+                            s.pan = None;
+                            s.start = None;
+                            cx.notify()
+                        }),
+                    ),
+            );
+        }
+        if let Some((pos, len)) = scroll_thumb(h - 4., h, sh, center.1 * sh - h / 2.) {
+            viewport = viewport.child(
+                div()
+                    .id("vscrollbar")
+                    .absolute()
+                    .top(px(2. + pos))
+                    .right(px(2.))
+                    .w(px(8.))
+                    .h(px(len))
+                    .rounded(px(4.))
+                    .bg(bar(1))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|s, e: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            s.scroll_drag = Some((1, e.position, s.center));
+                            s.pan = None;
+                            s.start = None;
+                            cx.notify()
+                        }),
+                    ),
             );
         }
         viewport
@@ -2702,6 +2795,9 @@ impl Render for Studio {
                 if s.zoom_drag {
                     s.zoom_slider(e.position);
                     cx.notify()
+                } else if let Some((axis, start, center)) = s.scroll_drag {
+                    s.drag_scrollbar(axis, start, center, e.position);
+                    cx.notify()
                 } else if let Some((start, center)) = s.pan {
                     let b = s.bounds.get();
                     let (sw, sh) = (
@@ -2726,8 +2822,7 @@ impl Render for Studio {
                         s.zoom_drag = false;
                         cx.notify()
                     }
-                    if s.pan.is_some() {
-                        s.pan = None;
+                    if s.scroll_drag.take().is_some() {
                         cx.notify()
                     }
                     if s.start.is_some() {
@@ -2741,7 +2836,7 @@ impl Render for Studio {
                 }),
             )
             .on_mouse_up(
-                MouseButton::Middle,
+                MouseButton::Right,
                 cx.listener(|s, _, _, cx| {
                     if s.pan.is_some() {
                         s.pan = None;
