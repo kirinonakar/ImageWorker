@@ -1871,12 +1871,33 @@ impl Studio {
         if self.mcp_open {
             return self.mcp_panel(cx);
         }
+        let area = self.area.clone();
+        let weak = cx.weak_entity();
+        let probe = canvas(
+            move |b, window, _| {
+                let next = (f32::from(b.size.width), f32::from(b.size.height));
+                if next.0 > 0. && next.1 > 0. && area.get() != next {
+                    area.set(next);
+                    window.on_next_frame(move |_, cx| {
+                        if let Some(entity) = weak.upgrade() {
+                            entity.update(cx, |_, cx| cx.notify());
+                        }
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0()
+        .size_full();
         let mut panel = column()
+            .relative()
             .flex_1()
             .min_h_0()
             .items_center()
             .justify_center()
-            .overflow_hidden();
+            .overflow_hidden()
+            .child(probe);
         let path = if self.source {
             &self.input
         } else {
@@ -1954,10 +1975,19 @@ impl Studio {
                 )
                 .child(label(path.display().to_string()).truncate());
         }
-        let viewport = window.viewport_size();
-        let w = (f32::from(viewport.width) - 406.).max(100.);
-        let h = (f32::from(viewport.height) - if self.history.is_empty() { 365. } else { 425. })
-            .max(80.);
+        // 레이아웃이 확정된 미리보기 패널의 실제 크기를 쓴다. 측정 전에는 추정값으로 대체한다.
+        let (w, h) = match self.area.get() {
+            (w, h) if w > 0. && h > 0. => (w, h),
+            _ => {
+                let viewport = window.viewport_size();
+                (
+                    (f32::from(viewport.width) - 406.).max(100.),
+                    (f32::from(viewport.height)
+                        - if self.history.is_empty() { 365. } else { 425. })
+                    .max(80.),
+                )
+            }
+        };
         panel = panel.child(self.viewer(path, w, h, cx));
         panel
     }
@@ -1968,7 +1998,6 @@ impl Studio {
             .unwrap_or(1.);
         let (pw, ph) = (w.min(h * ratio), h.min(w / ratio));
         self.fit.set((pw, ph));
-        self.area.set((w, h));
         let bounds = self.bounds.clone();
         let region_mode =
             self.source && !self.cat.models.get(self.current).is_some_and(Model::video);
