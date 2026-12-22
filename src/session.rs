@@ -8,7 +8,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-const IDLE: Duration = Duration::from_secs(60);
+pub const IDLE: Duration = Duration::from_secs(600);
 pub fn worker() -> Result<()> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {

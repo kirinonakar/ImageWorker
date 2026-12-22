@@ -102,7 +102,7 @@ LoRA strength ranges from -4 to 4.
 
 - `generate` prints one result JSON line per generated file to stdout. It usually includes `path`, `seed`, `seconds`, `pid`, plus engine resolution and cache reuse information.
 - Progress is written to stderr, so use only stdout when parsing results.
-- A one-shot `generate` run exits right after saving the result. The internal worker also exits after 60 seconds without requests. To keep the cache, use `--count`, `batch`, or `mcp`.
+- A one-shot `generate` run exits right after saving the result. The internal worker also exits after 10 minutes without requests. To keep the cache, use `--count`, `batch`, or `mcp`.
 - Video encoding requires FFmpeg on PATH. MP4 is H.264 with AAC when possible, while animated WebP and AVIF are silent.
 
 ## batch (JSONL stdin)

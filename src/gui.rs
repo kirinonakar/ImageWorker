@@ -293,7 +293,7 @@ impl Studio {
             let mut session = Session::default();
             loop {
                 let cmd = if session.active() {
-                    match rx.recv_timeout(std::time::Duration::from_secs(60)) {
+                    match rx.recv_timeout(imageworker::session::IDLE) {
                         Ok(c) => c,
                         Err(mpsc::RecvTimeoutError::Timeout) => Command::Clear,
                         Err(_) => break,
