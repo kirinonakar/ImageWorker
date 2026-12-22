@@ -1421,11 +1421,17 @@ impl Render for Studio {
             row()
                 .gap(px(3.))
                 .flex_none()
-                .child(label(name).text_size(px(11.)).w(px(28.)))
+                .child(
+                    label(name)
+                        .text_size(px(11.))
+                        .w(px(32.))
+                        .whitespace_nowrap(),
+                )
                 .child(
                     div()
                         .w(px(34.))
                         .text_size(px(11.))
+                        .whitespace_nowrap()
                         .text_color(rgb(if alert { 0xff6b6b } else { ACCENT }))
                         .child(value),
                 )
@@ -1444,7 +1450,7 @@ impl Render for Studio {
                 } else {
                     "–".into()
                 },
-                false,
+                hot(self.stats.temp),
             ));
         let top = row()
             .flex_none()
@@ -1476,6 +1482,8 @@ impl Render for Studio {
             )
             .child(
                 row()
+                    .child(div().w(px(1.)).h(px(22.)).bg(rgb(BORDER)))
+                    .child(monitor)
                     .child(
                         label(if self.busy {
                             "●  생성 중"
@@ -1507,9 +1515,7 @@ impl Render for Studio {
                             let path = s.cfg.output_dir();
                             let _ = std::fs::create_dir_all(&path);
                             let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
-                        })))
-                    .child(div().w(px(1.)).h(px(22.)).bg(rgb(BORDER)))
-                    .child(monitor),
+                        }))),
             );
         let toolbar = row()
             .flex_none()
