@@ -2625,6 +2625,10 @@ impl Render for Studio {
             String::new()
         } else if let Some(m) = &self.mask {
             tr!("마스크  ·  {}", "Mask  ·  {}", m.display())
+        } else if self.region.is_some()
+            && self.cat.models.get(self.current).is_some_and(|m| m.family == Family::Sdxl && !m.reference())
+        {
+            t("SDXL · 주변을 참고해 선택 영역만 다시 그립니다", "SDXL · Redraw selection using surrounding context").into()
         } else if self.region.is_some() {
             t("선택한 영역만 편집합니다", "Editing the selected region only").into()
         } else if let Some(p) = &self.input {

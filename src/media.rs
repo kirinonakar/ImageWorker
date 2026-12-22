@@ -9,6 +9,12 @@ pub struct Inputs {
     pub rgb: Option<RgbImage>,
     pub mask: Option<GrayImage>,
     region: Option<[u32; 4]>,
+    detail: Option<Detail>,
+}
+
+struct Detail {
+    canvas: RgbImage,
+    crop: [u32; 4],
 }
 impl Inputs {
     pub fn new(j: &Job) -> Result<Self> {
@@ -33,6 +39,12 @@ impl Inputs {
                 a > 0 && b > 0 && x.saturating_add(a) <= w && y.saturating_add(b) <= h,
                 "영역 범위를 확인하세요"
             );
+            if j.model.family == Family::Sdxl && !j.model.reference() && (a, b) != (w, h) {
+                return Ok(Self::sdxl_detail(
+                    rgb.context("영역 편집에는 원본 이미지가 필요합니다")?,
+                    [x, y, a, b],
+                ));
+            }
             Some(region_mask(w, h, [x, y, a, b]))
         } else {
             None
@@ -44,9 +56,60 @@ impl Inputs {
             rgb,
             mask,
             region: j.region,
+            detail: None,
         })
     }
+
+    fn sdxl_detail(canvas: RgbImage, region: [u32; 4]) -> Self {
+        let [x, y, w, h] = region;
+        // Include surrounding features even for a narrow selection. Shift the
+        // crop inward at image edges instead of padding it with artificial pixels.
+        let span = w.max(h).max(128);
+        let cw = (2 * w).max(span).min(canvas.width());
+        let ch = (2 * h).max(span).min(canvas.height());
+        let left = x.saturating_sub((cw - w) / 2).min(canvas.width() - cw);
+        let top = y.saturating_sub((ch - h) / 2).min(canvas.height() - ch);
+        // Aim for SDXL's 1024² working area without shrinking large edits
+        // or magnifying a tiny input beyond 8x.
+        let scale = (1024.0 / f64::from(cw * ch).sqrt()).clamp(1.0, 8.0);
+        let snap = |n| ((f64::from(n) * scale / 64.0).round() as u32).clamp(1, 64) * 64;
+        let (sw, sh) = (snap(cw), snap(ch));
+        let crop = image::imageops::crop_imm(&canvas, left, top, cw, ch);
+        let rgb = image::imageops::resize(&*crop, sw, sh, FilterType::Lanczos3);
+        // Round both bounds outward before adding the latent-space margin.
+        let x0 = (x - left) * sw / cw;
+        let y0 = (y - top) * sh / ch;
+        let x1 = ((x - left + w) * sw).div_ceil(cw);
+        let y1 = ((y - top + h) * sh).div_ceil(ch);
+        Self {
+            rgb: Some(rgb),
+            mask: Some(region_mask(sw, sh, [x0, y0, x1 - x0, y1 - y0])),
+            region: Some(region),
+            detail: Some(Detail {
+                canvas,
+                crop: [left, top, cw, ch],
+            }),
+        }
+    }
+
     pub fn blend(&self, out: &mut RgbImage) -> Result<()> {
+        if let (Some(detail), Some(region)) = (&self.detail, self.region) {
+            let [left, top, w, h] = detail.crop;
+            let patch = image::imageops::resize(out, w, h, FilterType::Lanczos3);
+            *out = detail.canvas.clone();
+            // A two-pixel ramp on each side consumes at least half of a
+            // single-latent-cell edit. Preserve its full footprint instead.
+            let [x, y, rw, rh] = region;
+            if rw.min(rh) <= 8 {
+                let selected = image::imageops::crop_imm(&patch, x - left, y - top, rw, rh);
+                image::imageops::replace(out, &*selected, x.into(), y.into());
+                return Ok(());
+            }
+            image::imageops::replace(out, &patch, left.into(), top.into());
+            blend_region(&detail.canvas, out, region);
+            restore_subtle_background(&detail.canvas, out, region);
+            return Ok(());
+        }
         if let (Some(src), Some(mask)) = (&self.rgb, &self.mask) {
             ensure!(
                 src.dimensions() == out.dimensions() && src.dimensions() == mask.dimensions(),
@@ -66,6 +129,27 @@ impl Inputs {
         Ok(())
     }
 }
+
+// VAE round trips can shift even a flat wall by several RGB levels across
+// the entire mask. Keep the original grain where the edit barely changed it.
+fn restore_subtle_background(src: &RgbImage, out: &mut RgbImage, [x, y, w, h]: [u32; 4]) {
+    for j in y..y + h {
+        for i in x..x + w {
+            let orig = src.get_pixel(i, j);
+            let dst = out.get_pixel_mut(i, j);
+            let diff = (0..3).map(|c| orig[c].abs_diff(dst[c])).max().unwrap();
+            if diff >= 16 {
+                continue;
+            }
+            let t = diff.saturating_sub(4) as f32 / 12.0;
+            let alpha = t * t * (3.0 - 2.0 * t);
+            for c in 0..3 {
+                dst[c] = (orig[c] as f32 + alpha * (dst[c] as f32 - orig[c] as f32)).round() as u8;
+            }
+        }
+    }
+}
+
 /// The sampler mask covers a margin around the selection so objects that reach
 /// the border are generated to completion. blend() still composites the selection.
 fn region_mask(width: u32, height: u32, [x, y, w, h]: [u32; 4]) -> GrayImage {
@@ -430,12 +514,49 @@ mod region_tests {
     }
 
     #[test]
+    fn detail_removes_faint_rectangular_cast_but_keeps_new_features() {
+        let src = RgbImage::from_pixel(64, 64, Rgb([220, 221, 219]));
+        let mut out = RgbImage::from_pixel(64, 64, Rgb([219, 219, 215]));
+        out[(31, 32)] = Rgb([220, 180, 219]);
+        restore_subtle_background(&src, &mut out, [8, 8, 48, 48]);
+        assert_eq!(out[(32, 32)], src[(32, 32)]);
+        assert_eq!(out[(31, 32)].0, [220, 180, 219]);
+    }
+
+    #[test]
+    fn sdxl_detail_enlarges_and_restores_an_edge_crop() -> Result<()> {
+        let src = RgbImage::from_fn(640, 480, |x, y| Rgb([x as u8, y as u8, 0]));
+        let inputs = Inputs::sdxl_detail(src.clone(), [560, 0, 80, 64]);
+        assert_eq!(inputs.detail.as_ref().unwrap().crop, [480, 0, 160, 128]);
+        let mask = inputs.mask.as_ref().unwrap();
+        let (w, h) = mask.dimensions();
+        assert_eq!(inputs.rgb.as_ref().unwrap().dimensions(), (w, h));
+        assert!(w > 640 && h > 480 && w % 64 == 0 && h % 64 == 0);
+        assert_eq!(mask[(w / 2, h / 2 - 1)][0], 255);
+        assert_eq!(mask[(w - 1, 0)][0], 255);
+        assert_eq!(mask[(w / 4, h / 4)][0], 0);
+        assert_eq!(mask[(w - 1, h * 3 / 4)][0], 0);
+        let patch = RgbImage::from_pixel(w, h, Rgb([10, 20, 240]));
+        let out = flatten_image(&inputs, patch.into())?.into_rgb8();
+        assert_eq!(out.dimensions(), src.dimensions());
+        for (x, y, pixel) in out.enumerate_pixels() {
+            if x < 560 || y >= 64 {
+                assert_eq!(*pixel, src[(x, y)]);
+            }
+        }
+        assert_eq!(out[(639, 0)].0, [10, 20, 240]);
+        assert!(out[(560, 32)][2] < out[(561, 32)][2]);
+        Ok(())
+    }
+
+    #[test]
     fn aligns_larger_engine_output_to_the_input_canvas() -> Result<()> {
         let src = RgbImage::from_pixel(64, 64, Rgb([20, 30, 40]));
         let inputs = Inputs {
             rgb: Some(src.clone()),
             mask: Some(GrayImage::from_pixel(64, 64, image::Luma([255]))),
             region: Some([16, 16, 32, 32]),
+            detail: None,
         };
         let out = flatten_image(&inputs, RgbImage::from_pixel(128, 128, Rgb([220; 3])).into())?
             .to_rgb8();

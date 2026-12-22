@@ -55,6 +55,8 @@ Video encoding requires FFmpeg on `PATH`. MP4 uses H.264 with AAC when available
 - Flash Attention is used by default. Sage 3 uses Blackwell FP4 attention and may change the output. Try CFG parallelism when VRAM is ample and CFG is greater than 1; speed gains vary by model.
 - The GUI, a one-shot CLI run, and an MCP connection are separate sessions. Running them concurrently may load models more than once. A one-shot CLI run exits right after saving; use `--count`, `batch`, or MCP to keep the cache warm.
 
+For SDXL, drag a rectangle on the source or use `--region x,y,width,height` in output pixels. ImageWorker crops the selection with surrounding context, enlarges small crops toward 1024×1024 pixels of working area, and samples with a mask. It scales the result back, adjusts local color at the seam and feathers inside the selection. Describe the desired local detail and use Strength to control how much it changes. For exact preservation outside the selection, match the input dimensions and save as PNG without upscaling. Full-frame selections and file masks use the regular canvas.
+
 ## CLI
 
 Run from the distribution folder in PowerShell. `--root` temporarily overrides the model folder and `--output-dir` the output folder for that invocation. The `IMAGEWORKER_HOME` environment variable changes where settings and default outputs are stored.

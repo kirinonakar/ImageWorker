@@ -242,8 +242,12 @@ impl Engine {
         opts.set("prompt", prompt.as_ref())?;
         opts.set("negative_prompt", j.negative.as_str())?;
         opts.set("seed", s.seed)?;
-        opts.set("width", s.width)?;
-        opts.set("height", s.height)?;
+        let (width, height) = inputs
+            .rgb
+            .as_ref()
+            .map_or((s.width, s.height), |img| img.dimensions());
+        opts.set("width", width)?;
+        opts.set("height", height)?;
         opts.set("sample.steps", s.steps)?;
         opts.set("sample.guidance.txt_cfg", s.cfg)?;
         opts.set("sample.method", s.sampler.as_str())?;
@@ -265,14 +269,14 @@ impl Engine {
         }
         if let Some(rgb) = &inputs.rgb {
             if j.model.reference() {
-                opts.tensor("ref_images", 3, s.width, s.height, rgb)?
+                opts.tensor("ref_images", 3, width, height, rgb)?
             } else {
-                opts.tensor("init_image", 3, s.width, s.height, rgb)?;
+                opts.tensor("init_image", 3, width, height, rgb)?;
                 if !video {
                     opts.set("strength", s.strength)?
                 }
                 if let Some(mask) = &inputs.mask {
-                    opts.tensor("mask_image", 1, s.width, s.height, mask)?
+                    opts.tensor("mask_image", 1, width, height, mask)?
                 }
             }
         }
