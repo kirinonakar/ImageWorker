@@ -182,6 +182,18 @@ pub fn decode_image(
 pub fn flatten_image(inputs: &Inputs, pixels: image::DynamicImage) -> Result<image::DynamicImage> {
     if inputs.mask.is_some() {
         let mut rgb = pixels.into_rgb8();
+        if let Some(src) = &inputs.rgb {
+            // SDXL/UNet models round the init canvas up to a multiple of 64, so
+            // align the generated size to the input before compositing the edit.
+            if rgb.dimensions() != src.dimensions() {
+                rgb = image::imageops::resize(
+                    &rgb,
+                    src.width(),
+                    src.height(),
+                    FilterType::Lanczos3,
+                );
+            }
+        }
         inputs.blend(&mut rgb)?;
         return Ok(rgb.into());
     }
@@ -386,5 +398,21 @@ mod region_tests {
         assert!(out[(47, 20)][0] < out[(44, 20)][0]);
         assert!(out[(44, 20)][0] < out[(40, 20)][0]);
         assert_eq!(out[(48, 20)], src[(48, 20)]);
+    }
+
+    #[test]
+    fn aligns_larger_engine_output_to_the_input_canvas() -> Result<()> {
+        let src = RgbImage::from_pixel(64, 64, Rgb([20, 30, 40]));
+        let inputs = Inputs {
+            rgb: Some(src.clone()),
+            mask: Some(GrayImage::from_pixel(64, 64, image::Luma([255]))),
+            region: Some([16, 16, 32, 32]),
+        };
+        let out = flatten_image(&inputs, RgbImage::from_pixel(128, 128, Rgb([220; 3])).into())?
+            .to_rgb8();
+        assert_eq!(out.dimensions(), (64, 64));
+        assert_eq!(out[(4, 4)], src[(4, 4)]);
+        assert_eq!(out[(32, 32)].0, [220; 3]);
+        Ok(())
     }
 }
