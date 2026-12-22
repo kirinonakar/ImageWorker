@@ -3033,8 +3033,15 @@ impl Render for Studio {
                                                 ),
                                         )
                                     })
+                                    // 시간 문구 길이가 변해도 진행률 바 위치가 흔들리지 않게 폭을 고정한다.
                                     .when_some(self.timing(), |d, timing| {
-                                        d.child(label(timing).flex_none().whitespace_nowrap())
+                                        d.child(
+                                            row()
+                                                .flex_none()
+                                                .min_w(px(if english() { 356. } else { 300. }))
+                                                .justify_end()
+                                                .child(label(timing).whitespace_nowrap()),
+                                        )
                                     }),
                             ),
                     ),
