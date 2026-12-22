@@ -111,6 +111,17 @@ fn display_name(id: &str) -> String {
         .trim_end_matches(".safetensors")
         .to_string()
 }
+fn app_icon() -> Option<Arc<RenderImage>> {
+    let source = image::load_from_memory(include_bytes!("../app.png"))
+        .ok()?
+        .to_rgba8();
+    let mut image = image::imageops::resize(&source, 64, 64, image::imageops::FilterType::Lanczos3);
+    // GPUI render frames are BGRA, matching the video poster conversion.
+    for pixel in image.pixels_mut() {
+        pixel.0.swap(0, 2);
+    }
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(image)])))
+}
 fn fmt_duration(d: Duration) -> String {
     let secs = d.as_secs();
     let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
@@ -253,6 +264,7 @@ struct Studio {
     result: Option<PathBuf>,
     video_result: bool,
     poster: Option<Arc<RenderImage>>,
+    icon: Option<Arc<RenderImage>>,
     history: Vec<PathBuf>,
     source: bool,
     bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -423,6 +435,7 @@ impl Studio {
             result: None,
             video_result: false,
             poster: None,
+            icon: app_icon(),
             history: vec![],
             source: false,
             bounds: Default::default(),
@@ -1824,16 +1837,22 @@ impl Render for Studio {
             .child(
                 row()
                     .gap(px(11.))
-                    .child(
-                        div()
+                    .child(match self.icon.clone() {
+                        Some(icon) => img(icon)
+                            .size(px(30.))
+                            .rounded(px(7.))
+                            .object_fit(ObjectFit::Contain)
+                            .into_any_element(),
+                        None => div()
                             .bg(rgb(ACCENT))
                             .text_color(rgb(BG))
                             .rounded(px(8.))
                             .px(px(8.))
                             .py(px(5.))
                             .font_weight(FontWeight::BOLD)
-                            .child("IW"),
-                    )
+                            .child("IW")
+                            .into_any_element(),
+                    })
                     .child(
                         div()
                             .text_size(px(17.))
