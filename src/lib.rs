@@ -55,11 +55,18 @@ pub struct Lora {
     #[serde(default)]
     pub high: bool,
 }
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq)]
+pub struct SizeChoice {
+    pub mp: f32,
+    pub ratio: [f32; 2],
+}
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct Config {
     pub root: PathBuf,
     #[serde(default)]
     pub output: PathBuf,
+    #[serde(default)]
+    pub size: Option<SizeChoice>,
     #[serde(default)]
     pub presets: BTreeMap<String, Settings>,
     #[serde(default)]
@@ -70,6 +77,7 @@ impl Default for Config {
         Self {
             root: ROOT.into(),
             output: PathBuf::new(),
+            size: None,
             presets: BTreeMap::new(),
             last: String::new(),
         }

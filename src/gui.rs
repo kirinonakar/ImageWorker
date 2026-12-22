@@ -527,6 +527,7 @@ impl Studio {
         self.page = Page::Controls;
         let m = &self.cat.models[i];
         let changed = self.cfg.last != m.id;
+        let keep_size = !m.video();
         self.cfg.last = m.id.clone();
         self.status = if m.missing.is_empty() {
             m.id.clone()
@@ -535,6 +536,9 @@ impl Studio {
         };
         self.error = !m.missing.is_empty();
         self.load(self.cfg.settings(m), cx);
+        if keep_size {
+            self.apply_saved_size(cx);
+        }
         if changed && let Err(e) = self.cfg.save() {
             self.fail(e)
         }
@@ -695,6 +699,7 @@ impl Studio {
     fn sync_size(&mut self, mp: f32, cx: &mut Context<Self>) {
         let (w, h) = size_from(mp, self.aspect.0, self.aspect.1);
         self.set_dims(w, h, cx);
+        self.remember_size(mp);
     }
     fn set_size(&mut self, w: u32, h: u32, cx: &mut Context<Self>) {
         let g = gcd(w, h).max(1);
@@ -713,6 +718,49 @@ impl Studio {
         let text = mp_text(w, h);
         self.mp_synced = text.clone();
         self.mp.update(cx, |f, cx| f.set_text(text, cx));
+        self.set_dims(w, h, cx);
+        let mp = self.mp_synced.parse().unwrap_or(1.);
+        self.remember_size(mp);
+    }
+    fn remember_size(&mut self, mp: f32) {
+        if self.cat.models.get(self.current).is_none_or(Model::video) {
+            return;
+        }
+        let size = SizeChoice {
+            mp,
+            ratio: [self.aspect.0, self.aspect.1],
+        };
+        if self.cfg.size == Some(size) {
+            return;
+        }
+        self.cfg.size = Some(size);
+        if let Err(e) = self.cfg.save() {
+            self.fail(e)
+        }
+    }
+    fn apply_saved_size(&mut self, cx: &mut Context<Self>) {
+        let Some(saved) = self.cfg.size else {
+            return;
+        };
+        let (mp, rw, rh) = (saved.mp, saved.ratio[0], saved.ratio[1]);
+        if !(mp.is_finite() && mp > 0. && rw.is_finite() && rh.is_finite() && rw > 0. && rh > 0.) {
+            return;
+        }
+        let preset = RATIOS
+            .iter()
+            .find(|(_, w, h)| (*w as f32 / *h as f32 - rw / rh).abs() < 0.005);
+        self.aspect = preset.map_or((rw, rh), |(_, w, h)| (*w as f32, *h as f32));
+        let custom = if preset.is_some() {
+            String::new()
+        } else {
+            format!("{}:{}", fmt_num(rw), fmt_num(rh))
+        };
+        self.ratio_synced = custom.clone();
+        self.ratio.update(cx, |f, cx| f.set_text(custom, cx));
+        let text = fmt_num(mp);
+        self.mp_synced = text.clone();
+        self.mp.update(cx, |f, cx| f.set_text(text, cx));
+        let (w, h) = size_from(mp, self.aspect.0, self.aspect.1);
         self.set_dims(w, h, cx);
     }
     fn size_controls(&self, cx: &mut Context<Self>) -> Div {
