@@ -1,0 +1,41 @@
+param([switch]$RebuildNative,[switch]$Test)
+$ErrorActionPreference = 'Stop'
+Set-Location $PSScriptRoot
+$commit='b76a6c3a84194cfbfd3cc36c368a825c40129e48'
+if (!(Test-Path native/sd/.git)) {
+    git clone --no-checkout --filter=blob:none https://github.com/leejet/stable-diffusion.cpp native/sd
+    if ($LASTEXITCODE) { throw "Failed to download stable-diffusion.cpp" }
+    git -C native/sd checkout --detach $commit
+    if ($LASTEXITCODE) { throw "Failed to select the supported C ABI" }
+}
+if ((git -C native/sd rev-parse HEAD) -ne $commit) {throw "Please use stable-diffusion.cpp $commit"}
+if ($RebuildNative -or !(Test-Path native/cuda/bin/stable-diffusion.dll)) {
+    git -C native/sd submodule update --init --depth 1 ggml thirdparty/cutlass
+    if ($LASTEXITCODE) { throw "Failed to fetch ggml / CUTLASS" }
+    & .\build-native.cmd
+    if ($LASTEXITCODE) { throw "CUDA build failed" }
+}
+New-Item -ItemType Directory -Force target/release | Out-Null
+Copy-Item native/cuda/bin/stable-diffusion.dll target/release/
+$tok='target/release/tokenizer_qwen3.5.json'
+if (!(Test-Path $tok)) {
+    curl.exe -fsSL --retry 2 -o $tok https://huggingface.co/OpenMOSS-Team/MOSS-Image-Base/resolve/main/tokenizer/tokenizer.json
+    if ($LASTEXITCODE) {throw "Missing MOSS tokenizer"}
+}
+if ((Get-FileHash $tok).Hash -ne '06B9509352D2AF50381AB2247E083B80D32D5C0ABA91C272CA9FF729B6A0E523') { throw 'Unexpected MOSS tokenizer content' }
+if ($Test) {
+    cargo test --release --locked --features render-tests
+    if ($LASTEXITCODE) {throw 'Test failure'}
+}
+# Build last to ensure the test renderer isn't linked into the shipping binaries.
+cargo build --release --locked
+if ($LASTEXITCODE) { throw "Rust build failed" }
+New-Item -ItemType Directory -Force dist | Out-Null
+Copy-Item target/release/ImageWorker.exe,target/release/iw.exe,target/release/stable-diffusion.dll,$tok,LICENSE-editor.txt,README.md dist/
+Copy-Item native/sd/LICENSE dist/LICENSE-sd.txt
+Copy-Item native/sd/ggml/LICENSE dist/LICENSE-ggml.txt
+Copy-Item native/sd/thirdparty/cutlass/LICENSE.txt dist/LICENSE-cutlass.txt
+Copy-Item native/sd/thirdparty/oniguruma/COPYING dist/LICENSE-oniguruma.txt
+Copy-Item native/sd/thirdparty/utf8proc/LICENSE.md dist/LICENSE-utf8proc.md
+Copy-Item native/sd/thirdparty/LICENSE.darts_clone.txt dist/
+Write-Output "Ready: $PSScriptRoot\dist\ImageWorker.exe"

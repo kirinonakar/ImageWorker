@@ -1,0 +1,7 @@
+/target/
+/native/
+/output/
+/*.log
+/tmp/
+/dist/
+/verification/

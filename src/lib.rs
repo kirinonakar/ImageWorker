@@ -1,0 +1,592 @@
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+use walkdir::WalkDir;
+pub mod engine;
+pub mod media;
+pub mod session;
+
+pub const ROOT: &str = r"D:\ASUNA\ComfyUI_bin\models";
+pub fn home() -> PathBuf {
+    std::env::var_os("IMAGEWORKER_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::current_exe()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .to_owned()
+        })
+}
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Settings {
+    pub width: u32,
+    pub height: u32,
+    pub steps: u32,
+    pub cfg: f64,
+    pub strength: f64,
+    pub seed: i64,
+    pub sampler: String,
+    pub scheduler: String,
+    pub format: String,
+    pub frames: u32,
+    pub fps: u32,
+    pub vram: f64,
+    pub tile: bool,
+    #[serde(default)]
+    pub sage: bool,
+    #[serde(default)]
+    pub batched_cfg: bool,
+    #[serde(default)]
+    pub loras: Vec<Lora>,
+}
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Lora {
+    pub name: String,
+    pub weight: f32,
+    #[serde(default)]
+    pub high: bool,
+}
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub struct Config {
+    pub root: PathBuf,
+    #[serde(default)]
+    pub presets: BTreeMap<String, Settings>,
+    #[serde(default)]
+    pub last: String,
+}
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            root: ROOT.into(),
+            presets: BTreeMap::new(),
+            last: String::new(),
+        }
+    }
+}
+impl Config {
+    pub fn read() -> Result<Self> {
+        Self::read_from(&home())
+    }
+    fn read_from(dir: &Path) -> Result<Self> {
+        let p = dir.join("settings.json");
+        match fs::read(&p) {
+            Ok(data) => Ok(serde_json::from_slice(&data).context("settings.json")?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e.into()),
+        }
+    }
+    pub fn save(&self) -> Result<()> {
+        self.save_to(&home())
+    }
+    fn save_to(&self, dir: &Path) -> Result<()> {
+        fs::create_dir_all(dir)?;
+        let mut f = tempfile::NamedTempFile::new_in(dir)?;
+        serde_json::to_writer_pretty(&mut f, self)?;
+        f.persist(dir.join("settings.json"))?;
+        Ok(())
+    }
+    pub fn settings(&self, m: &Model) -> Settings {
+        self.presets
+            .get(&m.id)
+            .cloned()
+            .unwrap_or_else(|| m.defaults())
+    }
+}
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Family {
+    Sdxl,
+    Sd15,
+    Ideogram46,
+    MossImage,
+    QwenImage21,
+    ZImageTurbo,
+    Flux1,
+    Flux3Klein,
+    Krea2,
+    MiniMaxH3,
+    MiniMaxH3Image,
+    Wan22,
+}
+use Family::*;
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Model {
+    pub id: String,
+    pub family: Family,
+    pub files: BTreeMap<String, PathBuf>,
+    pub missing: Vec<String>,
+}
+impl Model {
+    pub fn video(&self) -> bool {
+        matches!(self.family, Wan22 | MiniMaxH3)
+    }
+    pub fn reference(&self) -> bool {
+        matches!(
+            self.family,
+            Ideogram46 | MossImage | QwenImage21 | Flux3Klein | Krea2 | MiniMaxH3Image
+        ) || self.id.to_lowercase().contains("ref2va")
+    }
+    pub fn defaults(&self) -> Settings {
+        let (steps, cfg) = match self.family {
+            Sdxl => (25, 5.5),
+            Sd15 => (25, 7.),
+            Ideogram46 => (12, 1.),
+            MossImage => (20, 3.),
+            QwenImage21 => (20, 6.),
+            ZImageTurbo | Krea2 => (8, 1.),
+            Flux1 => (20, 1.),
+            Flux3Klein => (16, 1.),
+            MiniMaxH3 => (20, 1.),
+            MiniMaxH3Image => (6, 1.),
+            Wan22 => (20, 3.5),
+        };
+        let (width, height, frames, fps) = match self.family {
+            MiniMaxH3 => (864, 480, 56, 24),
+            Wan22 => (832, 480, 81, 16),
+            Sd15 => (512, 512, 1, 24),
+            _ => (1024, 1024, 1, 24),
+        };
+        Settings {
+            width,
+            height,
+            steps,
+            cfg,
+            strength: 0.65,
+            seed: -1,
+            sampler: if matches!(self.family, Sdxl | Sd15) {
+                "dpm++2m"
+            } else {
+                "auto"
+            }
+            .into(),
+            scheduler: if matches!(self.family, Sdxl | Sd15) {
+                "karras"
+            } else {
+                "auto"
+            }
+            .into(),
+            format: if self.video() { "mp4" } else { "png" }.into(),
+            frames,
+            fps,
+            vram: -1.5,
+            tile: self.video(),
+            sage: false,
+            batched_cfg: false,
+            loras: vec![],
+        }
+    }
+}
+#[derive(Default, Serialize, Debug)]
+pub struct Catalog {
+    pub models: Vec<Model>,
+    pub loras: BTreeMap<String, PathBuf>,
+}
+impl Catalog {
+    pub fn scan(root: &Path) -> Result<Self> {
+        ensure!(
+            root.is_dir(),
+            "모델 폴더를 찾을 수 없습니다 {}",
+            root.display()
+        );
+        let root = std::path::absolute(root)?;
+        let mut cat = Self::default();
+        let mut parts = Vec::new();
+        let mut weights = vec![];
+        for dir in [
+            "checkpoints",
+            "diffusion_models",
+            "unet",
+            "clip",
+            "text_encoders",
+            "vae",
+            "loras",
+        ] {
+            let base = root.join(dir);
+            if !base.is_dir() {
+                continue;
+            }
+            for e in WalkDir::new(&base).sort_by_file_name() {
+                let e = e?;
+                if !e.file_type().is_file() {
+                    continue;
+                }
+                let p = e.into_path();
+                let n = p.file_name().unwrap().to_string_lossy().to_lowercase();
+                if !n.ends_with(".safetensors") && !n.ends_with(".gguf") {
+                    continue;
+                }
+                let id = p.strip_prefix(&root)?.to_string_lossy().replace('\\', "/");
+                match dir {
+                    "loras" => {
+                        cat.loras.insert(id[6..].into(), p);
+                    }
+                    "checkpoints" | "diffusion_models" | "unet" => weights.push((id, n, p)),
+                    _ => parts.push((n, p)),
+                }
+            }
+        }
+        let highs: Vec<_> = weights
+            .iter()
+            .filter(|(_, n, _)| n.contains("wan2.2") && n.contains("high"))
+            .collect();
+        for (id, n, p) in &weights {
+            let xl = id.to_lowercase().contains("xl");
+            let family = if id.starts_with("checkpoints/") {
+                if xl { Sdxl } else { Sd15 }
+            } else if n.starts_with("sdxl-inpaint") {
+                Sdxl
+            } else if n.starts_with("sd15-inpaint") {
+                Sd15
+            } else if n.contains("ideogram_4.6") {
+                Ideogram46
+            } else if n.contains("moss") {
+                MossImage
+            } else if n.contains("qwen_image_2.1") {
+                QwenImage21
+            } else if n.contains("z_image_turbo") {
+                ZImageTurbo
+            } else if n.contains("flux1") {
+                Flux1
+            } else if n.contains("flux3") && n.contains("klein") {
+                Flux3Klein
+            } else if n.contains("krea2") {
+                Krea2
+            } else if n.contains("minimax_h3_image") {
+                MiniMaxH3Image
+            } else if n.contains("minimax_h3") {
+                MiniMaxH3
+            } else if n.contains("wan2.2") && n.contains("low") {
+                Wan22
+            } else {
+                continue;
+            };
+            let mut m = Model {
+                id: id.clone(),
+                family,
+                files: BTreeMap::new(),
+                missing: vec![],
+            };
+            if id.starts_with("checkpoints/") {
+                m.files.insert("model_path".into(), p.clone());
+            } else {
+                m.files.insert("diffusion_model_path".into(), p.clone());
+                let mut part = |key: &str, prefix: &str| {
+                    if let Some((_, path)) = parts.iter().find(|(name, _)| name.starts_with(prefix))
+                    {
+                        m.files.insert(key.into(), path.clone());
+                    } else {
+                        m.missing.push(prefix.to_owned())
+                    }
+                };
+                let (llm, vae) = match family {
+                    Sdxl => {
+                        part("clip_l_path", "clip_l.");
+                        part("clip_g_path", "clip_g.");
+                        ("", "sdxl_vae.")
+                    }
+                    Sd15 => {
+                        part("clip_l_path", "clip_l.");
+                        ("", "vae-ft-mse-")
+                    }
+                    Ideogram46 => ("qwen3vl_8b", "flux2-vae"),
+                    MossImage => ("qwen3.5_9b_int8", "flux2-vae"),
+                    QwenImage21 => ("qwen3vl_8b", "qwen_image_2.1_vae"),
+                    ZImageTurbo => ("qwen_3_4b", "ae."),
+                    Flux1 => {
+                        part("clip_l_path", "clip_l.");
+                        part("t5xxl_path", "t5xxl");
+                        ("", "ae.")
+                    }
+                    Flux3Klein => ("qwen3vl_4b", "flux2-vae"),
+                    Krea2 => ("qwen3vl_4b", "wan_2.1_vae"),
+                    MiniMaxH3 => {
+                        part("audio_vae_path", "minimax_h3_audio_vae");
+                        ("p-h3-image_text_encoder", "minimax_h3_video_vae")
+                    }
+                    MiniMaxH3Image => ("p-h3-image_text_encoder", "minimax_h3_image_vae"),
+                    Wan22 => {
+                        part("t5xxl_path", "umt5_xxl");
+                        ("", "wan_2.1_vae")
+                    }
+                };
+                if !llm.is_empty() {
+                    part("llm_path", llm)
+                }
+                part("vae_path", vae);
+                if family == MossImage {
+                    let name = "tokenizer_qwen3.5.json";
+                    if let Some(path) = [
+                        root.join("tokenizers").join(name),
+                        std::env::current_exe()?.with_file_name(name),
+                    ]
+                    .into_iter()
+                    .find(|p| p.is_file())
+                    {
+                        m.files.insert("tokenizer".into(), path);
+                    } else {
+                        m.missing.push(name.into())
+                    }
+                }
+                if family == Wan22 {
+                    if let Some((_, _, path)) = highs
+                        .iter()
+                        .find(|(_, h, _)| h.contains("i2v") == n.contains("i2v"))
+                    {
+                        m.files
+                            .insert("high_noise_diffusion_model_path".into(), path.clone());
+                    } else {
+                        m.missing.push("Wan high noise".into())
+                    }
+                }
+            }
+            cat.models.push(m);
+        }
+        cat.models.sort_by_key(|m| {
+            (
+                match m.family {
+                    ZImageTurbo => 0,
+                    Sdxl | Sd15 => 2,
+                    _ => 1,
+                },
+                m.id.clone(),
+            )
+        });
+        Ok(cat)
+    }
+    pub fn find(&self, query: &str) -> Result<&Model> {
+        ensure!(!query.trim().is_empty(), "모델을 선택하세요");
+        let q = query.to_lowercase();
+        let mut hits = self.models.iter().filter(|m| {
+            m.id.to_lowercase().contains(&q) || format!("{:?}", m.family).to_lowercase() == q
+        });
+        let m = hits.next().context("모델을 찾을 수 없습니다")?;
+        if hits.next().is_some() {
+            return self
+                .models
+                .iter()
+                .find(|m| m.id.eq_ignore_ascii_case(query))
+                .context("두 개 이상 일치합니다. models 목록의 id를 사용하세요");
+        }
+        Ok(m)
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Job {
+    pub model: Model,
+    pub settings: Settings,
+    pub prompt: String,
+    pub negative: String,
+    pub input: Option<PathBuf>,
+    pub mask: Option<PathBuf>,
+    pub region: Option<[u32; 4]>,
+    pub output: PathBuf,
+    pub adapters: Vec<(PathBuf, f32, bool)>,
+}
+impl Job {
+    pub fn validate(&self) -> Result<()> {
+        let s = &self.settings;
+        let m = &self.model;
+        ensure!(m.missing.is_empty(), "누락된 파일 {:?}", m.missing);
+        ensure!(!self.prompt.trim().is_empty(), "프롬프트를 입력하세요");
+        s.validate(m)?;
+        let edit = self.mask.is_some() || self.region.is_some();
+        ensure!(
+            !edit || (!m.video() && self.input.is_some()),
+            "영역 편집은 입력 이미지가 필요합니다"
+        );
+        ensure!(
+            !(self.mask.is_some() && self.region.is_some()),
+            "마스크와 영역 중 하나만 지정하세요"
+        );
+        if let Some([x, y, w, h]) = self.region {
+            ensure!(
+                w > 0 && h > 0 && x.saturating_add(w) <= s.width && y.saturating_add(h) <= s.height,
+                "영역 범위를 확인하세요"
+            )
+        }
+        if m.id.contains("inpaint") {
+            ensure!(edit, "inpaint 모델에 마스크가 필요합니다")
+        }
+
+        if m.family == Wan22 {
+            ensure!(
+                m.id.to_lowercase().contains("i2v") == self.input.is_some(),
+                "이미지 입력에는 Wan I2V, 텍스트 입력에는 T2V를 선택하세요"
+            )
+        }
+        let ext = self
+            .output
+            .extension()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_lowercase();
+        ensure!(
+            ext == s.format || (s.format == "jpeg" && ext == "jpg"),
+            "출력 확장자가 형식과 다릅니다"
+        );
+        ensure!(
+            !self.output.exists(),
+            "이미 존재하는 파일입니다 {}",
+            self.output.display()
+        );
+        for path in self.input.iter().chain(self.mask.iter()) {
+            ensure!(path.is_file(), "파일을 찾을 수 없습니다 {}", path.display())
+        }
+        Ok(())
+    }
+}
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Request {
+    pub model: String,
+    pub prompt: String,
+    pub negative: String,
+    pub input: Option<PathBuf>,
+    pub mask: Option<PathBuf>,
+    pub region: Option<[u32; 4]>,
+    pub output: Option<PathBuf>,
+    pub settings: BTreeMap<String, serde_json::Value>,
+}
+impl Request {
+    pub fn job(self, cat: &Catalog, cfg: &Config) -> Result<Job> {
+        let m = cat.find(&self.model)?;
+        let mut v = serde_json::to_value(cfg.settings(m))?;
+        if !self.settings.contains_key("format")
+            && let Some(ext) = self
+                .output
+                .as_ref()
+                .and_then(|p| p.extension())
+                .and_then(|x| x.to_str())
+        {
+            let ext = ext.to_ascii_lowercase();
+            v["format"] = if ext == "jpg" {
+                "jpeg".into()
+            } else {
+                ext.into()
+            };
+        }
+        v.as_object_mut().unwrap().extend(self.settings);
+        let mut s: Settings = serde_json::from_value(v)?;
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        if s.seed == -1 {
+            s.seed = (stamp % 2147483647) as i64
+        }
+        let output = self.output.unwrap_or_else(|| {
+            home()
+                .join("output")
+                .join(format!("iw-{stamp}.{}", s.format))
+        });
+        let mut adapters = vec![];
+        for l in &s.loras {
+            adapters.push((
+                cat.loras
+                    .get(&l.name)
+                    .context(format!("LoRA 누락 {}", l.name))?
+                    .clone(),
+                l.weight,
+                l.high,
+            ))
+        }
+        let job = Job {
+            model: m.clone(),
+            settings: s,
+            prompt: self.prompt,
+            negative: self.negative,
+            input: self.input,
+            mask: self.mask,
+            region: self.region,
+            output: std::path::absolute(output)?,
+            adapters,
+        };
+        job.validate()?;
+        Ok(job)
+    }
+}
+
+impl Settings {
+    pub fn validate(&self, m: &Model) -> Result<()> {
+        let s = self;
+        ensure!(
+            (64..=4096).contains(&s.width)
+                && (64..=4096).contains(&s.height)
+                && s.width.is_multiple_of(16)
+                && s.height.is_multiple_of(16),
+            "가로·세로는 64~4096 사이 16의 배수"
+        );
+        ensure!(
+            (1..=200).contains(&s.steps)
+                && (0.0..=50.).contains(&s.cfg)
+                && s.strength > 0.
+                && s.strength <= 1.
+                && (-32.0..=128.).contains(&s.vram)
+                && s.seed >= -1,
+            "steps / cfg / strength / vram / seed 범위 오류"
+        );
+        if m.video() {
+            ensure!(
+                matches!(s.format.as_str(), "mp4" | "webp" | "avif")
+                    && (1..=60).contains(&s.fps)
+                    && (2..=481).contains(&s.frames)
+                    && s.width as u64 * s.height as u64 * s.frames as u64 <= 512_000_000,
+                "동영상 설정 범위 오류"
+            );
+        } else {
+            ensure!(
+                matches!(s.format.as_str(), "png" | "jpeg" | "webp"),
+                "이미지 형식 오류"
+            )
+        }
+        ensure!(
+            !s.sampler.trim().is_empty() && !s.scheduler.trim().is_empty(),
+            "샘플러와 스케줄러를 지정하세요"
+        );
+        for l in &s.loras {
+            ensure!(
+                (-4.0..=4.).contains(&l.weight) && (!l.high || m.family == Wan22),
+                "LoRA 강도 또는 high 설정 오류"
+            );
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn preset_round_trip_and_reset() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut config = Config::read_from(dir.path())?;
+        let m = Model {
+            id: "example".into(),
+            files: Default::default(),
+            missing: vec![],
+            family: Family::Sdxl,
+        };
+        let mut s = m.defaults();
+        s.format = "jpeg".into();
+        s.steps = 12;
+        s.loras.push(Lora {
+            name: "test".into(),
+            weight: 0.75,
+            high: false,
+        });
+        config.root = dir.path().to_owned();
+        config.presets.insert(m.id.clone(), s.clone());
+        config.save_to(dir.path())?;
+        let mut loaded = Config::read_from(dir.path())?;
+        assert_eq!(loaded.root, dir.path());
+        assert_eq!(loaded.settings(&m), s);
+        loaded.presets.remove(&m.id);
+        loaded.save_to(dir.path())?;
+        assert_eq!(Config::read_from(dir.path())?.settings(&m), m.defaults());
+        Ok(())
+    }
+}

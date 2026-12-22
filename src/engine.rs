@@ -1,0 +1,367 @@
+//! Private ABI for stable-diffusion.cpp b76a6c3. Only loaded by the child process.
+use crate::*;
+use libloading::Library;
+use std::{
+    ffi::{CStr, CString, c_char, c_void},
+    ptr::null_mut,
+    slice,
+};
+type Ptr = *mut c_void;
+type Str = *const c_char;
+#[repr(C)]
+struct Adapter {
+    high: bool,
+    weight: f32,
+    path: Str,
+}
+#[repr(C)]
+struct Audio {
+    rate: u32,
+    data: Ptr,
+}
+#[repr(C)]
+struct Video {
+    data: Ptr,
+    fps: i32,
+    audio: Audio,
+}
+#[repr(C)]
+struct Progress {
+    stage: Str,
+    detail: Str,
+    unit: Str,
+    done: i64,
+    total: i64,
+    data: Ptr,
+}
+extern "C" fn progress(p: *const Progress, _: Ptr) {
+    let p = unsafe { &*p };
+    if !p.stage.is_null() {
+        let stage = unsafe { CStr::from_ptr(p.stage) }.to_string_lossy();
+        if stage == "sampling"
+            || p.total == 0
+            || p.done == 0
+            || p.done == p.total
+            || (stage == "loading" && p.done % (p.total / 50).max(1) == 0)
+        {
+            let _ = std::io::Write::write_fmt(
+                &mut std::io::stdout(),
+                format_args!("@progress {stage} {} {}\n", p.done, p.total),
+            );
+        }
+    }
+}
+extern "C" fn log(level: i32, message: Str, _: Ptr) {
+    if level >= 2 && !message.is_null() {
+        let _ = std::io::Write::write_fmt(
+            &mut std::io::stderr(),
+            format_args!(
+                "{}\n",
+                unsafe { CStr::from_ptr(message) }
+                    .to_string_lossy()
+                    .trim_end()
+            ),
+        );
+    }
+}
+macro_rules! api {
+    ($($name:ident($($arg:ty),*) $(-> $ret:ty)?;)*) => {
+        struct Api {
+            $($name:unsafe extern "C" fn($($arg),*)$(->$ret)?,)*
+            _lib:Library
+        }
+        impl Api {
+            fn load()->Result<Self>{
+                let dll=std::env::current_exe()?.with_file_name("stable-diffusion.dll");
+                let lib=unsafe{Library::new(&dll)}.context(format!("{} / CUDA 13 DLL 로드 실패",dll.display()))?;
+                // The pinned library must outlive every handle and callback.
+                Ok(Self{
+                    $($name:unsafe{*lib.get(concat!(stringify!($name),"\0").as_bytes())?},)*
+                    _lib:lib
+                })
+            }
+        }
+    }
+}
+api! {
+ sd_get_last_error()->Str;
+ sd_ctx_opt_create()->Ptr;
+ sd_img_gen_opt_create()->Ptr;
+ sd_vid_gen_opt_create()->Ptr;
+ sd_opt_free(Ptr);
+ sd_opt_set_string(Ptr,Str,Str)->i32;
+ sd_opt_set_bool(Ptr,Str,bool)->i32;
+ sd_opt_set_int(Ptr,Str,i64)->i32;
+ sd_opt_set_float(Ptr,Str,f64)->i32;
+ sd_opt_set_tensor(Ptr,Str,Ptr)->i32;
+ sd_opt_set_tensors(Ptr,Str,*const Ptr,usize)->i32;
+ sd_opt_set_loras(Ptr,Str,*const Adapter,usize)->i32;
+ sd_tensor_create(i32,usize,*const i64,*const u8,usize)->Ptr;
+ sd_tensor_free(Ptr);
+ sd_tensor_dim(Ptr,usize)->i64;
+ sd_tensor_data(Ptr)->*const u8;
+ sd_tensor_byte_size(Ptr)->usize;
+ sd_ctx_create(Ptr,*mut Ptr)->i32;
+ sd_ctx_free(Ptr);
+ sd_generate_image(Ptr,Ptr,*mut Ptr)->i32;
+ sd_generate_video(Ptr,Ptr,*mut Ptr)->i32;
+ sd_result_get_image(Ptr,usize)->Ptr;
+ sd_result_get_video(Ptr)->*const Video;
+ sd_result_free(Ptr);
+ sd_ctx_set_progress_callback(Ptr,extern "C" fn(*const Progress,Ptr),Ptr,Ptr)->i32;
+ sd_set_log_callback(extern "C" fn(i32,Str,Ptr),Ptr,bool);
+}
+struct Owned(Ptr, unsafe extern "C" fn(Ptr));
+impl Drop for Owned {
+    fn drop(&mut self) {
+        unsafe { (self.1)(self.0) }
+    }
+}
+impl Api {
+    fn check(&self, status: i32) -> Result<()> {
+        if status != 0 {
+            let err = unsafe { (self.sd_get_last_error)() };
+            let msg = if err.is_null() {
+                String::new()
+            } else {
+                unsafe { CStr::from_ptr(err) }
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            bail!("CUDA engine ({status}) {msg}")
+        }
+        Ok(())
+    }
+    fn options(&self, ptr: Ptr) -> Result<Opts<'_>> {
+        ensure!(!ptr.is_null(), "옵션 생성 실패");
+        Ok(Opts(self, Owned(ptr, self.sd_opt_free)))
+    }
+    // All tensor views are consumed before the owning result is freed.
+    unsafe fn bytes<'r>(&self, t: Ptr, _result: &'r Owned) -> Result<&'r [u8]> {
+        ensure!(!t.is_null(), "결과 텐서 없음");
+        let p = unsafe { (self.sd_tensor_data)(t) };
+        let n = unsafe { (self.sd_tensor_byte_size)(t) };
+        ensure!(!p.is_null() && n > 0 && n <= isize::MAX as usize, "빈 텐서");
+        Ok(unsafe { slice::from_raw_parts(p, n) })
+    }
+}
+struct Opts<'a>(&'a Api, Owned);
+impl Opts<'_> {
+    fn set(&self, key: &str, v: impl Into<serde_json::Value>) -> Result<()> {
+        use serde_json::Value::*;
+        let k = CString::new(key)?;
+        let p = self.1.0;
+        self.0
+            .check(unsafe {
+                match v.into() {
+                    String(s) => {
+                        (self.0.sd_opt_set_string)(p, k.as_ptr(), CString::new(s)?.as_ptr())
+                    }
+                    Bool(b) => (self.0.sd_opt_set_bool)(p, k.as_ptr(), b),
+                    Number(n) if n.is_i64() => {
+                        (self.0.sd_opt_set_int)(p, k.as_ptr(), n.as_i64().unwrap())
+                    }
+                    Number(n) => (self.0.sd_opt_set_float)(p, k.as_ptr(), n.as_f64().unwrap()),
+                    _ => bail!("invalid {key}"),
+                }
+            })
+            .context(key.to_owned())
+    }
+    fn tensor(&self, key: &str, channels: i64, w: u32, h: u32, bytes: &[u8]) -> Result<()> {
+        let k = CString::new(key)?;
+        let a = self.0;
+        unsafe {
+            let t = Owned(
+                (a.sd_tensor_create)(
+                    1,
+                    3,
+                    [channels, w as i64, h as i64].as_ptr(),
+                    bytes.as_ptr(),
+                    bytes.len(),
+                ),
+                a.sd_tensor_free,
+            );
+            ensure!(!t.0.is_null(), "input tensor");
+            a.check(if key == "ref_images" {
+                (a.sd_opt_set_tensors)(self.1.0, k.as_ptr(), &t.0, 1)
+            } else {
+                (a.sd_opt_set_tensor)(self.1.0, k.as_ptr(), t.0)
+            })
+        }
+    }
+}
+pub struct Engine {
+    ctx: Option<Owned>,
+    key: String,
+    api: Api,
+}
+impl Engine {
+    pub fn new() -> Result<Self> {
+        let api = Api::load()?;
+        unsafe { (api.sd_set_log_callback)(log, null_mut(), false) };
+        Ok(Self {
+            ctx: None,
+            key: String::new(),
+            api,
+        })
+    }
+    pub fn run(&mut self, j: &Job) -> Result<serde_json::Value> {
+        j.validate()?;
+        fs::create_dir_all(j.output.parent().unwrap())?;
+        let inputs = media::Inputs::new(j)?;
+        let a = &self.api;
+        let s = &j.settings;
+        let video = j.model.video();
+        let key =
+            serde_json::to_string(&(&j.model.files, s.vram, &j.adapters, s.sage, s.batched_cfg))?;
+        let warm = self.ctx.is_some() && key == self.key;
+        if !warm {
+            self.ctx = None;
+            let opts = a.options(unsafe { (a.sd_ctx_opt_create)() })?;
+            for (k, p) in &j.model.files {
+                opts.set(k, p.to_string_lossy().as_ref())?
+            }
+            opts.set("backend", "cuda0")?;
+            opts.set("max_vram", s.vram.to_string())?;
+            opts.set("auto_fit", true)?;
+            // Standalone SDXL VAEs do not inherit the scale used by embedded VAEs.
+            if j.model.family == Family::Sdxl && j.model.files.contains_key("vae_path") {
+                opts.set("force_sdxl_vae_conv_scale", true)?;
+            }
+            if s.sage {
+                opts.set("attn_type", "sage3")?
+            } else {
+                opts.set("flash_attn", true)?
+            }
+            opts.set("batched_cfg", s.batched_cfg)?;
+            if j.model.family == Family::Sdxl {
+                opts.set("conv_direct_mode", "auto,diffusion=off")?;
+            }
+            opts.set("enable_mmap", std::env::var_os("IW_MMAP").is_some())?;
+            opts.set("conditioning_cache_size", 2)?;
+            opts.set("n_threads", 8)?;
+            let mut ctx = null_mut();
+            a.check(unsafe { (a.sd_ctx_create)(opts.1.0, &mut ctx) })?;
+            let owned = Owned(ctx, a.sd_ctx_free);
+            a.check(unsafe {
+                (a.sd_ctx_set_progress_callback)(ctx, progress, null_mut(), null_mut())
+            })?;
+            self.ctx = Some(owned);
+            self.key = key;
+        }
+        let ctx = self.ctx.as_ref().unwrap().0;
+        let opts = a.options(unsafe {
+            if video {
+                (a.sd_vid_gen_opt_create)()
+            } else {
+                (a.sd_img_gen_opt_create)()
+            }
+        })?;
+        opts.set("prompt", j.prompt.as_str())?;
+        opts.set("negative_prompt", j.negative.as_str())?;
+        opts.set("seed", s.seed)?;
+        opts.set("width", s.width)?;
+        opts.set("height", s.height)?;
+        opts.set("sample.steps", s.steps)?;
+        opts.set("sample.guidance.txt_cfg", s.cfg)?;
+        opts.set("sample.method", s.sampler.as_str())?;
+        opts.set("sample.scheduler", s.scheduler.as_str())?;
+        opts.set("vae_tiling.enabled", s.tile)?;
+        if video {
+            opts.set("video_frames", s.frames)?;
+            opts.set("fps", s.fps)?
+        }
+        if let Some(rgb) = &inputs.rgb {
+            if j.model.reference() {
+                opts.tensor("ref_images", 3, s.width, s.height, rgb)?
+            } else {
+                opts.tensor("init_image", 3, s.width, s.height, rgb)?;
+                if !video {
+                    opts.set("strength", s.strength)?
+                }
+                if let Some(mask) = &inputs.mask {
+                    opts.tensor("mask_image", 1, s.width, s.height, mask)?
+                }
+            }
+        }
+        if !j.adapters.is_empty() {
+            let paths = j
+                .adapters
+                .iter()
+                .map(|(p, _, _)| CString::new(p.to_string_lossy().as_bytes()))
+                .collect::<Result<Vec<_>, _>>()?;
+            let adapters: Vec<_> = j
+                .adapters
+                .iter()
+                .zip(&paths)
+                .map(|((_, weight, high), p)| Adapter {
+                    high: *high,
+                    weight: *weight,
+                    path: p.as_ptr(),
+                })
+                .collect();
+            a.check(unsafe {
+                (a.sd_opt_set_loras)(
+                    opts.1.0,
+                    c"loras".as_ptr(),
+                    adapters.as_ptr(),
+                    adapters.len(),
+                )
+            })?;
+        }
+        let mut result = null_mut();
+        let mut metadata = serde_json::json!({"warm":warm});
+        unsafe {
+            let generate = if video {
+                a.sd_generate_video
+            } else {
+                a.sd_generate_image
+            };
+            a.check(generate(ctx, opts.1.0, &mut result))?;
+            ensure!(!result.is_null(), "결과 없음");
+            let owned = Owned(result, a.sd_result_free);
+            if video {
+                let v = (a.sd_result_get_video)(result)
+                    .as_ref()
+                    .context("비디오 출력 없음")?;
+                let pixels = a.bytes(v.data, &owned)?;
+                let sound = if v.audio.data.is_null() {
+                    None
+                } else {
+                    Some(media::Sound {
+                        rate: v.audio.rate,
+                        channels: (a.sd_tensor_dim)(v.audio.data, 0) as usize,
+                        samples: a.bytes(v.audio.data, &owned)?,
+                    })
+                };
+                metadata["frames"] = (a.sd_tensor_dim)(v.data, 3).into();
+                metadata["fps"] = v.fps.into();
+                metadata["width"] = (a.sd_tensor_dim)(v.data, 1).into();
+                metadata["height"] = (a.sd_tensor_dim)(v.data, 2).into();
+                metadata["audio"] = (sound.is_some() && s.format == "mp4").into();
+                media::save_video(
+                    &j.output,
+                    &s.format,
+                    (a.sd_tensor_dim)(v.data, 1) as u32,
+                    (a.sd_tensor_dim)(v.data, 2) as u32,
+                    v.fps as u32,
+                    pixels,
+                    sound,
+                )?;
+            } else {
+                let t = (a.sd_result_get_image)(result, 0);
+                let bytes = a.bytes(t, &owned)?;
+                let pixels = media::decode_image(
+                    (a.sd_tensor_dim)(t, 1) as u32,
+                    (a.sd_tensor_dim)(t, 2) as u32,
+                    (a.sd_tensor_dim)(t, 0),
+                    bytes,
+                )?;
+                metadata["width"] = pixels.width().into();
+                metadata["height"] = pixels.height().into();
+                media::save_image(j, &inputs, pixels)?;
+            }
+        }
+        Ok(metadata)
+    }
+}

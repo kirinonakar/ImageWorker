@@ -1,0 +1,181 @@
+use anyhow::Result;
+use imageworker::*;
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::Write,
+    path::Path,
+    process::{Command, Stdio},
+};
+
+#[test]
+fn rgba_stride_and_alpha() -> Result<()> {
+    let data = [255, 0, 0, 17, 0, 200, 1, 255];
+    let decoded = media::decode_image(2, 1, 4, &data)?;
+    assert_eq!(decoded.to_rgba8().as_raw(), &data);
+    assert_eq!(decoded.to_rgb8().as_raw(), &[255, 0, 0, 0, 200, 1]);
+    assert!(media::decode_image(2, 1, 3, &data).is_err());
+    assert!(media::decode_image(2, 1, 4, &data[..7]).is_err());
+    Ok(())
+}
+
+fn catalog(root: &Path) -> Result<Catalog> {
+    for file in [
+        "checkpoints/SDXL/a.safetensors",
+        "checkpoints/SDXL/b.safetensors",
+        "unet/wan2.2_i2v_low_noise.gguf",
+        "unet/Wan2.2-I2V-high.gguf",
+        "unet/Wan2.2-T2V-high.gguf",
+        "text_encoders/umt5_xxl_fp8.safetensors",
+        "vae/wan_2.1_vae.safetensors",
+        "loras/test.safetensors",
+        "diffusion_models/z_image_turbo_bf16.safetensors",
+    ] {
+        let p = root.join(file);
+        fs::create_dir_all(p.parent().unwrap())?;
+        fs::write(p, [])?;
+    }
+    Catalog::scan(root)
+}
+#[test]
+fn scan_and_pair() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cat = catalog(dir.path())?;
+    assert_eq!(cat.models.len(), 4);
+    assert!(cat.find("sdxl").is_err());
+    let wan = cat.find("wan22")?;
+    assert!(wan.files["high_noise_diffusion_model_path"].ends_with("Wan2.2-I2V-high.gguf"));
+    assert!(wan.missing.is_empty());
+    assert_eq!(wan.defaults().format, "mp4");
+    assert_eq!(cat.find("z_image")?.missing.len(), 2);
+    assert!(cat.loras.contains_key("test.safetensors"));
+    Ok(())
+}
+#[test]
+fn settings_override_and_mask() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cat = catalog(dir.path())?;
+    let m = cat.find("/a.")?;
+    let mut cfg = Config::default();
+    let mut preset = m.defaults();
+    preset.steps = 14;
+    cfg.presets.insert(m.id.clone(), preset);
+    let input = dir.path().join("source.png");
+    image::RgbImage::from_pixel(64, 64, image::Rgb([20, 30, 40])).save(&input)?;
+    let request = json!({"model":m.id,"prompt":"convert","input":input,"region":[5,6,8,9],"settings":{"width":64,"height":64,"loras":[{"name":"test.safetensors","weight":0.7}]}});
+    for ext in ["png", "jpg", "webp"] {
+        let mut req = request.clone();
+        let output = dir.path().join(format!("out.{ext}"));
+        req["output"] = json!(output);
+        let j = serde_json::from_value::<Request>(req)?.job(&cat, &cfg)?;
+        assert_eq!(j.settings.steps, 14);
+        assert_eq!(j.adapters.len(), 1);
+        let inputs = media::Inputs::new(&j)?;
+        media::save_image(
+            &j,
+            &inputs,
+            image::RgbImage::from_pixel(64, 64, image::Rgb([204, 80, 90])),
+        )?;
+        let result = image::open(&output)?.into_rgb8();
+        assert!(j.validate().is_err());
+        assert_eq!(result.dimensions(), (64, 64));
+        if ext != "jpg" {
+            for (x, y, p) in result.enumerate_pixels() {
+                assert_eq!(
+                    p.0,
+                    if (5..13).contains(&x) && (6..15).contains(&y) {
+                        [204, 80, 90]
+                    } else {
+                        [20, 30, 40]
+                    }
+                )
+            }
+        }
+    }
+    let mut bad = serde_json::from_value::<Request>(request)?;
+    bad.region = Some([60, 60, 10, 10]);
+    assert!(bad.job(&cat, &cfg).is_err());
+    Ok(())
+}
+#[test]
+fn encoder_round_trip() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let bytes: Vec<_> = (0..4)
+        .flat_map(|i| std::iter::repeat_n(i * 60, 64 * 64 * 3))
+        .collect();
+    for ext in ["mp4", "webp", "avif"] {
+        let file = dir.path().join(format!("test.{ext}"));
+        media::save_video(&file, ext, 64, 64, 8, &bytes, None)?;
+        let poster = media::video_poster(&file)?;
+        assert!(poster.width() > 0 && poster.width() == poster.height());
+        let data = fs::read(&file)?;
+        if ext == "webp" {
+            assert_eq!(data.windows(4).filter(|s| *s == b"ANMF").count(), 4)
+        } else {
+            let output = Command::new("ffprobe")
+                .args([
+                    "-v",
+                    "error",
+                    "-count_frames",
+                    "-select_streams",
+                    "v",
+                    "-show_entries",
+                    "stream=nb_read_frames",
+                    "-of",
+                    "csv=p=0",
+                ])
+                .arg(&file)
+                .output()?;
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .filter_map(|line| line.parse::<u32>().ok())
+                    .max(),
+                Some(4),
+                "{ext} {}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+        }
+    }
+    Ok(())
+}
+#[test]
+fn mcp_stdio() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    catalog(dir.path())?;
+    let mut proc = Command::new(env!("CARGO_BIN_EXE_iw"))
+        .arg("mcp")
+        .arg("--root")
+        .arg(dir.path())
+        .env("IMAGEWORKER_HOME", dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut input = proc.stdin.take().unwrap();
+    for req in [
+        json!({"id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
+        json!({"method":"notifications/initialized"}),
+        json!({"id":2,"method":"tools/list"}),
+        json!({"id":3,"method":"tools/call","params":{"name":"models"}}),
+        json!({"id":4,"method":"tools/call","params":{"name":"generate","arguments":{"model":"sdxl","prompt":"test"}}}),
+        json!({"id":5,"method":"tools/call","params":{"name":"release_memory"}}),
+    ] {
+        let mut req = req;
+        req["jsonrpc"] = json!("2.0");
+        writeln!(input, "{req}")?
+    }
+    drop(input);
+    let out = proc.wait_with_output()?;
+    assert!(out.status.success());
+    let lines = String::from_utf8(out.stdout)?
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(lines.len(), 5);
+    assert_eq!(lines[0]["result"]["serverInfo"]["name"], "imageworker");
+    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 4);
+    assert_eq!(lines[2]["result"]["isError"], false);
+    assert_eq!(lines[3]["result"]["isError"], true);
+    assert_eq!(lines[4]["result"]["isError"], false);
+    Ok(())
+}
