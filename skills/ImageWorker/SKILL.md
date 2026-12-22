@@ -38,7 +38,7 @@ For `-m/--model`, pass the full ID from the `models` list or a unique substring.
 |---|---|
 | `-m, --model <id>` | Model ID or unique substring (required) |
 | `-p, --prompt <text>` | Prompt (required; whitespace-only is an error) |
-| `--negative <text>` | Negative prompt. If empty, `blurry ugly bad` |
+| `--negative <text>` | Negative prompt. If empty, `low quality, worst quality, normal quality, extra limbs, mutated, blurry` |
 | `-i, --input <path>` | Input image (edit / I2V / reference) |
 | `--mask <path>` | Mask image. White changes, black keeps, gray blends proportionally |
 | `--region x,y,w,h` | Edit rectangle relative to the output size (comma-separated, within output bounds) |

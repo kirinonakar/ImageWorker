@@ -13,7 +13,8 @@ pub mod session;
 pub mod sysmon;
 
 pub const ROOT: &str = r"D:\ComfyUI_windows_portable\ComfyUI\models";
-pub const DEFAULT_NEGATIVE: &str = "blurry ugly bad";
+pub const DEFAULT_NEGATIVE: &str =
+    "low quality, worst quality, normal quality, extra limbs, mutated, blurry";
 pub fn home() -> PathBuf {
     std::env::var_os("IMAGEWORKER_HOME")
         .map(PathBuf::from)
