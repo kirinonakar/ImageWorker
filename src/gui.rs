@@ -700,9 +700,9 @@ impl Studio {
                     }
                     Err(e) => self.fail(e),
                 }
-                if last && !self.queue.is_empty() {
-                    let jobs: Vec<Job> = self.queue.drain(..).collect();
-                    if let Err(e) = self.dispatch(jobs) {
+                // 큐에 남은 작업이 있으면 하나만 꺼내 이어서 실행한다.
+                if last && let Some(job) = self.queue.pop_front() {
+                    if let Err(e) = self.dispatch(vec![job]) {
                         self.fail(e)
                     }
                 }
@@ -940,17 +940,24 @@ impl Studio {
         self.status = tr!("예약 {}개", "{} queued", queued);
         Ok(())
     }
-    /// 작업 묶음을 워커로 보내 실행을 시작한다.
+    /// 작업 하나를 워커로 보내 실행을 시작한다. 나머지는 큐 맨 앞에 되돌려 둔다.
     fn dispatch(&mut self, mut jobs: Vec<Job>) -> Result<()> {
         // 예약해 둔 작업은 실행 시점에 다른 작업이 같은 이름을 이미 썼을 수 있으므로
         // 빈 이름(`_01`, `_02` …)으로 다시 맞춘 뒤 보낸다.
-        let mut taken: Vec<PathBuf> = vec![];
+        let mut taken: Vec<PathBuf> = self.queue.iter().map(|j| j.output.clone()).collect();
         for job in &mut jobs {
             job.output = unique_path_avoiding(job.output.clone(), &taken);
             taken.push(job.output.clone());
         }
+        let mut rest = VecDeque::from(jobs);
+        let first = rest
+            .pop_front()
+            .context(t("실행할 작업이 없습니다", "No job to run"))?;
+        for job in rest.into_iter().rev() {
+            self.queue.push_front(job);
+        }
         self.cancel.store(false, Ordering::Relaxed);
-        self.commands.send(Command::Render(jobs))?;
+        self.commands.send(Command::Render(vec![first]))?;
         self.busy = true;
         self.error = false;
         self.started = Some(Instant::now());
