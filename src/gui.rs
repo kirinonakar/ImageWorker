@@ -389,8 +389,14 @@ impl Studio {
             page: Page::Controls,
             settings: settings.clone(),
             fields: BTreeMap::new(),
-            prompt: field("", cx),
-            negative: field(DEFAULT_NEGATIVE, cx),
+            prompt: cx.new(|cx| {
+                BlockEditor::new(String::new(), font(FONT), cx)
+                    .min_height(px(66.))
+                    .max_height(px(132.))
+            }),
+            negative: cx.new(|cx| {
+                BlockEditor::new(DEFAULT_NEGATIVE.to_string(), font(FONT), cx).max_height(px(44.))
+            }),
             input: None,
             mask: None,
             result: None,
@@ -1851,9 +1857,6 @@ impl Render for Studio {
                     .items_end()
                     .child(
                         column()
-                            .id("prompts")
-                            .max_h(px(138.))
-                            .overflow_y_scroll()
                             .flex_1()
                             .min_w_0()
                             .child(self.prompt.clone())

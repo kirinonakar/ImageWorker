@@ -3,9 +3,9 @@ use gpui::{
     App, AvailableSpace, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, FocusHandle, GlobalElementId, Hsla,
     InspectorElementId, IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, Render, SharedString, Style, TextAlign,
-    TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine, div, fill, point, prelude::*, px,
-    relative, rgb, size,
+    MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, Render, ScrollHandle, SharedString,
+    Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine, div, fill,
+    point, prelude::*, px, relative, rgb, size,
 };
 use std::{cell::RefCell, ops::Range, rc::Rc};
 
@@ -26,6 +26,9 @@ pub struct BlockEditor {
     highlight: Hsla,
     measured: Rc<RefCell<Option<Measured>>>,
     bounds: Option<Bounds<Pixels>>,
+    scroll: ScrollHandle,
+    min_height: Option<Pixels>,
+    max_height: Option<Pixels>,
 }
 
 /// The shaped text of the last measurement.
@@ -121,7 +124,23 @@ impl BlockEditor {
             highlight,
             measured: Rc::new(RefCell::new(None)),
             bounds: None,
+            scroll: ScrollHandle::new(),
+            min_height: None,
+            max_height: None,
         }
+    }
+
+    /// Keep the field at least this tall, so several lines stay visible.
+    pub fn min_height(mut self, height: Pixels) -> Self {
+        self.min_height = Some(height);
+        self
+    }
+
+    /// Cap the visible height. Longer text scrolls inside the field and the
+    /// caret is kept in view.
+    pub fn max_height(mut self, height: Pixels) -> Self {
+        self.max_height = Some(height);
+        self
     }
 
     pub fn text(&self) -> String {
@@ -663,6 +682,40 @@ impl EntityInputHandler for BlockEditor {
 struct EditorElement {
     input: Entity<BlockEditor>,
     measured: Rc<RefCell<Option<Measured>>>,
+    scroll: ScrollHandle,
+}
+
+/// Scroll the field so the caret row stays within the visible area.
+fn reveal_caret(
+    scroll: &ScrollHandle,
+    caret: Point<Pixels>,
+    line_height: Pixels,
+    content: Pixels,
+    bounds: Bounds<Pixels>,
+    cx: &mut App,
+) {
+    let viewport = scroll.bounds();
+    if viewport.size.height <= px(0.) || content <= viewport.size.height {
+        return;
+    }
+    let top = bounds.top() + caret.y;
+    let bottom = top + line_height;
+    let mut offset = scroll.offset();
+    let y = if bottom > viewport.bottom() {
+        offset.y - (bottom - viewport.bottom())
+    } else if top < viewport.top() {
+        offset.y + (viewport.top() - top)
+    } else {
+        return;
+    };
+    let y = y.clamp(viewport.size.height - content, px(0.));
+    if y == offset.y {
+        return;
+    }
+    offset.y = y;
+    scroll.set_offset(offset);
+    // The offset is applied during prepaint, so repaint once to show it.
+    cx.refresh_windows();
 }
 
 #[derive(Default)]
@@ -691,6 +744,8 @@ impl Element for EditorElement {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let mut style = Style::default();
         style.size.width = relative(1.).into();
+        // Scroll content must keep its natural height instead of shrinking.
+        style.flex_shrink = 0.;
         let input = self.input.clone();
         let measured = self.measured.clone();
         let layout = window.request_measured_layout(style, move |known, available, window, cx| {
@@ -744,6 +799,14 @@ impl Element for EditorElement {
             let measured = self.measured.borrow();
             measured.as_ref().map(|measured| {
                 let caret_offset = measured.position(cursor);
+                reveal_caret(
+                    &self.scroll,
+                    caret_offset,
+                    measured.line_height,
+                    measured.height(),
+                    bounds,
+                    cx,
+                );
                 fill(
                     Bounds::new(
                         point(
@@ -836,9 +899,18 @@ impl Render for BlockEditor {
             .bg(rgb(0x141920))
             .px(px(9.))
             .py(px(5.))
-            .child(EditorElement {
-                input: cx.entity(),
-                measured: self.measured.clone(),
-            })
+            .child(
+                div()
+                    .id("input-area")
+                    .track_scroll(&self.scroll)
+                    .overflow_y_scroll()
+                    .when_some(self.min_height, |d, height| d.min_h(height))
+                    .when_some(self.max_height, |d, height| d.max_h(height))
+                    .child(EditorElement {
+                        input: cx.entity(),
+                        measured: self.measured.clone(),
+                        scroll: self.scroll.clone(),
+                    }),
+            )
     }
 }
