@@ -1,0 +1,415 @@
+diff --git a/src/conditioning/conditioner.h b/src/conditioning/conditioner.h
+index 316ef7b..5f49a92 100644
+--- a/src/conditioning/conditioner.h
++++ b/src/conditioning/conditioner.h
+@@ -7,6 +7,7 @@
+ #include <map>
+ #include <memory>
+ #include <optional>
++#include <stdexcept>
+ #include <string>
+ #include <utility>
+ #include <vector>
+@@ -111,12 +112,28 @@ struct ConditionerParams {
+     std::shared_ptr<sd::TextualInversion> textual_inversion;
+ };
+ 
++struct TextGenerationParams {
++    std::string prompt;
++    std::string system_prompt;
++    int max_tokens           = 256;
++    float temperature        = 0.7f;
++    int top_k                = 64;
++    float top_p              = 0.95f;
++    float min_p              = 0.05f;
++    float repetition_penalty = 1.f;
++    int64_t seed             = 0;
++};
++
+ struct Conditioner {
+     virtual int resolve_clip_skip(int) const { return 0; }
+     virtual bool supports_prompt_images() const { return false; }
+     virtual size_t max_reference_images() const { return 0; }
+     virtual bool supports_multimodal_prompt() const { return false; }
+     virtual bool supports_prompt_formatting() const { return false; }
++    virtual bool supports_text_generation() const { return false; }
++    virtual std::string generate_text(int, const TextGenerationParams&) {
++        throw std::runtime_error("this text encoder does not support text generation");
++    }
+     virtual ~Conditioner() = default;
+ 
+ public:
+diff --git a/src/conditioning/llm_conditioner.cpp b/src/conditioning/llm_conditioner.cpp
+index 8c5bf66..03626c9 100644
+--- a/src/conditioning/llm_conditioner.cpp
++++ b/src/conditioning/llm_conditioner.cpp
+@@ -5,6 +5,7 @@
+ #include <iomanip>
+ #include <iterator>
+ #include <limits>
++#include <random>
+ #include <regex>
+ #include <set>
+ #include <sstream>
+@@ -26,9 +27,158 @@
+ #include "tokenizers/qwen2_tokenizer.h"
+ #include "tokenizers/tokenizer_config.h"
+ 
++static int sample_text_token(const float* logits,
++                             int64_t vocab,
++                             float temperature,
++                             int top_k,
++                             float top_p,
++                             float min_p,
++                             const std::vector<int>& history,
++                             float repetition_penalty,
++                             std::mt19937& rng) {
++    if (vocab <= 0) {
++        throw std::runtime_error("empty logits for text generation");
++    }
++    std::vector<float> scores(logits, logits + vocab);
++    if (repetition_penalty > 0.f && repetition_penalty != 1.f) {
++        for (int id : history) {
++            if (id < 0 || id >= vocab) {
++                continue;
++            }
++            float& score = scores[static_cast<size_t>(id)];
++            score        = score > 0.f ? score / repetition_penalty : score * repetition_penalty;
++        }
++    }
++    if (!(temperature > 0.f)) {
++        return static_cast<int>(std::max_element(scores.begin(), scores.end()) - scores.begin());
++    }
++    const float peak_score = *std::max_element(scores.begin(), scores.end());
++    for (float& score : scores) {
++        score = std::exp((score - peak_score) / temperature);
++    }
++    std::vector<size_t> order(static_cast<size_t>(vocab));
++    for (size_t i = 0; i < order.size(); i++) {
++        order[i] = i;
++    }
++    const size_t keep = top_k > 0 && static_cast<size_t>(top_k) < order.size()
++                            ? static_cast<size_t>(top_k)
++                            : order.size();
++    std::partial_sort(order.begin(),
++                      order.begin() + static_cast<std::ptrdiff_t>(keep),
++                      order.end(),
++                      [&](size_t a, size_t b) { return scores[a] > scores[b]; });
++    order.resize(keep);
++    if (min_p > 0.f) {
++        const float peak = scores[order.front()];
++        order.erase(std::remove_if(order.begin(),
++                                   order.end(),
++                                   [&](size_t id) { return scores[id] < peak * min_p; }),
++                    order.end());
++    }
++    if (order.empty()) {
++        return static_cast<int>(std::max_element(scores.begin(), scores.end()) - scores.begin());
++    }
++    double full_total = 0.;
++    for (size_t id : order) {
++        full_total += scores[id];
++    }
++    if (!(full_total > 0.)) {
++        return static_cast<int>(order.front());
++    }
++    std::vector<size_t> candidates;
++    candidates.reserve(order.size());
++    double kept_total = 0.;
++    for (size_t id : order) {
++        candidates.push_back(id);
++        kept_total += scores[id];
++        if (top_p > 0.f && top_p < 1.f && kept_total / full_total >= top_p) {
++            break;
++        }
++    }
++    std::uniform_real_distribution<double> uniform(0., kept_total);
++    double target     = uniform(rng);
++    double cumulative = 0.;
++    for (size_t id : candidates) {
++        cumulative += scores[id];
++        if (target <= cumulative || id == candidates.back()) {
++            return static_cast<int>(id);
++        }
++    }
++    return static_cast<int>(candidates.back());
++}
++
+ struct LLMEmbedder : public Conditioner {
+     bool supports_prompt_formatting() const override { return true; }
+ 
++    bool supports_text_generation() const override { return llm && llm->config.has_lm_head; }
++
++    std::string generate_text(int n_threads, const TextGenerationParams& params) override {
++        if (!supports_text_generation()) {
++            throw std::runtime_error("this text encoder does not provide lm_head weights for text generation");
++        }
++        const auto arch = llm->config.arch;
++        std::string chat;
++        if (arch == LLM::LLMArch::MISTRAL_SMALL_3_2 || arch == LLM::LLMArch::MINISTRAL_3_3B) {
++            chat = "[SYSTEM_PROMPT]" + params.system_prompt + "[/SYSTEM_PROMPT][INST] " + params.prompt + " [/INST]";
++        } else {
++            if (!params.system_prompt.empty()) {
++                chat += "<|im_start|>system\n" + params.system_prompt + "<|im_end|>\n";
++            }
++            chat += "<|im_start|>user\n" + params.prompt + "<|im_end|>\n<|im_start|>assistant\n";
++            if (arch == LLM::LLMArch::QWEN3 || arch == LLM::LLMArch::QWEN3_5) {
++                chat += "<think>\n\n</think>\n\n";
++            }
++        }
++        std::vector<int> tokens;
++        if (!tokenizer->encode(chat, tokens, nullptr) || tokens.empty()) {
++            throw std::runtime_error("failed to tokenize the prompt for text generation");
++        }
++        std::vector<int> stop_tokens;
++        for (const char* marker : {"<|im_end|>", "<|endoftext|>"}) {
++            std::vector<int> ids;
++            if (tokenizer->encode(marker, ids, nullptr) && ids.size() == 1) {
++                stop_tokens.push_back(ids[0]);
++            }
++        }
++        std::vector<int> generated;
++        std::mt19937 rng(static_cast<uint32_t>(params.seed));
++        const int limit = std::max(0, params.max_tokens);
++        for (int i = 0; i < limit; i++) {
++            if (static_cast<int64_t>(tokens.size()) + 1 >= llm->config.max_position_embeddings) {
++                break;
++            }
++            auto logits = llm->compute_logits(n_threads, sd::Tensor<int32_t>::from_vector(tokens));
++            if (logits.empty()) {
++                throw std::runtime_error("LLM forward pass failed during text generation");
++            }
++            int next = sample_text_token(logits.data(),
++                                         logits.numel(),
++                                         params.temperature,
++                                         params.top_k,
++                                         params.top_p,
++                                         params.min_p,
++                                         generated,
++                                         params.repetition_penalty,
++                                         rng);
++            if (std::find(stop_tokens.begin(), stop_tokens.end(), next) != stop_tokens.end()) {
++                break;
++            }
++            generated.push_back(next);
++            tokens.push_back(next);
++        }
++        std::string text;
++        if (!generated.empty() && !tokenizer->decode(generated, text)) {
++            throw std::runtime_error("failed to decode generated tokens");
++        }
++        while (!text.empty() && static_cast<unsigned char>(text.front()) <= ' ') {
++            text.erase(text.begin());
++        }
++        while (!text.empty() && static_cast<unsigned char>(text.back()) <= ' ') {
++            text.pop_back();
++        }
++        return text;
++    }
++
+     SDVersion version;
+     std::shared_ptr<Tokenizer> tokenizer;
+     std::shared_ptr<LLM::LLMRunner> llm;
+diff --git a/src/dgl/bindings/components.cpp b/src/dgl/bindings/components.cpp
+index f1a921f..f58c3b5 100644
+--- a/src/dgl/bindings/components.cpp
++++ b/src/dgl/bindings/components.cpp
+@@ -107,6 +107,22 @@ namespace sd::dgl {
+         return condition_value(ops::encode_prompt(*object<TextEncoder>(args, "encoder"), std::move(options)));
+     }
+ 
++    Value generate_text(Values& args, RunState&) {
++        auto encoder              = object<TextEncoder>(args, "encoder");
++        TextGenerationParams params;
++        params.prompt = get_string(args, "prompt");
++        if (args.count("system"))
++            params.system_prompt = get_string(args, "system");
++        params.max_tokens         = static_cast<int>(get_int(args, "max_length"));
++        params.temperature        = static_cast<float>(get_number(args, "temperature"));
++        params.top_k              = static_cast<int>(get_int(args, "top_k"));
++        params.top_p              = static_cast<float>(get_number(args, "top_p"));
++        params.min_p              = static_cast<float>(get_number(args, "min_p"));
++        params.repetition_penalty = static_cast<float>(get_number(args, "repetition_penalty"));
++        params.seed               = get_int(args, "seed");
++        return Value::literal(nlohmann::json(encoder->generate_text(params)));
++    }
++
+     Value photomaker_tokens(Values& args, RunState&) {
+         auto model = object<PhotoMaker>(args, "photomaker");
+         Model::ExecutionScope scope(*model);
+diff --git a/src/dgl/bindings/components.h b/src/dgl/bindings/components.h
+index d26f000..d007158 100644
+--- a/src/dgl/bindings/components.h
++++ b/src/dgl/bindings/components.h
+@@ -7,6 +7,7 @@ namespace sd::dgl {
+     struct RunState;
+ 
+     Value encode_prompt(Values& args, RunState&);
++    Value generate_text(Values& args, RunState&);
+     Value photomaker_tokens(Values& args, RunState&);
+     Value encode_photomaker_prompt(Values& args, RunState&);
+     Value apply_photomaker(Values& args, RunState&);
+diff --git a/src/dgl/bindings/registration.cpp b/src/dgl/bindings/registration.cpp
+index caf7b69..69f6955 100644
+--- a/src/dgl/bindings/registration.cpp
++++ b/src/dgl/bindings/registration.cpp
+@@ -529,6 +529,12 @@ namespace sd::dgl {
+              optional("media", Kind::List), optional("image_bindings", Kind::Dict), optional("raw", Kind::Boolean, false)},
+             condition_signature(),
+             encode_prompt);
++        registry["generate_text"] = make_operation(
++            {required("encoder", Kind::TextEncoder), required("prompt", Kind::String), optional("system", Kind::String, ""),
++             integer("max_length", 1, 32768, 256), number("temperature", 0, 5, 0.7), integer("top_k", 0, 100000, 64),
++             number("top_p", 0, 1, 0.95), number("min_p", 0, 1, 0.05), number("repetition_penalty", 0, 5, 1),
++             integer("seed", INT32_MIN, INT32_MAX, 0)},
++            {Kind::String}, generate_text);
+         OutputSignature zeroed_condition{Kind::Dict};
+         zeroed_condition.same_type_as = "condition";
+         auto zero_fields              = list_argument("fields", Kind::String);
+diff --git a/src/dgl/models/text_encoder.cpp b/src/dgl/models/text_encoder.cpp
+index 5552761..0ffd4cf 100644
+--- a/src/dgl/models/text_encoder.cpp
++++ b/src/dgl/models/text_encoder.cpp
+@@ -3,6 +3,7 @@
+ #include <algorithm>
+ 
+ #include "conditioning/conditioner.hpp"
++#include "conditioning/conditioner.h"
+ #include "conditioning/conditioning_cache.h"
+ #include "conditioning/photomaker_prompt.h"
+ #include "core/util.h"
+@@ -109,4 +110,14 @@ namespace sd::dgl::models {
+         auto mask = sd::Tensor<uint8_t>::from_vector(std::vector<uint8_t>(slots.begin(), slots.end()));
+         return {std::move(plain), std::move(encoded), std::move(mask)};
+     }
++
++    std::string TextEncoder::generate_text(const TextGenerationParams& params) {
++        Model::ExecutionScope scope(*this);
++        scope.require_ready();
++        return cond_stage_model->generate_text(n_threads, params);
++    }
++
++    bool TextEncoder::supports_text_generation() const {
++        return cond_stage_model && cond_stage_model->supports_text_generation();
++    }
+ }
+diff --git a/src/dgl/models/text_encoder.h b/src/dgl/models/text_encoder.h
+index 487d6e2..5a714b3 100644
+--- a/src/dgl/models/text_encoder.h
++++ b/src/dgl/models/text_encoder.h
+@@ -9,6 +9,7 @@
+ class ConditioningCache;
+ struct ConditionerParams;
+ struct SDCondition;
++struct TextGenerationParams;
+ 
+ namespace sd::dgl::models {
+     struct TextEncoderLoadParams {
+@@ -53,6 +54,8 @@ namespace sd::dgl::models {
+         bool supports_textual_inversion() const;
+         SDCondition get_learned_condition(const ConditionerParams& params);
+         PhotoMakerPrompt encode_photomaker_prompt(ConditionerParams params, const Tensor<float>& tokens);
++        std::string generate_text(const TextGenerationParams& params);
++        bool supports_text_generation() const;
+     };
+ }
+ 
+diff --git a/src/model/te/llm.hpp b/src/model/te/llm.hpp
+index 9d9aed5..2c5bfff 100644
+--- a/src/model/te/llm.hpp
++++ b/src/model/te/llm.hpp
+@@ -173,6 +173,7 @@ namespace LLM {
+         bool v_norm                 = false;
+         bool layer_scalar           = false;
+         bool unscaled_attention     = false;
++        bool has_lm_head            = false;
+ 
+         static LLMConfig detect_from_weights(const String2TensorStorage& tensor_storage_map,
+                                              const std::string& prefix,
+@@ -332,6 +333,9 @@ namespace LLM {
+                 if (!starts_with(name, prefix)) {
+                     continue;
+                 }
++                if (ends_with(name, "lm_head.weight")) {
++                    config.has_lm_head = true;
++                }
+                 size_t pos = name.find("visual.");
+                 if (pos != std::string::npos) {
+                     config.have_vision_weight = true;
+@@ -2164,6 +2168,9 @@ namespace LLM {
+         LLM(LLMConfig config, bool enable_vision = false, bool llama_cpp_style = false)
+             : enable_vision(enable_vision), config(config) {
+             blocks["model"] = std::shared_ptr<GGMLBlock>(new TextModel(config));
++            if (config.has_lm_head) {
++                blocks["lm_head"] = std::shared_ptr<GGMLBlock>(new Linear(config.hidden_size, config.vocab_size, false));
++            }
+             if (enable_vision) {
+                 blocks["visual"] = std::shared_ptr<GGMLBlock>(new VisionModel(llama_cpp_style, config.vision));
+             }
+@@ -2198,6 +2205,12 @@ namespace LLM {
+             return model->embed(ctx, input_ids);
+         }
+ 
++        ggml_tensor* forward_logits(GGMLRunnerContext* ctx, ggml_tensor* x) {
++            auto lm_head = std::dynamic_pointer_cast<Linear>(blocks["lm_head"]);
++            GGML_ASSERT(lm_head != nullptr);
++            return lm_head->forward(ctx, x);
++        }
++
+         std::shared_ptr<VisionModel> vision_model() {
+             GGML_ASSERT(enable_vision);
+             return std::dynamic_pointer_cast<VisionModel>(blocks["visual"]);
+@@ -2586,7 +2599,8 @@ namespace LLM {
+                                  const std::vector<ImageGrid>& image_grids,
+                                  std::set<int> out_layers,
+                                  bool return_all_hidden_states           = false,
+-                                 const sd::Tensor<int32_t>& position_ids = {}) {
++                                 const sd::Tensor<int32_t>& position_ids = {},
++                                 bool return_logits                      = false) {
+             ggml_cgraph* gf        = new_graph_custom(LLM_GRAPH_SIZE);
+             ggml_tensor* input_ids = make_input(input_ids_tensor);
+             std::vector<std::pair<int, ggml_tensor*>> image_embeds;
+@@ -2673,7 +2687,20 @@ namespace LLM {
+                                                  out_layers,
+                                                  return_all_hidden_states);
+ 
+-            ggml_build_forward_expand(gf, hidden_states);
++            ggml_tensor* output = hidden_states;
++            if (return_logits) {
++                int64_t n_pos = hidden_states->ne[1];
++                GGML_ASSERT(n_pos > 0);
++                ggml_tensor* last = ggml_cont(compute_ctx,
++                                              ggml_view_2d(compute_ctx,
++                                                           hidden_states,
++                                                           hidden_states->ne[0],
++                                                           1,
++                                                           hidden_states->nb[1],
++                                                           (n_pos - 1) * hidden_states->nb[1]));
++                output = model.forward_logits(&runner_ctx, last);
++            }
++            ggml_build_forward_expand(gf, output);
+ 
+             return gf;
+         }
+@@ -2702,6 +2729,21 @@ namespace LLM {
+                                                    input_ids.dim() + 1);
+         }
+ 
++        sd::Tensor<float> compute_logits(const int n_threads, const sd::Tensor<int32_t>& input_ids) {
++            auto get_graph = [&]() -> ggml_cgraph* {
++                return build_graph(input_ids,
++                                   sd::Tensor<float>(),
++                                   ImageEmbeds(),
++                                   DeepStackImageEmbeds(),
++                                   std::vector<ImageGrid>(),
++                                   std::set<int>(),
++                                   false,
++                                   sd::Tensor<int32_t>(),
++                                   true);
++            };
++            return take_or_empty(GGMLRunner::compute(get_graph, n_threads, true));
++        }
++
+         // LLaDA-Image's QueryFormer consumes the raw token embeddings before the backbone runs,
+         // so it needs the embedding lookup on its own.
+         sd::Tensor<float> compute_input_embeds(const int n_threads,

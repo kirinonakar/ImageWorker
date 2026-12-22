@@ -2,15 +2,32 @@ param([switch]$RebuildNative,[switch]$Test)
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 $commit='b76a6c3a84194cfbfd3cc36c368a825c40129e48'
-if (!(Test-Path native/sd/.git)) {
-    git clone --no-checkout --filter=blob:none https://github.com/leejet/stable-diffusion.cpp native/sd
+$sd='native/sd'
+$patch=Join-Path $PSScriptRoot 'stable-diffusion.patch'
+function Invoke-GitQuiet([string[]]$Arguments) {
+    $ErrorActionPreference = 'Continue'
+    & git @Arguments 2>$null | Out-Null
+    return $LASTEXITCODE
+}
+if (Test-Path $sd) {
+    if ((Invoke-GitQuiet @('-C', $sd, 'rev-parse', 'HEAD')) -or !(Test-Path "$sd/.git")) { Remove-Item $sd -Recurse -Force }
+}
+if (!(Test-Path "$sd/.git")) {
+    git clone --no-checkout --filter=blob:none https://github.com/leejet/stable-diffusion.cpp $sd
     if ($LASTEXITCODE) { throw "Failed to download stable-diffusion.cpp" }
-    git -C native/sd checkout --detach $commit
+    git -C $sd checkout --detach $commit
     if ($LASTEXITCODE) { throw "Failed to select the supported C ABI" }
 }
-if ((git -C native/sd rev-parse HEAD) -ne $commit) {throw "Please use stable-diffusion.cpp $commit"}
-if ($RebuildNative -or !(Test-Path native/cuda/bin/stable-diffusion.dll)) {
-    git -C native/sd submodule update --init --depth 1 ggml thirdparty/cutlass
+if ((git -C $sd rev-parse HEAD) -ne $commit) {throw "Please use stable-diffusion.cpp $commit"}
+if (!(Test-Path $patch)) { throw "Missing stable-diffusion.patch" }
+$patched=$false
+if ((Invoke-GitQuiet @('-C', $sd, 'apply', '--reverse', '--check', $patch)) -ne 0) {
+    git -C $sd apply $patch
+    if ($LASTEXITCODE) { throw "Failed to apply stable-diffusion.patch" }
+    $patched=$true
+}
+if ($RebuildNative -or $patched -or !(Test-Path native/cuda/bin/stable-diffusion.dll)) {
+    git -C $sd submodule update --init --depth 1 ggml thirdparty/cutlass
     if ($LASTEXITCODE) { throw "Failed to fetch ggml / CUTLASS" }
     & .\build-native.cmd
     if ($LASTEXITCODE) { throw "CUDA build failed" }
