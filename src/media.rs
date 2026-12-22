@@ -33,14 +33,7 @@ impl Inputs {
                 a > 0 && b > 0 && x.saturating_add(a) <= w && y.saturating_add(b) <= h,
                 "영역 범위를 확인하세요"
             );
-            // Give the sampler the entire selection. Feather only once at compositing.
-            let mut mask = GrayImage::new(w, h);
-            for row in mask.rows_mut().skip(y as usize).take(b as usize) {
-                for pixel in row.skip(x as usize).take(a as usize) {
-                    pixel[0] = 255;
-                }
-            }
-            Some(mask)
+            Some(region_mask(w, h, [x, y, a, b]))
         } else {
             None
         };
@@ -73,6 +66,23 @@ impl Inputs {
         Ok(())
     }
 }
+/// The sampler mask covers a margin around the selection so objects that reach
+/// the border are generated to completion. blend() still composites the selection.
+fn region_mask(width: u32, height: u32, [x, y, w, h]: [u32; 4]) -> GrayImage {
+    // The engine snaps the mask to latent resolution, so keep its edge off the selection.
+    let margin = (w.min(h) / 8).clamp(8, 64);
+    let left = x.saturating_sub(margin);
+    let top = y.saturating_sub(margin);
+    let right = x.saturating_add(w).saturating_add(margin).min(width);
+    let bottom = y.saturating_add(h).saturating_add(margin).min(height);
+    let mut mask = GrayImage::new(width, height);
+    for row in mask.rows_mut().skip(top as usize).take((bottom - top) as usize) {
+        for pixel in row.skip(left as usize).take((right - left) as usize) {
+            pixel[0] = 255;
+        }
+    }
+    mask
+}
 pub(crate) fn edit_prompt(j: &Job) -> std::borrow::Cow<'_, str> {
     let (w, h) = (j.settings.width, j.settings.height);
     let Some([x, y, a, b]) = j.region else {
@@ -94,8 +104,8 @@ fn blend_region(src: &RgbImage, out: &mut RgbImage, [x, y, w, h]: [u32; 4]) {
     if (w, h) == (width, height) {
         return;
     }
-    // Keep tiny selections usable and leave edges touching the canvas opaque.
-    let feather = (w.min(h) / 6).min(48);
+    // Keep the seam tight: a wide ramp visibly fades generated detail near the border.
+    let feather = (w.min(h) / 16).clamp(2, 12);
     // Only sample outside the rectangle, before those pixels are restored.
     if feather >= 2 {
         for j in y..bottom {
@@ -377,10 +387,16 @@ mod region_tests {
                 assert_eq!(*p, src[(x, y)]);
             }
         }
-        // Halfway through the transition, ordinary feathering leaves a ~16 level cast.
-        for xy in [(17, 48), (78, 48), (48, 17), (48, 78)] {
-            let [r, g, b] = out[xy].0;
-            assert!((101..112).contains(&r) && (89..100).contains(&g));
+        // The ramp stays a few pixels wide so generated detail survives near the edge.
+        for (edge, inner) in [
+            ((12, 48), (16, 48)),
+            ((83, 48), (79, 48)),
+            ((48, 12), (48, 16)),
+            ((48, 83), (48, 79)),
+        ] {
+            assert_eq!(out[inner].0, [132, 68, 100]);
+            let [r, g, b] = out[edge].0;
+            assert!((95..106).contains(&r) && (94..105).contains(&g));
             assert_eq!(b, 100);
         }
         assert_eq!(out[(48, 48)].0, [132, 68, 100]);
@@ -395,9 +411,22 @@ mod region_tests {
         assert_eq!(out, edited);
         blend_region(&src, &mut out, [0, 0, 48, 48]);
         assert_eq!(out[(0, 0)], edited[(0, 0)]);
-        assert!(out[(47, 20)][0] < out[(44, 20)][0]);
-        assert!(out[(44, 20)][0] < out[(40, 20)][0]);
+        assert!(out[(47, 20)][0] < out[(46, 20)][0]);
+        assert!(out[(46, 20)][0] < out[(45, 20)][0]);
+        assert!(out[(45, 20)][0] < out[(44, 20)][0]);
+        assert_eq!(out[(44, 20)][0], 220);
         assert_eq!(out[(48, 20)], src[(48, 20)]);
+    }
+
+    #[test]
+    fn sampler_mask_leaves_room_around_the_selection() {
+        let mask = region_mask(64, 64, [20, 20, 16, 16]);
+        for (x, y, p) in mask.enumerate_pixels() {
+            let inside = (12..44).contains(&x) && (12..44).contains(&y);
+            assert_eq!(p[0] == 255, inside, "mask at {x},{y}");
+        }
+        let full = region_mask(64, 64, [0, 0, 64, 64]);
+        assert!(full.iter().all(|v| *v == 255));
     }
 
     #[test]
