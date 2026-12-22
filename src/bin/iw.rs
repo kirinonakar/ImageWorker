@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use std::{
     io::{BufRead, Write},
     path::PathBuf,
+    time::{SystemTime, UNIX_EPOCH},
 };
 #[derive(Parser)]
 #[command(version, about = "ImageWorker • native CUDA image and video studio")]
@@ -83,6 +84,29 @@ enum Cmd {
         high_lora: Vec<String>,
         #[arg(long, default_value_t = 1)]
         count: u32,
+        /// Upscaler id from the upscalers list; applied to the result image
+        #[arg(long)]
+        upscale: Option<String>,
+        /// Total upscale factor; 0 keeps the upscaler's native scale
+        #[arg(long)]
+        upscale_scale: Option<f32>,
+    },
+    /// List upscaler model IDs
+    Upscalers,
+    /// Upscale an image with an upscaler model
+    Upscale {
+        #[arg(short, long)]
+        input: PathBuf,
+        #[arg(short, long, help = "Upscaler id from the upscalers list")]
+        model: String,
+        #[arg(long, default_value_t = 0., help = "Total scale; 0 keeps the model's native scale")]
+        scale: f32,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        format: Option<String>,
+        #[arg(long, allow_negative_numbers = true)]
+        vram: Option<f64>,
     },
     /// Read one JSON request per line, keeping the worker warm
     Batch,
@@ -107,6 +131,34 @@ fn main() -> Result<()> {
     let mut session = Session::default();
     match cli.cmd {
         Cmd::Models => println!("{}", serde_json::to_string_pretty(&cat.models)?),
+        Cmd::Upscalers => println!("{}", json!(cat.upscalers.keys().collect::<Vec<_>>())),
+        Cmd::Upscale {
+            input,
+            model,
+            scale,
+            output,
+            format,
+            vram,
+        } => {
+            let job = upscale_job(
+                &cat,
+                &cfg,
+                input,
+                &model,
+                scale,
+                output,
+                None,
+                format,
+                vram.unwrap_or(0.),
+            )?;
+            println!(
+                "{}",
+                session.upscale(&job, |s| {
+                    eprintln!("{s}");
+                    true
+                })?
+            );
+        }
         Cmd::Loras => println!("{}", json!(cat.loras.keys().collect::<Vec<_>>())),
         Cmd::Defaults { model } => println!("{}", json!(cat.find(&model)?.defaults())),
         Cmd::Generate {
@@ -135,6 +187,8 @@ fn main() -> Result<()> {
             lora,
             high_lora,
             count,
+            upscale,
+            upscale_scale,
         } => {
             ensure!(
                 (1..=100).contains(&count) && (count == 1 || output.is_none()),
@@ -158,7 +212,8 @@ fn main() -> Result<()> {
                 }
             }
             apply!(
-                width, height, steps, strength, format, fps, frames, vram, sampler, scheduler
+                width, height, steps, strength, format, fps, frames, vram, sampler, scheduler,
+                upscale, upscale_scale
             );
             if let Some(x) = scale {
                 settings.insert("cfg".into(), json!(x));
@@ -255,10 +310,10 @@ fn tools() -> Value {
     for k in ["width", "height", "steps", "seed", "frames", "fps"] {
         props[k] = json!({"type":"integer"})
     }
-    for k in ["strength", "vram", "cfg"] {
+    for k in ["strength", "vram", "cfg", "upscale_scale"] {
         props[k] = json!({"type":"number"})
     }
-    for k in ["format", "sampler", "scheduler"] {
+    for k in ["format", "sampler", "scheduler", "upscale"] {
         props[k] = json!({"type":"string"})
     }
     props["tile"] = json!({"type":"boolean"});
@@ -268,7 +323,11 @@ fn tools() -> Value {
     json!({"tools":[
     {"name":"models","description":"List model IDs, missing components, defaults and current settings","inputSchema":empty},
     {"name":"loras","description":"List LoRA IDs relative to the shared models directory","inputSchema":empty},
+    {"name":"upscalers","description":"List upscaler model IDs (ESRGAN, MoSR, Kandinsky ImageSR) relative to the shared models directory","inputSchema":empty},
     {"name":"release_memory","description":"Unload this session's GPU worker","inputSchema":empty},
+    {"name":"upscale","description":"Upscale a local image with an upscaler model. scale 0 uses the model's native scale (RealESRGAN is 4x); Kandinsky ImageSR accepts 0 (2x), 1, 2 or 4. Returns output path and dimensions.","inputSchema":{"type":"object","required":["input","model"],"additionalProperties":false,"properties":{
+    "input":{"type":"string"},"model":{"type":"string"},"scale":{"type":"number"},"output":{"type":"string"},"output_dir":{"type":"string"},"format":{"type":"string"},"vram":{"type":"number"}
+    }}},
     {"name":"generate","description":"Create or edit a local image or video. For editing supply input path. Mask white edits, black preserves. Region is [x,y,w,h] at output resolution. output is the destination file; output_dir is the destination folder for auto-named files. Image png/jpeg/webp, video mp4/webp/avif. Returns output path and seed.","inputSchema":{"type":"object","required":["model","prompt"],"additionalProperties":false,"properties":{
     "model":{"type":"string"},"prompt":{"type":"string"},"negative":{"type":"string"},"input":{"type":"string"},"mask":{"type":"string"},"region":{"type":"array","items":{"type":"integer"},"minItems":4,"maxItems":4},"output":{"type":"string"},"output_dir":{"type":"string"},"settings":{"type":"object","properties":props,"additionalProperties":false}
     }}}
@@ -307,6 +366,36 @@ fn rpc(req: &Value, cat: &Catalog, cfg: &Config, session: &mut Session) -> Optio
                             .collect(),
                     )),
                     "loras" => Ok(json!(cat.loras.keys().collect::<Vec<_>>())),
+                    "upscalers" => Ok(json!(cat.upscalers.keys().collect::<Vec<_>>())),
+                    "upscale" => {
+                        let args = &req["params"]["arguments"];
+                        #[derive(serde::Deserialize)]
+                        #[serde(deny_unknown_fields)]
+                        struct Args {
+                            input: PathBuf,
+                            model: String,
+                            #[serde(default)]
+                            scale: f32,
+                            output: Option<PathBuf>,
+                            output_dir: Option<PathBuf>,
+                            format: Option<String>,
+                            #[serde(default)]
+                            vram: f64,
+                        }
+                        let args: Args = serde_json::from_value(args.clone())?;
+                        let job = upscale_job(
+                            cat,
+                            cfg,
+                            args.input,
+                            &args.model,
+                            args.scale,
+                            args.output,
+                            args.output_dir,
+                            args.format,
+                            args.vram,
+                        )?;
+                        session.upscale(&job, |_| true)
+                    }
                     "release_memory" => {
                         session.clear();
                         Ok(json!({"released":true}))
@@ -333,4 +422,55 @@ fn rpc(req: &Value, cat: &Catalog, cfg: &Config, session: &mut Session) -> Optio
         }
     };
     Some(reply)
+}
+/// Builds an upscale job the same way for the CLI and MCP tools.
+#[allow(clippy::too_many_arguments)]
+fn upscale_job(
+    cat: &Catalog,
+    cfg: &Config,
+    input: PathBuf,
+    model: &str,
+    scale: f32,
+    output: Option<PathBuf>,
+    output_dir: Option<PathBuf>,
+    format: Option<String>,
+    vram: f64,
+) -> Result<UpscaleJob> {
+    ensure!(
+        !(output.is_some() && output_dir.is_some()),
+        "output과 output_dir 중 하나만 지정하세요"
+    );
+    let upscaler = cat.upscaler(model)?;
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let format = match format {
+        Some(f) => f.to_ascii_lowercase(),
+        None => output
+            .as_ref()
+            .and_then(|p| p.extension())
+            .and_then(|x| x.to_str())
+            .map(|x| {
+                if x.eq_ignore_ascii_case("jpg") {
+                    "jpeg".to_string()
+                } else {
+                    x.to_ascii_lowercase()
+                }
+            })
+            .unwrap_or_else(|| "png".into()),
+    };
+    let dir = output_dir.unwrap_or_else(|| cfg.output_dir());
+    let output = output.unwrap_or_else(|| dir.join(format!("iw-up-{stamp}.{format}")));
+    let job = UpscaleJob {
+        input: std::path::absolute(input)?,
+        output: std::path::absolute(output)?,
+        format,
+        upscale: Upscale {
+            path: upscaler.path.clone(),
+            diffusion: upscaler.diffusion(),
+            vae: upscaler.vae.clone(),
+            scale,
+        },
+        vram,
+    };
+    job.validate()?;
+    Ok(job)
 }

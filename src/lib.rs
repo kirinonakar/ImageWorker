@@ -90,6 +90,12 @@ pub struct Settings {
     pub batched_cfg: bool,
     #[serde(default)]
     pub loras: Vec<Lora>,
+    /// Upscaler id from the catalog; empty disables upscaling.
+    #[serde(default)]
+    pub upscale: String,
+    /// Requested total scale factor; 0 keeps the upscaler's native scale.
+    #[serde(default)]
+    pub upscale_scale: f32,
 }
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -98,6 +104,34 @@ pub struct Lora {
     pub weight: f32,
     #[serde(default)]
     pub high: bool,
+}
+/// An upscaler weight file that stable-diffusion.cpp can load.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Upscaler {
+    pub path: PathBuf,
+    /// Architecture name detected from the weights: esrgan, mosr or kandinsky.
+    pub arch: String,
+    /// FLUX VAE used by diffusion upscalers (Kandinsky ImageSR).
+    #[serde(default)]
+    pub vae: Option<PathBuf>,
+}
+impl Upscaler {
+    /// Diffusion upscalers run through a DGL script instead of sd_upscale.
+    pub fn diffusion(&self) -> bool {
+        self.arch == "kandinsky"
+    }
+}
+/// Upscale pass resolved for one job.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Upscale {
+    pub path: PathBuf,
+    #[serde(default)]
+    pub diffusion: bool,
+    #[serde(default)]
+    pub vae: Option<PathBuf>,
+    /// Requested total scale factor; 0 uses the model's native scale once.
+    #[serde(default)]
+    pub scale: f32,
 }
 #[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq)]
 pub struct SizeChoice {
@@ -243,6 +277,8 @@ impl Model {
             sage: false,
             batched_cfg: false,
             loras: vec![],
+            upscale: String::new(),
+            upscale_scale: 0.,
         }
     }
 }
@@ -250,6 +286,7 @@ impl Model {
 pub struct Catalog {
     pub models: Vec<Model>,
     pub loras: BTreeMap<String, PathBuf>,
+    pub upscalers: BTreeMap<String, Upscaler>,
 }
 impl Catalog {
     pub fn scan(root: &Path) -> Result<Self> {
@@ -262,6 +299,7 @@ impl Catalog {
         let mut cat = Self::default();
         let mut parts = Vec::new();
         let mut weights = vec![];
+        let mut upscale_files = Vec::new();
         for dir in [
             "checkpoints",
             "diffusion_models",
@@ -270,6 +308,9 @@ impl Catalog {
             "text_encoders",
             "vae",
             "loras",
+            "upscale_models",
+            "upscalers",
+            "esrgan",
         ] {
             let base = root.join(dir);
             if !base.is_dir() {
@@ -282,7 +323,7 @@ impl Catalog {
                 }
                 let p = e.into_path();
                 let n = p.file_name().unwrap().to_string_lossy().to_lowercase();
-                if !n.ends_with(".safetensors") && !n.ends_with(".gguf") {
+                if !n.ends_with(".safetensors") && !n.ends_with(".gguf") && !n.ends_with(".pth") {
                     continue;
                 }
                 let id = p.strip_prefix(&root)?.to_string_lossy().replace('\\', "/");
@@ -291,8 +332,25 @@ impl Catalog {
                         cat.loras.insert(id[6..].into(), p);
                     }
                     "checkpoints" | "diffusion_models" | "unet" => weights.push((id, n, p)),
+                    "upscale_models" | "upscalers" | "esrgan" => upscale_files.push((id, p)),
                     _ => parts.push((n, p)),
                 }
+            }
+        }
+        let flux_vae = parts
+            .iter()
+            .find(|(name, _)| name.starts_with("ae."))
+            .map(|(_, path)| path.clone());
+        for (id, p) in upscale_files {
+            if let Some((arch, diffusion)) = upscaler_architecture(&p) {
+                cat.upscalers.insert(
+                    id,
+                    Upscaler {
+                        path: p,
+                        arch: arch.into(),
+                        vae: diffusion.then(|| flux_vae.clone()).flatten(),
+                    },
+                );
             }
         }
         let highs: Vec<_> = weights
@@ -327,6 +385,17 @@ impl Catalog {
                 MiniMaxH3
             } else if n.contains("wan2.2") && n.contains("low") {
                 Wan22
+            } else if let Some((arch, true)) = upscaler_architecture(p) {
+                // Diffusion upscalers (Kandinsky ImageSR) are not generators.
+                cat.upscalers.insert(
+                    id.clone(),
+                    Upscaler {
+                        path: p.clone(),
+                        arch: arch.into(),
+                        vae: flux_vae.clone(),
+                    },
+                );
+                continue;
             } else {
                 continue;
             };
@@ -439,6 +508,25 @@ impl Catalog {
         }
         Ok(m)
     }
+    pub fn upscaler(&self, query: &str) -> Result<&Upscaler> {
+        ensure!(!query.trim().is_empty(), "업스케일 모델을 선택하세요");
+        if let Some(found) = self.upscalers.get(query) {
+            return Ok(found);
+        }
+        let q = query.to_lowercase();
+        let hits: Vec<_> = self
+            .upscalers
+            .iter()
+            .filter(|(id, _)| id.to_lowercase().contains(&q))
+            .collect();
+        ensure!(!hits.is_empty(), "업스케일 모델을 찾을 수 없습니다: {query}");
+        ensure!(
+            hits.len() == 1,
+            "두 개 이상 일치합니다. upscalers 목록의 id를 사용하세요 {:?}",
+            hits.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>()
+        );
+        Ok(hits[0].1)
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Job {
@@ -451,6 +539,64 @@ pub struct Job {
     pub region: Option<[u32; 4]>,
     pub output: PathBuf,
     pub adapters: Vec<(PathBuf, f32, bool)>,
+    /// Upscale pass applied to the generated image.
+    #[serde(default)]
+    pub upscale: Option<Upscale>,
+}
+/// Standalone upscale request handled by the worker without a diffusion model.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UpscaleJob {
+    pub input: PathBuf,
+    pub output: PathBuf,
+    pub format: String,
+    pub upscale: Upscale,
+    /// Backend VRAM budget in GiB for diffusion upscalers; 0 selects automatic.
+    #[serde(default)]
+    pub vram: f64,
+}
+impl UpscaleJob {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.input.is_file(),
+            "파일을 찾을 수 없습니다 {}",
+            self.input.display()
+        );
+        ensure!(
+            self.upscale.path.is_file(),
+            "업스케일 모델을 찾을 수 없습니다 {}",
+            self.upscale.path.display()
+        );
+        ensure!(
+            matches!(self.format.as_str(), "png" | "jpeg" | "webp"),
+            "이미지 형식 오류"
+        );
+        ensure!(
+            (0.0..=8.0).contains(&self.upscale.scale),
+            "업스케일 배율은 0~8 사이여야 합니다"
+        );
+        let ext = self
+            .output
+            .extension()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_lowercase();
+        ensure!(
+            ext == self.format || (self.format == "jpeg" && ext == "jpg"),
+            "출력 확장자가 형식과 다릅니다"
+        );
+        ensure!(
+            !self.output.exists(),
+            "이미 존재하는 파일입니다 {}",
+            self.output.display()
+        );
+        if self.upscale.diffusion {
+            ensure!(
+                self.upscale.vae.is_some(),
+                "Kandinsky ImageSR에는 FLUX VAE(ae.safetensors)가 필요합니다"
+            );
+        }
+        Ok(())
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TextJob {
@@ -517,6 +663,13 @@ impl Job {
         for path in self.input.iter().chain(self.mask.iter()) {
             ensure!(path.is_file(), "파일을 찾을 수 없습니다 {}", path.display())
         }
+        if let Some(ups) = &self.upscale {
+            ensure!(!m.video(), "동영상 모델은 업스케일을 지원하지 않습니다");
+            ensure!(
+                !ups.diffusion || ups.vae.is_some(),
+                "Kandinsky ImageSR에는 FLUX VAE(ae.safetensors)가 필요합니다"
+            );
+        }
         Ok(())
     }
 }
@@ -574,6 +727,24 @@ impl Request {
                 l.high,
             ))
         }
+        let upscale = if s.upscale.trim().is_empty() {
+            None
+        } else {
+            let ups = cat.upscaler(&s.upscale)?;
+            ensure!(!m.video(), "동영상 모델은 업스케일할 수 없습니다");
+            if ups.diffusion() {
+                ensure!(
+                    matches!(s.upscale_scale, 0. | 1. | 2. | 4.),
+                    "Kandinsky ImageSR 배율은 0(기본 2), 1, 2, 4만 지원합니다"
+                );
+            }
+            Some(Upscale {
+                path: ups.path.clone(),
+                diffusion: ups.diffusion(),
+                vae: ups.vae.clone(),
+                scale: s.upscale_scale,
+            })
+        };
         let job = Job {
             model: m.clone(),
             settings: s,
@@ -588,6 +759,7 @@ impl Request {
             region: self.region,
             output: std::path::absolute(output)?,
             adapters,
+            upscale,
         };
         job.validate()?;
         Ok(job)
@@ -637,7 +809,63 @@ impl Settings {
                 "LoRA 강도 또는 high 설정 오류"
             );
         }
+        ensure!(
+            (0.0..=8.0).contains(&s.upscale_scale),
+            "업스케일 배율은 0~8 사이여야 합니다"
+        );
         Ok(())
+    }
+}
+
+/// Reads safetensors tensor names without touching tensor data.
+fn safetensors_keys(path: &Path) -> Option<Vec<String>> {
+    use std::io::Read;
+    let mut file = fs::File::open(path).ok()?;
+    let mut len = [0u8; 8];
+    file.read_exact(&mut len).ok()?;
+    let size = u64::from_le_bytes(len);
+    if size == 0 || size > 64 << 20 {
+        return None;
+    }
+    let mut buf = vec![0u8; size as usize];
+    file.read_exact(&mut buf).ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&buf).ok()?;
+    let keys = value
+        .as_object()?
+        .keys()
+        .filter(|key| key.as_str() != "__metadata__")
+        .cloned()
+        .collect();
+    Some(keys)
+}
+
+/// Mirrors the image upscalers bundled stable-diffusion.cpp can load.
+/// Returns the architecture name and whether it is a diffusion upscaler.
+pub fn upscaler_architecture(path: &Path) -> Option<(&'static str, bool)> {
+    if let Some(keys) = safetensors_keys(path) {
+        let has = |name: &str| keys.iter().any(|key| key == name);
+        if has("time_embed_table")
+            && keys
+                .iter()
+                .any(|key| key.starts_with("visual_transformer_blocks.0."))
+        {
+            return Some(("kandinsky", true));
+        }
+        if has("gblocks.0.weight") {
+            return Some(("mosr", false));
+        }
+        if has("conv_first.weight") && has("conv_last.weight") && has("body.0.rdb1.conv1.weight") {
+            return Some(("esrgan", false));
+        }
+        return None;
+    }
+    let name = path.file_name()?.to_string_lossy().to_lowercase();
+    if name.contains("kandinsky") && name.contains("sr") {
+        Some(("kandinsky", true))
+    } else if name.ends_with(".pth") || name.ends_with(".gguf") {
+        Some(("esrgan", false))
+    } else {
+        None
     }
 }
 

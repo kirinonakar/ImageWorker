@@ -33,6 +33,25 @@ pub fn worker() -> Result<()> {
             std::io::stdout().flush()?;
             continue;
         }
+        if let Some(job) = value.get("upscale_job") {
+            let job: UpscaleJob = serde_json::from_value(job.clone())?;
+            let start = Instant::now();
+            let result = match engine.upscale(&job) {
+                Ok(mut info) => {
+                    info["path"] = json!(job.output);
+                    info["seconds"] = start.elapsed().as_secs_f64().into();
+                    info["pid"] = std::process::id().into();
+                    info
+                }
+                Err(e) => json!({"error": format!("{e:#}")}),
+            };
+            println!("@result {result}");
+            std::io::stdout().flush()?;
+            if result.get("error").is_some() {
+                break;
+            }
+            continue;
+        }
         let j: Job = serde_json::from_value(value)?;
         let start = Instant::now();
         let result = match engine.run(&j) {
@@ -127,6 +146,37 @@ impl Session {
                 let result: Value = serde_json::from_str(body)?;
                 if let Some(error) = result.get("error") {
                     bail!("{}", error.as_str().unwrap_or("generation failed"))
+                }
+                p.last = Instant::now();
+                self.process = Some(p);
+                return Ok(result);
+            }
+            if let Some((_, s)) = line.split_once("@progress ") {
+                ensure!(update(s.trim()), "취소됨")
+            }
+        }
+    }
+    pub fn upscale(&mut self, job: &UpscaleJob, mut update: impl FnMut(&str) -> bool) -> Result<Value> {
+        job.validate()?;
+        if !self.active() {
+            self.spawn()?;
+        }
+        let mut p = self.process.take().unwrap();
+        let stdin = p.child.stdin.as_mut().unwrap();
+        serde_json::to_writer(&mut *stdin, &json!({ "upscale_job": job }))?;
+        stdin.write_all(b"\n")?;
+        stdin.flush()?;
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if p.stdout.read_line(&mut line)? == 0 {
+                let status = p.child.wait()?;
+                bail!("CUDA 작업 프로세스 종료 {status}. DLL과 CUDA 설치를 확인하세요")
+            }
+            if let Some((_, body)) = line.split_once("@result ") {
+                let result: Value = serde_json::from_str(body)?;
+                if let Some(error) = result.get("error") {
+                    bail!("{}", error.as_str().unwrap_or("upscale failed"))
                 }
                 p.last = Instant::now();
                 self.process = Some(p);

@@ -115,6 +115,13 @@ api! {
  sd_dgl_value_get_string(Ptr,*mut Str,*mut usize)->i32;
  sd_dgl_error()->Str;
  sd_ctx_set_progress_callback(Ptr,extern "C" fn(*const Progress,Ptr),Ptr,Ptr)->i32;
+ sd_upscaler_opt_create()->Ptr;
+ sd_upscale_opt_create()->Ptr;
+ sd_upscaler_create(Ptr,*mut Ptr)->i32;
+ sd_upscaler_free(Ptr);
+ sd_upscaler_set_progress_callback(Ptr,extern "C" fn(*const Progress,Ptr),Ptr,Ptr)->i32;
+ sd_upscaler_get_scale(Ptr)->i32;
+ sd_upscale(Ptr,Ptr,*mut Ptr)->i32;
  sd_set_log_callback(extern "C" fn(i32,Str,Ptr),Ptr,bool);
 }
 struct Owned(Ptr, unsafe extern "C" fn(Ptr));
@@ -281,6 +288,7 @@ impl Engine {
         }
         let mut result = null_mut();
         let mut metadata = serde_json::json!({"warm":warm});
+        let mut still: Option<image::DynamicImage> = None;
         unsafe {
             let generate = if video {
                 a.sd_generate_video
@@ -321,18 +329,171 @@ impl Engine {
             } else {
                 let t = (a.sd_result_get_image)(result, 0);
                 let bytes = a.bytes(t, &owned)?;
-                let pixels = media::decode_image(
+                still = Some(media::decode_image(
                     (a.sd_tensor_dim)(t, 1) as u32,
                     (a.sd_tensor_dim)(t, 2) as u32,
                     (a.sd_tensor_dim)(t, 0),
                     bytes,
-                )?;
-                metadata["width"] = pixels.width().into();
-                metadata["height"] = pixels.height().into();
-                media::save_image(j, &inputs, pixels)?;
+                )?);
             }
         }
+        if let Some(pixels) = still {
+            let pixels = media::flatten_image(&inputs, pixels)?;
+            let pixels: image::DynamicImage = match &j.upscale {
+                Some(ups) => {
+                    let (rgb, _) = self.upscale_image(ups, pixels.to_rgb8(), s.vram)?;
+                    rgb.into()
+                }
+                None => pixels,
+            };
+            metadata["width"] = pixels.width().into();
+            metadata["height"] = pixels.height().into();
+            media::save_image(&j.output, &s.format, pixels)?;
+        }
         Ok(metadata)
+    }
+
+    /// Upscales one image with an upscaler model chosen from the catalog.
+    pub fn upscale(&mut self, j: &UpscaleJob) -> Result<serde_json::Value> {
+        j.validate()?;
+        fs::create_dir_all(j.output.parent().unwrap())?;
+        let image = image::open(&j.input)?.to_rgb8();
+        let (pixels, scale) = self.upscale_image(&j.upscale, image, j.vram)?;
+        let metadata = serde_json::json!({
+            "width": pixels.width(),
+            "height": pixels.height(),
+            "scale": scale,
+        });
+        media::save_image(&j.output, &j.format, pixels)?;
+        Ok(metadata)
+    }
+
+    fn upscale_image(
+        &mut self,
+        ups: &Upscale,
+        image: image::RgbImage,
+        vram: f64,
+    ) -> Result<(image::RgbImage, f32)> {
+        if ups.diffusion {
+            let vae = ups
+                .vae
+                .as_ref()
+                .context("Kandinsky ImageSR에는 FLUX VAE(ae.safetensors)가 필요합니다")?;
+            let factor = match ups.scale.round() as u32 {
+                1 => 1,
+                4 => 4,
+                _ => 2,
+            };
+            let pixels = self.upscale_diffusion(&ups.path, vae, image, factor, vram)?;
+            return Ok((pixels, factor as f32));
+        }
+        let a = &self.api;
+        let opts = a.options(unsafe { (a.sd_upscaler_opt_create)() })?;
+        opts.set("model_path", ups.path.to_string_lossy().as_ref())?;
+        opts.set("backend", "cuda0")?;
+        opts.set("n_threads", 8)?;
+        opts.set("tile_size", 256)?;
+        let mut handle = null_mut();
+        a.check(unsafe { (a.sd_upscaler_create)(opts.1.0, &mut handle) })
+            .context(ups.path.display().to_string())?;
+        let upscaler = Owned(handle, a.sd_upscaler_free);
+        a.check(unsafe {
+            (a.sd_upscaler_set_progress_callback)(upscaler.0, progress, null_mut(), null_mut())
+        })?;
+        let native = unsafe { (a.sd_upscaler_get_scale)(upscaler.0) };
+        ensure!(native > 0, "업스케일 배율을 읽지 못했습니다");
+        // The model scale is fixed, so repeats reach the requested factor and any
+        // remainder is finished with a Lanczos resize.
+        let unit = f64::from(native);
+        let mut repeats = 1usize;
+        while ups.scale > 0.0 && unit.powi(repeats as i32) < f64::from(ups.scale) && repeats < 3 {
+            repeats += 1;
+        }
+        let total = unit.powi(repeats as i32) as f32;
+        let (w, h) = image.dimensions();
+        scaled_dimensions(w, h, total)?;
+        let opt = a.options(unsafe { (a.sd_upscale_opt_create)() })?;
+        opt.tensor("image", 3, w, h, image.as_raw())?;
+        opt.set("repeats", repeats as i64)?;
+        let mut result = null_mut();
+        a.check(unsafe { (a.sd_upscale)(upscaler.0, opt.1.0, &mut result) })?;
+        ensure!(!result.is_null(), "업스케일 결과 없음");
+        let owned = Owned(result, a.sd_result_free);
+        let t = unsafe { (a.sd_result_get_image)(owned.0, 0) };
+        ensure!(!t.is_null(), "업스케일 결과 없음");
+        let bytes = unsafe { a.bytes(t, &owned) }?;
+        let pixels = media::decode_image(
+            unsafe { (a.sd_tensor_dim)(t, 1) as u32 },
+            unsafe { (a.sd_tensor_dim)(t, 2) as u32 },
+            unsafe { (a.sd_tensor_dim)(t, 0) },
+            bytes,
+        )?
+        .into_rgb8();
+        let target = if ups.scale > 0. { ups.scale } else { total };
+        let (tw, th) = scaled_dimensions(w, h, target)?;
+        let pixels = if pixels.dimensions() == (tw, th) {
+            pixels
+        } else {
+            image::imageops::resize(&pixels, tw, th, image::imageops::FilterType::Lanczos3)
+        };
+        Ok((pixels, target))
+    }
+
+    /// Runs a Kandinsky ImageSR diffusion upscaler through the bundled DGL template.
+    fn upscale_diffusion(
+        &mut self,
+        dit: &Path,
+        vae: &Path,
+        image: image::RgbImage,
+        factor: u32,
+        vram: f64,
+    ) -> Result<image::RgbImage> {
+        let (w, h) = image.dimensions();
+        let (tw, th) = scaled_dimensions(w, h, factor as f32)?;
+        let dir = tempfile::tempdir()?;
+        let input = dir.path().join("input.png");
+        let output = dir.path().join("output.png");
+        image.save(&input)?;
+        let files = BTreeMap::from([
+            ("diffusion_model_path".to_string(), dit.to_path_buf()),
+            ("vae_path".to_string(), vae.to_path_buf()),
+        ]);
+        let model = Model {
+            id: "kandinsky_imagesr".into(),
+            family: Family::Flux1,
+            files,
+            missing: vec![],
+        };
+        let mut settings = model.defaults();
+        settings.vram = if vram == 0. { -1.5 } else { vram };
+        self.context(&model, &settings, &[])?;
+        let source = CString::new(kandinsky_upscale_script(dit, vae, &input, &output, factor))?;
+        let a = &self.api;
+        let dgl = unsafe { (a.sd_ctx_get_dgl_ctx)(self.ctx.as_ref().unwrap().0) };
+        ensure!(!dgl.is_null(), "업스케일 컨텍스트를 만들지 못했습니다");
+        let mut result = null_mut();
+        let status = unsafe { (a.sd_dgl_run)(dgl, source.as_ptr(), null_mut(), 0, &mut result) };
+        if status != 0 {
+            let error = unsafe { (a.sd_dgl_error)() };
+            let message = if error.is_null() {
+                String::new()
+            } else {
+                unsafe { CStr::from_ptr(error) }
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            bail!("Kandinsky ImageSR 업스케일 실패 ({status}) {message}");
+        }
+        let _owned = Owned(result, a.sd_dgl_result_free);
+        let pixels = image::open(&output)
+            .with_context(|| format!("업스케일 출력을 찾지 못했습니다 {}", output.display()))?
+            .into_rgb8();
+        ensure!(
+            pixels.dimensions() == (tw, th),
+            "업스케일 출력 크기가 다릅니다 {:?} (기대 {tw}×{th})",
+            pixels.dimensions()
+        );
+        Ok(pixels)
     }
 
     fn context(
@@ -479,4 +640,130 @@ fn text_gen_script(j: &TextJob) -> Result<String> {
         j.repetition_penalty,
         seed,
     ))
+}
+
+/// Target size for a scale factor, keeping the stable-diffusion.cpp limits.
+fn scaled_dimensions(w: u32, h: u32, scale: f32) -> Result<(u32, u32)> {
+    let tw = (w as f32 * scale).round().max(1.) as u32;
+    let th = (h as f32 * scale).round().max(1.) as u32;
+    ensure!(
+        tw <= 16384 && th <= 16384 && u64::from(tw) * u64::from(th) <= 64 * 1024 * 1024,
+        "업스케일 출력이 너무 큽니다 ({tw}×{th})"
+    );
+    Ok((tw, th))
+}
+
+/// Kandinsky ImageSR 2.0 script adapted from dgl-templates/kandinsky_imagesr/upscale.dgl.
+const KANDINSKY_UPSCALE: &str = r#"# version: 0.0.0
+
+var {
+    dit_path = @DIT@
+    vae_path = @VAE@
+    input_path = @INPUT@
+    output_path = @OUTPUT@
+    upscale_factor = @FACTOR@
+    creativity = 4
+}
+
+fn calibrated_timestep(factor, level) {
+    x1 = tensor::vector([0.005, 0.015, 0.025, 0.035, 0.05, 0.07, 0.086, 0.10, 0.118])
+    x2 = tensor::vector([0.07, 0.086, 0.118, 0.134, 0.15, 0.18, 0.21, 0.27, 0.30])
+    x4 = tensor::vector([0.17, 0.1885, 0.207, 0.2255, 0.244, 0.278, 0.312, 0.346, 0.38])
+    levels = [x1, x2, tensor::vector([]), x4][factor - 1]
+    # index_select rejects negative levels instead of counting from the end.
+    return tensor::index_select(levels, axis = 0, indices = [level])[0]
+}
+
+fn double_angle(weight, step) {
+    return tensor::mul(weight, tensor::affine(weight, scale = -4, offset = 4))
+}
+
+fn hann_window() {
+    # Hann(i) = sin(pi*i/1024)^2. Start at 1/32 of the angle and double it five times.
+    angle = tensor::mul(tensor::cast(tensor::arange(0, 1024), "f32"), 3.141592653589793 / 32768)
+    squared = tensor::mul(angle, angle)
+    sine = tensor::mul(angle, tensor::add(1, tensor::mul(squared, tensor::affine(squared, scale = 1 / 120, offset = -1 / 6))))
+    return fold([0, 1, 2, 3, 4], tensor::mul(sine, sine), process = double_angle)
+}
+
+fn boundary_window(window, index, count) {
+    left = tensor::full([512], 1 - math::min(1, index))
+    right = tensor::full([512], 1 - math::min(1, count - index - 1))
+    return tensor::maximum(window, tensor::concat([left, right], axis = 0))
+}
+
+fn pad_indices(length, tile) {
+    padded = length + tile - math::min(length, tile)
+    indices = tensor::cast(tensor::arange(0, padded), "f64")
+    return tensor::cast(tensor::clamp(indices, 0, length - 1), "i64")
+}
+
+fn upscale_tile(state, index, pixels, geometry, predict, vae, rng, sigmas, window) {
+    cols = geometry.cols
+    row = math::floor(index / cols)
+    col = index - row * cols
+    side = geometry.side
+    left = math::min(col * geometry.stride, geometry.width - side)
+    top = math::min(row * geometry.stride, geometry.height - side)
+    tile = tensor::crop(pixels, axes = [0, 1], start = [left, top], size = [side, side])
+    enlarged = tensor::clamp(tensor::interpolate(tile, [1024, 1024], mode = "bicubic"), 0, 1)
+    encoded = vae_encode(vae, enlarged, rng = rng, posterior = "mode")
+    # ImageSR uses the FLUX VAE scale without its latent shift.
+    latent = tensor::mul(encoded, 0.3611)
+    restored = sample(latent, sigmas, predict = predict, method = "euler", rng = rng)
+    decoded = vae_decode(vae, tensor::div(restored, 0.3611), dtype = "f32")
+
+    wx = boundary_window(window, col, cols)
+    wy = boundary_window(window, row, geometry.rows)
+    weight = tensor::mul(wx, tensor::reshape(wy, [1, 1024]))
+    x = left * geometry.factor
+    y = top * geometry.factor
+    pad = [x, geometry.width * geometry.factor - x - 1024, y, geometry.height * geometry.factor - y - 1024]
+    return {
+        pixels = tensor::add(state.pixels, tensor::pad(tensor::mul(decoded, weight), pad)),
+        weights = tensor::add(state.weights, tensor::pad(weight, pad))
+    }
+}
+
+fn main() {
+    factor = upscale_factor
+    side = math::ceil_div(1024, factor)
+    timestep = calibrated_timestep(factor, creativity)
+    dit = load_dit(dit_path, attn_type = "flash")
+    vae = load_vae(vae_path, family = "flux")
+    input = image::to_f32(image::load(input_path), channels = 3)
+    shape = tensor::shape(input)
+    stride = math::floor(3 * side / 4)
+    padded_x = tensor::index_select(input, axis = 0, indices = pad_indices(shape[0], side))
+    pixels = tensor::index_select(padded_x, axis = 1, indices = pad_indices(shape[1], side))
+    padded = tensor::shape(pixels)
+    width = padded[0]
+    height = padded[1]
+    cols = 1 + math::ceil_div(width - side, stride)
+    rows = 1 + math::ceil_div(height - side, stride)
+    geometry = {width = width, height = height, cols = cols, rows = rows, side = side, stride = stride, factor = factor}
+    initial = {pixels = tensor::zeros([width * factor, height * factor, 3, 1]), weights = tensor::zeros([width * factor, height * factor])}
+    tiles = tensor::to_list(tensor::arange(0, cols * rows))
+    sum = fold(tiles, initial, process = upscale_tile, pixels = pixels, geometry = geometry, predict = predictor(dit, {}),
+               vae = vae, rng = make_rng("cuda", seed = 42), sigmas = tensor::vector([timestep, 0.0]), window = hann_window())
+    cropped = tensor::crop(tensor::div(sum.pixels, sum.weights), axes = [0, 1], start = [0, 0], size = [shape[0] * factor, shape[1] * factor])
+    output = image::to_u8(cropped)
+    saved_path = image::save(output_path, output)
+    return {output_path = saved_path}
+}
+"#;
+
+fn kandinsky_upscale_script(
+    dit: &Path,
+    vae: &Path,
+    input: &Path,
+    output: &Path,
+    factor: u32,
+) -> String {
+    KANDINSKY_UPSCALE
+        .replace("@DIT@", &dgl_path(dit))
+        .replace("@VAE@", &dgl_path(vae))
+        .replace("@INPUT@", &dgl_path(input))
+        .replace("@OUTPUT@", &dgl_path(output))
+        .replace("@FACTOR@", &factor.to_string())
 }

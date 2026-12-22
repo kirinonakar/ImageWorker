@@ -71,11 +71,11 @@ fn settings_override_and_mask() -> Result<()> {
         assert_eq!(j.settings.steps, 14);
         assert_eq!(j.adapters.len(), 1);
         let inputs = media::Inputs::new(&j)?;
-        media::save_image(
-            &j,
+        let pixels = media::flatten_image(
             &inputs,
-            image::RgbImage::from_pixel(64, 64, image::Rgb([204, 80, 90])),
+            image::RgbImage::from_pixel(64, 64, image::Rgb([204, 80, 90])).into(),
         )?;
+        media::save_image(&j.output, &j.settings.format, pixels)?;
         let result = image::open(&output)?.into_rgb8();
         assert!(j.validate().is_err());
         assert_eq!(result.dimensions(), (64, 64));

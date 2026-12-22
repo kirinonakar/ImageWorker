@@ -221,6 +221,7 @@ enum Page {
     Controls,
     Models,
     Loras,
+    Upscalers,
 }
 #[derive(Clone, Copy)]
 enum Pick {
@@ -1030,6 +1031,7 @@ impl Studio {
                 Page::Controls => "properties",
                 Page::Models => "catalog",
                 Page::Loras => "loras",
+                Page::Upscalers => "upscalers",
             })
             .w(px(322.))
             .flex_none()
@@ -1039,11 +1041,14 @@ impl Studio {
             .bg(rgb(PANEL));
         if self.page != Page::Controls {
             let models = self.page == Page::Models;
+            let upscalers = self.page == Page::Upscalers;
             col = col.child(
                 row()
                     .justify_between()
                     .child(if models {
                         "모델 선택"
+                    } else if upscalers {
+                        "업스케일 모델 선택"
                     } else {
                         "LoRA 추가"
                     })
@@ -1058,7 +1063,13 @@ impl Studio {
             col = col.child(label("이름 검색")).child(self.search.clone());
             // Keep the search box pinned; only the list scrolls.
             let mut list = column()
-                .id(if models { "model-list" } else { "lora-list" })
+                .id(if models {
+                    "model-list"
+                } else if upscalers {
+                    "upscaler-list"
+                } else {
+                    "lora-list"
+                })
                 .gap(px(6.))
                 .flex_1()
                 .min_h_0()
@@ -1099,6 +1110,32 @@ impl Studio {
                             .child(div().text_size(px(12.)).child(m.id.clone()))
                             .on_click(cx.listener(move |s, _, _, cx| {
                                 s.select(i, cx);
+                                cx.notify()
+                            })),
+                    )
+                }
+            } else if upscalers {
+                for (i, (id, u)) in self.cat.upscalers.iter().enumerate() {
+                    if !id.to_lowercase().contains(&query) {
+                        continue;
+                    }
+                    let name = id.clone();
+                    let selected = self.settings.upscale == name;
+                    list = list.child(
+                        column()
+                            .id(("upscaler", i))
+                            .flex_none()
+                            .cursor_pointer()
+                            .rounded(px(8.))
+                            .p(px(9.))
+                            .gap(px(2.))
+                            .bg(rgb(if selected { 0x1d3a57 } else { 0x232b36 }))
+                            .hover(|d| d.bg(rgb(0x354455)))
+                            .child(label(u.arch.clone()).text_color(rgb(ACCENT)))
+                            .child(div().text_size(px(12.)).child(name.clone()))
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                s.settings.upscale = name.clone();
+                                s.page = Page::Controls;
                                 cx.notify()
                             })),
                     )
@@ -1248,6 +1285,41 @@ impl Studio {
                             },
                         ))),
                 ),
+            );
+        }
+        col = col
+            .child(div().h(px(1.)).bg(rgb(BORDER)))
+            .child(
+                row()
+                    .justify_between()
+                    .child(label("업스케일  ·  편집 결과에 적용"))
+                    .child(
+                        label(if self.settings.upscale.is_empty() {
+                            String::from("사용 안 함")
+                        } else {
+                            self.settings.upscale.clone()
+                        })
+                        .text_color(rgb(ACCENT)),
+                    ),
+            )
+            .child(label("배율  ·  0은 모델 기본 배율"));
+        if let Some(f) = self.fields.get("upscale_scale") {
+            col = col.child(
+                row()
+                    .child(div().flex_1().min_w_0().child(f.clone()))
+                    .child(button("upscale", "모델 선택", false).on_click(cx.listener(
+                        |s, _, _, cx| {
+                            s.page = Page::Upscalers;
+                            s.search.update(cx, |field, cx| field.clear(cx));
+                            cx.notify()
+                        },
+                    )))
+                    .child(button("upscale-off", "끄기", false).on_click(cx.listener(
+                        |s, _, _, cx| {
+                            s.settings.upscale.clear();
+                            cx.notify()
+                        },
+                    ))),
             );
         }
         col.child(label("VRAM (GiB)  ·  음수는 여유 공간, 0은 자동"))

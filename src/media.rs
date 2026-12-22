@@ -87,21 +87,30 @@ pub fn decode_image(
             .into()
     })
 }
-pub fn save_image(
-    job: &Job,
-    inputs: &Inputs,
-    pixels: impl Into<image::DynamicImage>,
-) -> Result<()> {
-    let mut pixels = pixels.into();
-    if inputs.mask.is_some() || job.settings.format == "jpeg" {
+/// Blends an edited result back onto the original image when a mask is present.
+pub fn flatten_image(inputs: &Inputs, pixels: image::DynamicImage) -> Result<image::DynamicImage> {
+    if inputs.mask.is_some() {
         let mut rgb = pixels.into_rgb8();
         inputs.blend(&mut rgb)?;
-        pixels = rgb.into();
+        return Ok(rgb.into());
     }
-    let mut tmp = tempfile::NamedTempFile::new_in(job.output.parent().unwrap())?;
+    Ok(pixels)
+}
+pub fn save_image(
+    path: &Path,
+    format: &str,
+    pixels: impl Into<image::DynamicImage>,
+) -> Result<()> {
+    let pixels = pixels.into();
+    let pixels = if format == "jpeg" && pixels.color().has_alpha() {
+        pixels.into_rgb8().into()
+    } else {
+        pixels
+    };
+    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
     {
         let mut writer = BufWriter::new(tmp.as_file_mut());
-        match job.settings.format.as_str() {
+        match format {
             "jpeg" => image::codecs::jpeg::JpegEncoder::new_with_quality(&mut writer, 95)
                 .encode_image(&pixels)?,
             "webp" => pixels.write_to(&mut writer, image::ImageFormat::WebP)?,
@@ -109,7 +118,7 @@ pub fn save_image(
         }
         writer.flush()?;
     }
-    tmp.persist_noclobber(&job.output)?;
+    tmp.persist_noclobber(path)?;
     Ok(())
 }
 pub struct Sound<'a> {

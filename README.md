@@ -46,8 +46,10 @@ Windows x64용 Rust + GPUI 이미지 및 동영상 생성 앱입니다. 추론�
 ```powershell
 .\iw.exe models
 .\iw.exe loras
+.\iw.exe upscalers
 .\iw.exe defaults z_image_turbo
 .\iw.exe generate --help
+.\iw.exe upscale -i photo.png -m RealESRGAN_x4plus.safetensors --scale 2 -o big.png
 .\iw.exe generate -m z_image_turbo -p "A red lighthouse by the sea" --seed 99 --count 2
 .\iw.exe generate -m juggernaut -p "A yellow sailboat" -i input.png --region 150,300,680,500 --strength 0.8 -o edit.png
 .\iw.exe generate -m sdxl-inpaint -p "A yellow sailboat" -i input.png --mask mask.png -o detail.webp
@@ -58,6 +60,8 @@ Windows x64용 Rust + GPUI 이미지 및 동영상 생성 앱입니다. 추론�
 ```
 
 모델명은 전체 ID 또는 유일하게 일치하는 일부 문자열입니다. 파일을 덮어쓰지 않습니다. `-o`를 생략하면 고유 이름으로 저장합니다. 형식을 생략하고 경로를 지정하면 확장자를 따릅니다. `--sage`, `--batched-cfg`, `--tile`, `--vram 12`도 지원합니다.
+
+업스케일은 `upscale_models`·`upscalers`·`esrgan` 폴더(RealESRGAN, MoSR)와 `diffusion_models`의 Kandinsky ImageSR을 자동으로 찾습니다. `generate`에는 `--upscale <id>`와 `--upscale-scale <배율>`(0이면 모델 기본 배율)을, 별도 실행에는 `iw.exe upscale -i 입력 -m <id> --scale <배율>`을 사용합니다. 모델 파일이 지원 아키텍처가 아니면 목록에 나오지 않습니다(예: DAT, SwinIR, HAT).
 
 `iw.exe batch`의 표준 입력에 한 줄에 하나씩 JSON 요청을 보냅니다. 요청의 `output`으로 저장 파일을, `output_dir`로 자동 이름 저장 폴더를 지정할 수 있습니다. `clear` 한 줄은 해당 세션의 추론 메모리를 정리합니다.
 
@@ -81,7 +85,7 @@ MCP 클라이언트의 stdio 서버 설정 예시입니다. GUI 툴바의 **MCP 
 }
 ```
 
-도구는 `models`, `loras`, `generate`, `release_memory`입니다. `generate`의 인수는 위 batch JSON과 같습니다. 입력·출력 경로에는 절대 경로를 권장합니다. MCP `generate`도 `output`(저장 파일)과 `output_dir`(자동 이름 저장 폴더)을 받을 수 있으며, 생략하면 앱의 output 또는 서버 시작 시 `--output-dir`로 지정한 폴더에 저장하고 경로와 시드, 해상도, 시간, 캐시 재사용 여부를 반환합니다. 모델 목록과 설정은 서버 시작 시 읽습니다. 파일이나 프리셋을 변경하면 MCP 서버를 재시작하세요.
+도구는 `models`, `loras`, `upscalers`, `upscale`, `generate`, `release_memory`입니다. `generate`의 `settings`에는 `upscale`(업스케일 모델 id)과 `upscale_scale`이 추가되었고, `upscale`은 `input`, `model`, `scale`, `output`, `output_dir`, `format`, `vram`을 받습니다. `generate`의 인수는 위 batch JSON과 같습니다. 입력·출력 경로에는 절대 경로를 권장합니다. MCP `generate`도 `output`(저장 파일)과 `output_dir`(자동 이름 저장 폴더)을 받을 수 있으며, 생략하면 앱의 output 또는 서버 시작 시 `--output-dir`로 지정한 폴더에 저장하고 경로와 시드, 해상도, 시간, 캐시 재사용 여부를 반환합니다. 모델 목록과 설정은 서버 시작 시 읽습니다. 파일이나 프리셋을 변경하면 MCP 서버를 재시작하세요.
 
 ## 소스 빌드
 

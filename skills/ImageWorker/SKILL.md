@@ -17,8 +17,10 @@ A local CUDA inference app for Windows x64 only. It works without internet, Pyth
 ```powershell
 .\iw.exe models                 # model IDs, missing files, defaults, current settings JSON
 .\iw.exe loras                  # list of relative LoRA names under the model folder
+.\iw.exe upscalers              # list of upscaler IDs (ESRGAN, MoSR, Kandinsky ImageSR)
 .\iw.exe defaults <model>       # current effective settings JSON for that model
 .\iw.exe generate [options]     # generate / edit / render video
+.\iw.exe upscale -i in.png -m <upscaler> --scale 2 -o out.png  # upscale an existing image
 .\iw.exe batch                  # process line-delimited JSON requests from stdin, keep the worker alive
 .\iw.exe mcp                    # stdio MCP server
 ```
@@ -56,8 +58,17 @@ For `-m/--model`, pass the full ID from the `models` list or a unique substring.
 | `--lora <name[:weight]>` | Repeatable. LoRA names are the relative names from the `loras` list |
 | `--high-lora <name[:weight]>` | For Wan 2.2 high-noise, only when the family is Wan22 |
 | `--count <n>` | 1–100. With `-o`, only count=1 is allowed |
+| `--upscale <id>` | Upscaler ID from the `upscalers` list, applied to the result image |
+| `--upscale-scale <n>` | Total scale for the upscale pass. 0 (default) uses the model scale once |
 
 LoRA strength ranges from -4 to 4.
+
+### Upscaling
+
+- `upscalers` lists files in `upscale_models`, `upscalers` and `esrgan` (ESRGAN/RRDBNet and MoSR) plus Kandinsky ImageSR files in `diffusion_models`. Unsupported architectures (DAT, SwinIR, HAT, ...) are not listed and fail with an engine error if passed directly.
+- `--upscale`/`--upscale-scale` work for image models only (not video). The upscale runs after the mask or region blend, so the saved file keeps the edit and is larger.
+- `iw.exe upscale` accepts `-i/--input`, `-m/--model` (upscaler ID), `--scale`, `-o/--output`, `--format`, `--vram`. RealESRGAN models have a fixed 4× scale: 2 means one 4× pass finished with a Lanczos resize; 0 uses the native scale.
+- Kandinsky ImageSR needs a FLUX VAE (`ae.safetensors`) in the `vae` folder and accepts only 0 (2×), 1, 2 or 4.
 
 ### Output and extension rules
 
@@ -96,7 +107,7 @@ LoRA strength ranges from -4 to 4.
 
 ## batch (JSONL stdin)
 
-Send request JSON lines on stdin to receive one response JSON line each. Request fields are `model`, `prompt`, `negative`, `input`, `mask`, `region` ([x,y,w,h]), `output`, `output_dir`, and `settings`; `settings` contains the `Settings` fields (`width`, `height`, `steps`, `cfg`, `strength`, `seed`, `sampler`, `scheduler`, `format`, `frames`, `fps`, `vram`, `tile`, `sage`, `batched_cfg`, `loras`). `output` is the destination file and `output_dir` is the destination folder for auto-named files (do not set both). Unknown fields are errors. A single `clear` line releases the session's GPU worker memory. Request errors come back as `{"error": "..."}` and the session keeps running.
+Send request JSON lines on stdin to receive one response JSON line each. Request fields are `model`, `prompt`, `negative`, `input`, `mask`, `region` ([x,y,w,h]), `output`, `output_dir`, and `settings`; `settings` contains the `Settings` fields (`width`, `height`, `steps`, `cfg`, `strength`, `seed`, `sampler`, `scheduler`, `format`, `frames`, `fps`, `vram`, `tile`, `sage`, `batched_cfg`, `loras`, `upscale`, `upscale_scale`). `upscale` is an upscaler ID from `upscalers` and `upscale_scale` is the total scale (0 uses the model scale). `output` is the destination file and `output_dir` is the destination folder for auto-named files (do not set both). Unknown fields are errors. A single `clear` line releases the session's GPU worker memory. Request errors come back as `{"error": "..."}` and the session keeps running.
 
 ```json
 {"model":"flux3-image","prompt":"A sunny harbour","settings":{"width":1024,"height":1024,"seed":123}}
@@ -105,7 +116,7 @@ Send request JSON lines on stdin to receive one response JSON line each. Request
 
 ## MCP
 
-`iw.exe mcp` runs a JSON-RPC 2.0 MCP server over stdio. The tools are `models`, `loras`, `generate`, and `release_memory`. `generate` accepts the same arguments as batch JSON, including `output` (destination file) and `output_dir` (destination folder for auto-named files); without them it saves to the app's `output` folder, or to `--output-dir <path>` given when the server starts, and returns the path, seed, resolution, time, and whether cache was reused. Absolute paths are recommended for input and output paths. The model list and settings are read at server start, so restart the server after changing files or presets.
+`iw.exe mcp` runs a JSON-RPC 2.0 MCP server over stdio. The tools are `models`, `loras`, `upscalers`, `upscale`, `generate`, and `release_memory`. `upscale` takes `input`, `model` (upscaler ID), `scale`, `output`, `output_dir`, `format`, `vram`; `generate` accepts `upscale` and `upscale_scale` in `settings`. `generate` accepts the same arguments as batch JSON, including `output` (destination file) and `output_dir` (destination folder for auto-named files); without them it saves to the app's `output` folder, or to `--output-dir <path>` given when the server starts, and returns the path, seed, resolution, time, and whether cache was reused. Absolute paths are recommended for input and output paths. The model list and settings are read at server start, so restart the server after changing files or presets.
 
 ## Troubleshooting
 
