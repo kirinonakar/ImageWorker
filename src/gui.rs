@@ -1896,39 +1896,31 @@ impl Render for Studio {
                             .child(self.preview(window, cx))
                             .when(!self.history.is_empty(), |c| c.child(history))
                             .child(footer)
+                            // Status bar stays one row tall: the bar sits inline instead of on its own row.
                             .child(
-                                column()
-                                    .gap(px(4.))
+                                row()
+                                    .justify_between()
+                                    .items_center()
                                     .child(
-                                        row()
-                                            .justify_between()
-                                            .items_start()
-                                            .child(
-                                                label(self.status.clone())
-                                                    .text_color(rgb(if self.error {
-                                                        0xff927e
-                                                    } else {
-                                                        SOFT
-                                                    }))
-                                                    .max_h(px(48.))
-                                                    .overflow_hidden(),
-                                            )
-                                            .when_some(self.timing(), |d, timing| {
-                                                d.child(
-                                                    label(timing)
-                                                        .flex_none()
-                                                        .whitespace_nowrap(),
-                                                )
-                                            }),
+                                        label(self.status.clone())
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_color(rgb(if self.error {
+                                                0xff927e
+                                            } else {
+                                                SOFT
+                                            }))
+                                            .max_h(px(48.))
+                                            .overflow_hidden(),
                                     )
-                                    .when_some(self.percent(), |c, percent| {
-                                        // The bar always spans the status line; only the fill moves.
-                                        c.child(
+                                    .when_some(self.percent(), |d, percent| {
+                                        d.child(
                                             row()
+                                                .gap(px(6.))
+                                                .flex_none()
                                                 .child(
                                                     div()
-                                                        .flex_1()
-                                                        .min_w_0()
+                                                        .w(px(140.))
                                                         .h(px(5.))
                                                         .rounded(px(3.))
                                                         .bg(rgb(0x293240))
@@ -1950,6 +1942,9 @@ impl Render for Studio {
                                                         .child(format!("{percent:.0}%")),
                                                 ),
                                         )
+                                    })
+                                    .when_some(self.timing(), |d, timing| {
+                                        d.child(label(timing).flex_none().whitespace_nowrap())
                                     }),
                             ),
                     ),
