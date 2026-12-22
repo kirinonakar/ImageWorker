@@ -392,10 +392,12 @@ impl Studio {
             prompt: cx.new(|cx| {
                 BlockEditor::new(String::new(), font(FONT), cx)
                     .min_height(px(66.))
-                    .max_height(px(132.))
+                    .max_height(px(66.))
             }),
             negative: cx.new(|cx| {
-                BlockEditor::new(DEFAULT_NEGATIVE.to_string(), font(FONT), cx).max_height(px(44.))
+                BlockEditor::new(DEFAULT_NEGATIVE.to_string(), font(FONT), cx)
+                    .min_height(px(44.))
+                    .max_height(px(44.))
             }),
             input: None,
             mask: None,

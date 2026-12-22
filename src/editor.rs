@@ -1,7 +1,8 @@
 //! Multiline IME editor adapted from ocr-rs under MIT (LICENSE-editor.txt).
 use gpui::{
     App, AvailableSpace, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId,
-    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, GlobalElementId, Hsla,
+    DispatchPhase, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, GlobalElementId,
+    Hsla,
     InspectorElementId, IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, Render, ScrollHandle, SharedString,
     Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine, div, fill,
@@ -27,6 +28,10 @@ pub struct BlockEditor {
     measured: Rc<RefCell<Option<Measured>>>,
     bounds: Option<Bounds<Pixels>>,
     scroll: ScrollHandle,
+    /// Caret offset and width last scrolled into view, so wheel scrolling stays.
+    revealed: Option<(usize, Pixels)>,
+    /// Distance from the thumb's top edge to the pointer while it is dragged.
+    drag: Option<Pixels>,
     min_height: Option<Pixels>,
     max_height: Option<Pixels>,
 }
@@ -125,6 +130,8 @@ impl BlockEditor {
             measured: Rc::new(RefCell::new(None)),
             bounds: None,
             scroll: ScrollHandle::new(),
+            revealed: None,
+            drag: None,
             min_height: None,
             max_height: None,
         }
@@ -718,6 +725,64 @@ fn reveal_caret(
     cx.refresh_windows();
 }
 
+/// Height of the scrollbar thumb for a viewport of `track` pixels.
+fn thumb_height(track: Pixels, content: Pixels) -> Pixels {
+    (track * (track / content)).clamp(px(24.), track)
+}
+
+/// Bounds of the scrollbar thumb, or `None` when the text fits the field.
+fn scrollbar_thumb(scroll: &ScrollHandle) -> Option<Bounds<Pixels>> {
+    let viewport = scroll.bounds();
+    let max = scroll.max_offset().y;
+    let track = viewport.size.height;
+    if max <= px(0.) || track <= px(0.) {
+        return None;
+    }
+    let thumb = thumb_height(track, track + max);
+    let travel = track - thumb;
+    let progress = if travel <= px(0.) {
+        0.
+    } else {
+        (-scroll.offset().y / max).clamp(0., 1.)
+    };
+    let top = viewport.top() + travel * progress;
+    let width = px(6.);
+    Some(Bounds::new(
+        point(viewport.right() - width - px(2.), top),
+        size(width, thumb),
+    ))
+}
+
+/// Area that grabs the thumb, a little wider than the thumb itself.
+fn scrollbar_grab(scroll: &ScrollHandle) -> Option<Bounds<Pixels>> {
+    scrollbar_thumb(scroll).map(|thumb| {
+        let pad = px(4.);
+        Bounds::new(
+            point(thumb.left() - pad, thumb.top()),
+            size(thumb.size.width + pad * 2., thumb.size.height),
+        )
+    })
+}
+
+/// Scroll so the thumb's top edge follows the pointer.
+fn drag_scroll(scroll: &ScrollHandle, grab: Pixels, pointer_y: Pixels) {
+    let viewport = scroll.bounds();
+    let max = scroll.max_offset().y;
+    let track = viewport.size.height;
+    if max <= px(0.) || track <= px(0.) {
+        return;
+    }
+    let thumb = thumb_height(track, track + max);
+    let travel = track - thumb;
+    if travel <= px(0.) {
+        return;
+    }
+    let progress = ((pointer_y - grab - viewport.top()) / travel).clamp(0., 1.);
+    let mut offset = scroll.offset();
+    offset.y = -(max * progress);
+    scroll.set_offset(offset);
+}
+
 #[derive(Default)]
 struct PrepaintState {
     cursor: Option<PaintQuad>,
@@ -799,14 +864,25 @@ impl Element for EditorElement {
             let measured = self.measured.borrow();
             measured.as_ref().map(|measured| {
                 let caret_offset = measured.position(cursor);
-                reveal_caret(
-                    &self.scroll,
-                    caret_offset,
-                    measured.line_height,
-                    measured.height(),
-                    bounds,
-                    cx,
-                );
+                let key = (cursor, bounds.size.width);
+                let moved = self.input.update(cx, |editor, _| {
+                    if editor.revealed == Some(key) {
+                        false
+                    } else {
+                        editor.revealed = Some(key);
+                        true
+                    }
+                });
+                if moved {
+                    reveal_caret(
+                        &self.scroll,
+                        caret_offset,
+                        measured.line_height,
+                        measured.height(),
+                        bounds,
+                        cx,
+                    );
+                }
                 fill(
                     Bounds::new(
                         point(
@@ -819,6 +895,7 @@ impl Element for EditorElement {
                 )
             })
         } else {
+            self.input.update(cx, |editor, _| editor.revealed = None);
             None
         };
         PrepaintState { cursor }
@@ -872,8 +949,73 @@ impl Element for EditorElement {
         {
             window.paint_quad(cursor);
         }
+        let dragging = self.input.read(cx).drag.is_some();
+        self.paint_scrollbar(window, dragging);
+
+        let input = self.input.clone();
+        let scroll = self.scroll.clone();
+        window.on_mouse_event(move |event: &MouseDownEvent, phase, _window, cx| {
+            if phase != DispatchPhase::Capture || event.button != MouseButton::Left {
+                return;
+            }
+            let Some(grab) = scrollbar_grab(&scroll) else {
+                return;
+            };
+            if !grab.contains(&event.position) {
+                return;
+            }
+            cx.stop_propagation();
+            let offset = event.position.y - grab.top();
+            input.update(cx, |editor, cx| {
+                editor.drag = Some(offset);
+                cx.notify();
+            });
+        });
+        let input = self.input.clone();
+        let scroll = self.scroll.clone();
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _window, cx| {
+            if phase != DispatchPhase::Bubble {
+                return;
+            }
+            let Some(grab) = input.read(cx).drag else {
+                return;
+            };
+            if event.pressed_button.is_none() {
+                input.update(cx, |editor, cx| {
+                    if editor.drag.take().is_some() {
+                        cx.notify();
+                    }
+                });
+                return;
+            }
+            drag_scroll(&scroll, grab, event.position.y);
+            input.update(cx, |_, cx| cx.notify());
+        });
+        let input = self.input.clone();
+        window.on_mouse_event(move |_: &MouseUpEvent, phase, _window, cx| {
+            if phase != DispatchPhase::Bubble {
+                return;
+            }
+            input.update(cx, |editor, cx| {
+                if editor.drag.take().is_some() {
+                    cx.notify();
+                }
+            });
+        });
         self.input
             .update(cx, |editor, _| editor.bounds = Some(bounds));
+    }
+}
+
+impl EditorElement {
+    /// Draw a scrollbar thumb along the right edge of the viewport when the text
+    /// is taller than the field.
+    fn paint_scrollbar(&self, window: &mut Window, active: bool) {
+        let Some(bounds) = scrollbar_thumb(&self.scroll) else {
+            return;
+        };
+        let color: Hsla = rgb(if active { 0x6f89a8 } else { 0x4a586e }).into();
+        window.paint_quad(fill(bounds, color).corner_radii(px(3.)));
     }
 }
 
