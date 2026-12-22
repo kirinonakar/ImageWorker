@@ -41,6 +41,8 @@ An image and video generation app for Windows x64, built with Rust + GPUI. Infer
 
 The three workflow models appear as separate entries when their LoRA files are present. The default LoRA strength is 1, and using the default step count with the `auto` scheduler applies the workflow's manual sigma schedule. Both Pika models render 24 fps, 124 frames. FL2VA uses 1344×768 when no input is provided. P-H3's separate prompt upsampler is not included.
 
+Both Pika presets use `p-h3-image_text_encoder_int8_convrot.safetensors` with its built-in H3 connector. The bundled engine cannot load the block scales in the original Qwen3-VL 32B NVFP4-AWQ encoder. Prompt interpretation can differ from ComfyUI.
+
 Images default to 1024×1024; SD 1.5 uses 512×512. SDXL, Z-Image, FLUX.1, and similar models use a base image and denoise strength. Dedicated inpaint models require a mask. Ideogram, MOSS, Qwen, FLUX.3, Krea, and MiniMax-H3 Image pass the input as a reference image; denoise strength is unused in that case, and drawing a rectangle adds an instruction to match its position, lighting, perspective, and texture. Strict region masking is applied during the final compositing step. Edit capability and required LoRAs differ by model.
 
 Video encoding requires FFmpeg on `PATH`. MP4 uses H.264 with AAC when available; animated WebP and AVIF are silent. MiniMax-H3 defaults to 864×480, 56 frames, 24 fps, and Wan to 832×480, 81 frames, 16 fps. The actual frame count may vary to match the lengths a model supports. For Wan, T2V runs without input and I2V opens a first frame; for MiniMax, FL2VA uses text or a first frame and REF2VA is for reference images.

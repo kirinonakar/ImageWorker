@@ -644,14 +644,15 @@ impl Catalog {
                     parts.iter().find(|(n, _)| n == file).map(|(_, p)| p),
                 )
             };
+            // The bundled loader cannot decode the 32B NVFP4-AWQ block scales.
+            // P-H3 includes the 4B -> 5120 connector used by the H3 video runner.
+            part(
+                "llm_path",
+                "p-h3-image_text_encoder_int8_convrot.safetensors",
+            );
             if id == PH3 {
-                part(
-                    "llm_path",
-                    "p-h3-image_text_encoder_int8_convrot.safetensors",
-                );
                 part("vae_path", "p-h3-image_vae_int8_convrot.safetensors");
             } else {
-                part("llm_path", "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors");
                 part("vae_path", "minimax_h3_video_vae_int8_convrot.safetensors");
                 part("audio_vae_path", "minimax_h3_audio_vae_fp32.safetensors");
             }
@@ -1131,6 +1132,9 @@ mod tests {
             let m = job.model;
             let mut s = job.settings;
             assert_eq!(m.video(), id != PH3);
+            assert!(
+                m.files["llm_path"].ends_with("p-h3-image_text_encoder_int8_convrot.safetensors")
+            );
             assert_eq!(m.reference(), id != PIKA_FL);
             assert_eq!((s.width, s.height), size);
             assert_eq!(s.sampler, sampler);
