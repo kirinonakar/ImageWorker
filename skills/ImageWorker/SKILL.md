@@ -23,7 +23,7 @@ A local CUDA inference app for Windows x64 only. It works without internet, Pyth
 .\iw.exe mcp                    # stdio MCP server
 ```
 
-The global option `--root <path>` can be attached to any subcommand and overrides the model folder for that run only.
+The global options `--root <path>` and `--output-dir <path>` can be attached to any subcommand and override the model folder or the output folder for that run only.
 The `worker` subcommand is internal (hidden), so do not call it directly.
 
 ## Model selection
@@ -61,7 +61,7 @@ LoRA strength ranges from -4 to 4.
 
 ### Output and extension rules
 
-- If `-o` is omitted, the image is saved in the `output` folder under a unique name `iw-<timestamp>.<format>`.
+- If `-o` is omitted, the file is saved in the output folder under a unique name `iw-<timestamp>.<format>`. The default is the app's `output` folder; `--output-dir <path>` or the GUI output folder setting changes it.
 - If `--format` is omitted and `-o` has an extension, that extension is used as the format (`.jpg` means `jpeg`).
 - If `--format` and the `-o` extension differ, it is an error. Video models allow only `mp4`/`webp`/`avif`, and image models allow only `png`/`jpeg`/`webp`.
 - If a file already exists at the same path, the run fails, so use a new file name.
@@ -96,7 +96,7 @@ LoRA strength ranges from -4 to 4.
 
 ## batch (JSONL stdin)
 
-Send request JSON lines on stdin to receive one response JSON line each. Request fields are `model`, `prompt`, `negative`, `input`, `mask`, `region` ([x,y,w,h]), `output`, and `settings`; `settings` contains the `Settings` fields (`width`, `height`, `steps`, `cfg`, `strength`, `seed`, `sampler`, `scheduler`, `format`, `frames`, `fps`, `vram`, `tile`, `sage`, `batched_cfg`, `loras`). Unknown fields are errors. A single `clear` line releases the session's GPU worker memory. Request errors come back as `{"error": "..."}` and the session keeps running.
+Send request JSON lines on stdin to receive one response JSON line each. Request fields are `model`, `prompt`, `negative`, `input`, `mask`, `region` ([x,y,w,h]), `output`, `output_dir`, and `settings`; `settings` contains the `Settings` fields (`width`, `height`, `steps`, `cfg`, `strength`, `seed`, `sampler`, `scheduler`, `format`, `frames`, `fps`, `vram`, `tile`, `sage`, `batched_cfg`, `loras`). `output` is the destination file and `output_dir` is the destination folder for auto-named files (do not set both). Unknown fields are errors. A single `clear` line releases the session's GPU worker memory. Request errors come back as `{"error": "..."}` and the session keeps running.
 
 ```json
 {"model":"flux3-image","prompt":"A sunny harbour","settings":{"width":1024,"height":1024,"seed":123}}
@@ -105,7 +105,7 @@ Send request JSON lines on stdin to receive one response JSON line each. Request
 
 ## MCP
 
-`iw.exe mcp` runs a JSON-RPC 2.0 MCP server over stdio. The tools are `models`, `loras`, `generate`, and `release_memory`. `generate` accepts the same arguments as batch JSON but not the `output` field; it always saves to the app's `output` folder and returns the path, seed, resolution, time, and whether cache was reused. Absolute paths are recommended for input paths. The model list and settings are read at server start, so restart the server after changing files or presets.
+`iw.exe mcp` runs a JSON-RPC 2.0 MCP server over stdio. The tools are `models`, `loras`, `generate`, and `release_memory`. `generate` accepts the same arguments as batch JSON, including `output` (destination file) and `output_dir` (destination folder for auto-named files); without them it saves to the app's `output` folder, or to `--output-dir <path>` given when the server starts, and returns the path, seed, resolution, time, and whether cache was reused. Absolute paths are recommended for input and output paths. The model list and settings are read at server start, so restart the server after changing files or presets.
 
 ## Troubleshooting
 

@@ -11,6 +11,9 @@ use std::{
 struct Cli {
     #[arg(long, global = true)]
     root: Option<PathBuf>,
+    /// Default folder for generated files (overrides settings.json output)
+    #[arg(long, global = true)]
+    output_dir: Option<PathBuf>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -96,6 +99,9 @@ fn main() -> Result<()> {
     let mut cfg = Config::read()?;
     if let Some(root) = cli.root {
         cfg.root = root
+    }
+    if let Some(dir) = cli.output_dir {
+        cfg.output = dir
     }
     let cat = Catalog::scan(&cfg.root)?;
     let mut session = Session::default();
@@ -195,6 +201,7 @@ fn main() -> Result<()> {
                     mask: mask.clone(),
                     region,
                     output: output.clone(),
+                    output_dir: None,
                     settings: settings.clone(),
                 }
                 .job(&cat, &cfg)?;
@@ -262,8 +269,8 @@ fn tools() -> Value {
     {"name":"models","description":"List model IDs, missing components, defaults and current settings","inputSchema":empty},
     {"name":"loras","description":"List LoRA IDs relative to the shared models directory","inputSchema":empty},
     {"name":"release_memory","description":"Unload this session's GPU worker","inputSchema":empty},
-    {"name":"generate","description":"Create or edit a local image or video. For editing supply input path. Mask white edits, black preserves. Region is [x,y,w,h] at output resolution. Image png/jpeg/webp, video mp4/webp/avif. Returns output path and seed.","inputSchema":{"type":"object","required":["model","prompt"],"additionalProperties":false,"properties":{
-    "model":{"type":"string"},"prompt":{"type":"string"},"negative":{"type":"string"},"input":{"type":"string"},"mask":{"type":"string"},"region":{"type":"array","items":{"type":"integer"},"minItems":4,"maxItems":4},"settings":{"type":"object","properties":props,"additionalProperties":false}
+    {"name":"generate","description":"Create or edit a local image or video. For editing supply input path. Mask white edits, black preserves. Region is [x,y,w,h] at output resolution. output is the destination file; output_dir is the destination folder for auto-named files. Image png/jpeg/webp, video mp4/webp/avif. Returns output path and seed.","inputSchema":{"type":"object","required":["model","prompt"],"additionalProperties":false,"properties":{
+    "model":{"type":"string"},"prompt":{"type":"string"},"negative":{"type":"string"},"input":{"type":"string"},"mask":{"type":"string"},"region":{"type":"array","items":{"type":"integer"},"minItems":4,"maxItems":4},"output":{"type":"string"},"output_dir":{"type":"string"},"settings":{"type":"object","properties":props,"additionalProperties":false}
     }}}
     ]})
 }
@@ -306,7 +313,6 @@ fn rpc(req: &Value, cat: &Catalog, cfg: &Config, session: &mut Session) -> Optio
                     }
                     "generate" => {
                         let args = &req["params"]["arguments"];
-                        ensure!(args.get("output").is_none(), "MCP always writes to output");
                         let job = serde_json::from_value::<Request>(args.clone())?.job(cat, cfg)?;
                         session.run(&job, |_| true)
                     }

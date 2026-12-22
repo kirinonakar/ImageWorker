@@ -724,6 +724,7 @@ impl Studio {
             region,
             settings: serde_json::from_value(json!(s))?,
             output: None,
+            output_dir: None,
         };
         let job = req.job(&self.cat, &self.cfg)?;
         self.cancel.store(false, Ordering::Relaxed);

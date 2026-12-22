@@ -41,7 +41,7 @@ Windows x64용 Rust + GPUI 이미지 및 동영상 생성 앱입니다. 추론�
 
 ## CLI
 
-배포 폴더에서 PowerShell로 실행합니다. `--root`로 모델 폴더를 임시 변경할 수 있습니다. `IMAGEWORKER_HOME` 환경 변수로 설정 및 기본 출력 위치를 바꿀 수 있습니다.
+배포 폴더에서 PowerShell로 실행합니다. `--root`로 모델 폴더를, `--output-dir`로 출력 폴더를 해당 실행에서만 임시 변경할 수 있습니다. `IMAGEWORKER_HOME` 환경 변수로 설정 및 기본 출력 위치를 바꿀 수 있습니다.
 
 ```powershell
 .\iw.exe models
@@ -59,7 +59,7 @@ Windows x64용 Rust + GPUI 이미지 및 동영상 생성 앱입니다. 추론�
 
 모델명은 전체 ID 또는 유일하게 일치하는 일부 문자열입니다. 파일을 덮어쓰지 않습니다. `-o`를 생략하면 고유 이름으로 저장합니다. 형식을 생략하고 경로를 지정하면 확장자를 따릅니다. `--sage`, `--batched-cfg`, `--tile`, `--vram 12`도 지원합니다.
 
-`iw.exe batch`의 표준 입력에 한 줄에 하나씩 JSON 요청을 보냅니다. `clear` 한 줄은 해당 세션의 추론 메모리를 정리합니다.
+`iw.exe batch`의 표준 입력에 한 줄에 하나씩 JSON 요청을 보냅니다. 요청의 `output`으로 저장 파일을, `output_dir`로 자동 이름 저장 폴더를 지정할 수 있습니다. `clear` 한 줄은 해당 세션의 추론 메모리를 정리합니다.
 
 ```json
 {"model":"flux3-image","prompt":"A sunny harbour","settings":{"width":1024,"height":1024,"seed":123}}
@@ -81,7 +81,7 @@ MCP 클라이언트의 stdio 서버 설정 예시입니다. GUI 툴바의 **MCP 
 }
 ```
 
-도구는 `models`, `loras`, `generate`, `release_memory`입니다. `generate`의 인수는 위 batch JSON과 같습니다. 입력 경로에는 절대 경로를 권장합니다. MCP는 지정 출력 경로를 받지 않고 앱의 output에 저장한 경로와 시드, 해상도, 시간, 캐시 재사용 여부를 반환합니다. 모델 목록과 설정은 서버 시작 시 읽습니다. 파일이나 프리셋을 변경하면 MCP 서버를 재시작하세요.
+도구는 `models`, `loras`, `generate`, `release_memory`입니다. `generate`의 인수는 위 batch JSON과 같습니다. 입력·출력 경로에는 절대 경로를 권장합니다. MCP `generate`도 `output`(저장 파일)과 `output_dir`(자동 이름 저장 폴더)을 받을 수 있으며, 생략하면 앱의 output 또는 서버 시작 시 `--output-dir`로 지정한 폴더에 저장하고 경로와 시드, 해상도, 시간, 캐시 재사용 여부를 반환합니다. 모델 목록과 설정은 서버 시작 시 읽습니다. 파일이나 프리셋을 변경하면 MCP 서버를 재시작하세요.
 
 ## 소스 빌드
 

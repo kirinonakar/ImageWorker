@@ -530,10 +530,15 @@ pub struct Request {
     pub mask: Option<PathBuf>,
     pub region: Option<[u32; 4]>,
     pub output: Option<PathBuf>,
+    pub output_dir: Option<PathBuf>,
     pub settings: BTreeMap<String, serde_json::Value>,
 }
 impl Request {
     pub fn job(self, cat: &Catalog, cfg: &Config) -> Result<Job> {
+        ensure!(
+            !(self.output.is_some() && self.output_dir.is_some()),
+            "output과 output_dir 중 하나만 지정하세요"
+        );
         let m = cat.find(&self.model)?;
         let mut v = serde_json::to_value(cfg.settings(m))?;
         if !self.settings.contains_key("format")
@@ -556,9 +561,8 @@ impl Request {
         if s.seed == -1 {
             s.seed = (stamp % 2147483647) as i64
         }
-        let output = self.output.unwrap_or_else(|| {
-            cfg.output_dir().join(format!("iw-{stamp}.{}", s.format))
-        });
+        let dir = self.output_dir.unwrap_or_else(|| cfg.output_dir());
+        let output = self.output.unwrap_or_else(|| dir.join(format!("iw-{stamp}.{}", s.format)));
         let mut adapters = vec![];
         for l in &s.loras {
             adapters.push((
