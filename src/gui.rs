@@ -540,6 +540,8 @@ struct Studio {
     brush_slider: Option<u8>,
     /// 브러시 커서 원을 그릴 위치(이미지 영역 0~1).
     brush_hover: Option<(f32, f32)>,
+    /// 선택 영역 프레임 표시 여부.
+    frame_show: bool,
     zoom: f32,
     center: (f32, f32),
     pan: Option<(Point<Pixels>, (f32, f32))>,
@@ -731,6 +733,7 @@ impl Studio {
             brush_opacity_track: Default::default(),
             brush_slider: None,
             brush_hover: None,
+            frame_show: true,
             zoom: 1.,
             center: (0.5, 0.5),
             pan: None,
@@ -2492,7 +2495,7 @@ impl Studio {
                     .size_full(),
             );
         // 선택한 영역 프레임은 원본과 결과 화면 모두에 표시한다.
-        if image_mode && let Some([x, y, a, b]) = self.region {
+        if self.frame_show && image_mode && let Some([x, y, a, b]) = self.region {
             surface = surface.child(
                 div()
                     .absolute()
@@ -3095,6 +3098,23 @@ impl Render for Studio {
                             cx.notify()
                         }),
                     ),
+                )
+            })
+            .when(!video && self.region.is_some(), |r| {
+                r.child(
+                    button(
+                        "frame",
+                        if self.frame_show {
+                            t("☑ 프레임", "☑ Frame")
+                        } else {
+                            t("☐ 프레임", "☐ Frame")
+                        },
+                        self.frame_show,
+                    )
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.frame_show ^= true;
+                        cx.notify()
+                    })),
                 )
             })
             .when(self.source && !video, |r| {
