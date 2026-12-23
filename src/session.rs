@@ -139,6 +139,10 @@ impl Session {
     }
     pub fn run(&mut self, job: &Job, mut update: impl FnMut(&str) -> bool) -> Result<Value> {
         job.validate()?;
+        ensure!(
+            !job.model.video() || media::ffmpeg_available(),
+            "FFmpeg가 PATH에 필요합니다. 영상 생성을 시작하기 전에 설치를 확인하세요"
+        );
         if !self.active() {
             self.spawn()?;
         }

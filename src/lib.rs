@@ -923,6 +923,8 @@ impl Request {
         );
         let m = cat.find(&self.model)?;
         let mut v = serde_json::to_value(cfg.settings(m))?;
+        // CLI·MCP는 요청에서 업스케일을 명시한 경우에만 업스케일한다.
+        v["upscale"] = "".into();
         if !self.settings.contains_key("format")
             && let Some(ext) = self
                 .output

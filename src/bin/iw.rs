@@ -131,6 +131,7 @@ fn main() -> Result<()> {
     }
     let cat = Catalog::scan(&cfg.root)?;
     let mut session = Session::default();
+    session.set_cuda(cfg.cuda.clone());
     match cli.cmd {
         Cmd::Models => println!("{}", serde_json::to_string_pretty(&cat.models)?),
         Cmd::Upscalers => println!("{}", json!(cat.upscalers.keys().collect::<Vec<_>>())),

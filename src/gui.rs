@@ -288,9 +288,9 @@ enum Event {
     Loaded(Result<(Config, Catalog)>),
     Progress(String),
     Poster(PathBuf, image::RgbaImage),
-    Done(Result<(Value, bool)>, bool),
+    Done(Result<(Value, bool)>, Option<PathBuf>, bool),
     Enhanced(Result<String>),
-    Upscaled(Result<Value>),
+    Upscaled(Result<Value>, PathBuf),
     Cleared,
     Status(sysmon::Status),
 }
@@ -432,15 +432,85 @@ struct Stroke {
     radius: f32,
     opacity: f32,
 }
+impl Stroke {
+    /// 이 획이 칠한 픽셀 영역 `[x, y, width, height]`.
+    fn bounds(&self, width: u32, height: u32) -> [u32; 4] {
+        let r = self.radius.max(1.);
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for &(x, y) in &self.points {
+            x0 = x0.min(x - r);
+            y0 = y0.min(y - r);
+            x1 = x1.max(x + r);
+            y1 = y1.max(y + r);
+        }
+        if x0 > x1 || y0 > y1 {
+            return [0, 0, 0, 0];
+        }
+        let max_x = width.saturating_sub(1) as f32;
+        let max_y = height.saturating_sub(1) as f32;
+        let left = x0.clamp(0., max_x) as u32;
+        let top = y0.clamp(0., max_y) as u32;
+        let right = x1.clamp(0., max_x) as u32;
+        let bottom = y1.clamp(0., max_y) as u32;
+        [left, top, right - left + 1, bottom - top + 1]
+    }
+}
+/// 브러시 미리보기의 긴 변 상한. 합성 비용을 원본 해상도와 분리한다.
+const PREVIEW_MAX: u32 = 1024;
+/// 미리보기 크기. 원본이 상한보다 작으면 그대로 쓴다.
+fn preview_size(width: u32, height: u32) -> (u32, u32) {
+    let longest = width.max(height).max(1) as f32;
+    let scale = (PREVIEW_MAX as f32 / longest).min(1.);
+    (
+        ((width as f32 * scale).round() as u32).max(1),
+        ((height as f32 * scale).round() as u32).max(1),
+    )
+}
+/// 축소본 위에서만 복원 결과를 합성한다. 원본 해상도 합성은 저장할 때만 한다.
+fn render_preview(
+    base: &image::RgbImage,
+    original: &image::RgbImage,
+    mask: &[u8],
+    coverage: &[u8],
+    opacity: f32,
+    width: u32,
+    height: u32,
+) -> Arc<RenderImage> {
+    let (tw, th) = base.dimensions();
+    let mut rgba = image::RgbaImage::new(tw, th);
+    let opacity = opacity.clamp(0., 1.);
+    let (scale_x, scale_y) = (
+        width as f32 / tw.max(1) as f32,
+        height as f32 / th.max(1) as f32,
+    );
+    for (x, y, pixel) in rgba.enumerate_pixels_mut() {
+        let sx = (((x as f32 + 0.5) * scale_x) as u32).min(width.saturating_sub(1));
+        let sy = (((y as f32 + 0.5) * scale_y) as u32).min(height.saturating_sub(1));
+        let i = sy as usize * width as usize + sx as usize;
+        let a = mask.get(i).copied().unwrap_or(0) as f32 / 255.;
+        let c = coverage.get(i).copied().unwrap_or(0) as f32 / 255. * opacity;
+        let alpha = a + (1. - a) * c;
+        let s = base.get_pixel(x, y).0;
+        let o = original.get_pixel(x, y).0;
+        let mut rgb = [0u8; 3];
+        for k in 0..3 {
+            rgb[k] = (s[k] as f32 + (o[k] as f32 - s[k] as f32) * alpha).round() as u8;
+        }
+        *pixel = image::Rgba([rgb[2], rgb[1], rgb[0], 255]);
+    }
+    Arc::new(RenderImage::new(vec![image::Frame::new(rgba)]))
+}
 /// 결과 위를 문질러 원본을 되살리는 브러시 상태.
 struct BrushState {
     base: image::RgbImage,
     original: image::RgbImage,
+    /// 미리보기용 축소본.
+    preview_base: image::RgbImage,
+    preview_original: image::RgbImage,
     /// 누적 복원 정도(0~255).
     mask: Vec<u8>,
     /// 그리는 중인 획의 자국(0~255).
     coverage: Vec<u8>,
-    view: image::RgbImage,
     frame: Arc<RenderImage>,
     /// 우측 패널에 보여 줄 복원 마스크 흑백 썸네일.
     mask_preview: Arc<RenderImage>,
@@ -453,19 +523,28 @@ struct BrushState {
 impl BrushState {
     fn new(base: image::RgbImage, original: image::RgbImage) -> Self {
         let (w, h) = (base.width(), base.height());
-        let view = base.clone();
-        let frame = render_rgb(&view);
+        let (pw, ph) = preview_size(w, h);
+        let (preview_base, preview_original) = if (pw, ph) == (w, h) {
+            (base.clone(), original.clone())
+        } else {
+            (
+                image::imageops::resize(&base, pw, ph, image::imageops::FilterType::Triangle),
+                image::imageops::resize(&original, pw, ph, image::imageops::FilterType::Triangle),
+            )
+        };
         let original_preview = render_thumb(&original);
         let len = (w * h) as usize;
         let mask = vec![0; len];
         let coverage = vec![0; len];
+        let frame = render_preview(&preview_base, &preview_original, &mask, &coverage, 0., w, h);
         let mask_preview = render_mask(&mask, &coverage, 0., w, h);
         Self {
             base,
             original,
+            preview_base,
+            preview_original,
             mask,
             coverage,
-            view,
             frame,
             mask_preview,
             original_preview,
@@ -510,7 +589,15 @@ impl BrushState {
         let Some(stroke) = self.current.take() else {
             return;
         };
-        media::restore_fold(&mut self.mask, &self.coverage, stroke.opacity);
+        let (w, h) = (self.base.width(), self.base.height());
+        media::restore_fold_rect(
+            &mut self.mask,
+            &self.coverage,
+            w,
+            h,
+            stroke.bounds(w, h),
+            stroke.opacity,
+        );
         self.strokes.push(stroke);
         self.coverage.fill(0);
         self.refresh(true);
@@ -537,30 +624,51 @@ impl BrushState {
                     media::brush_segment(&mut self.coverage, w, h, pair[0], pair[1], stroke.radius);
                 }
             }
-            media::restore_fold(&mut self.mask, &self.coverage, stroke.opacity);
+            media::restore_fold_rect(
+                &mut self.mask,
+                &self.coverage,
+                w,
+                h,
+                stroke.bounds(w, h),
+                stroke.opacity,
+            );
         }
         self.strokes = strokes;
         self.coverage.fill(0);
         self.refresh(true);
     }
-    /// 지금까지의 복원 정도를 합성해 미리보기 프레임을 만든다.
+    /// 축소본 위에서 복원 결과를 합성해 미리보기 프레임을 만든다.
     fn refresh(&mut self, force: bool) {
         if !force && self.shown.elapsed() < Duration::from_millis(40) {
             return;
         }
         let (w, h) = (self.base.width(), self.base.height());
         let opacity = self.current.as_ref().map_or(0., |s| s.opacity);
+        self.frame = render_preview(
+            &self.preview_base,
+            &self.preview_original,
+            &self.mask,
+            &self.coverage,
+            opacity,
+            w,
+            h,
+        );
+        self.mask_preview = render_mask(&self.mask, &self.coverage, opacity, w, h);
+        self.shown = Instant::now();
+    }
+    /// 원본 해상도로 합성한 결과. 저장할 때만 계산한다.
+    fn composite(&self) -> image::RgbImage {
+        let opacity = self.current.as_ref().map_or(0., |s| s.opacity);
+        let mut out = self.base.clone();
         media::restore_composite(
             &self.base,
             &self.original,
             &self.mask,
             &self.coverage,
             opacity,
-            &mut self.view,
+            &mut out,
         );
-        self.frame = render_rgb(&self.view);
-        self.mask_preview = render_mask(&self.mask, &self.coverage, opacity, w, h);
-        self.shown = Instant::now();
+        out
     }
 }
 struct Studio {
@@ -576,6 +684,8 @@ struct Studio {
     input: Option<PathBuf>,
     mask: Option<PathBuf>,
     result: Option<PathBuf>,
+    /// 결과를 만들 때 쓴 원본 입력. 브러시는 현재 입력이 아니라 이 파일을 되살린다.
+    result_input: Option<PathBuf>,
     video_result: bool,
     poster: Option<Arc<RenderImage>>,
     icon: Option<Arc<RenderImage>>,
@@ -624,6 +734,8 @@ struct Studio {
     enhance: bool,
     /// 확장 후 바로 생성을 이어갈지 여부.
     enhance_generate: bool,
+    /// 확장으로 덮어쓰기 전 프롬프트. 되돌리기에 사용한다.
+    prompt_undo: Option<String>,
     started: Option<Instant>,
     progress: Option<(&'static str, u32, u32)>,
     loading: String,
@@ -656,6 +768,7 @@ impl Studio {
                     Command::Render(jobs) => {
                         let total = jobs.len();
                         for (index, job) in jobs.into_iter().enumerate() {
+                            let input = job.input.clone();
                             let result = session.run(&job, |s| {
                                 send.send_blocking(Event::Progress(s.into())).is_ok()
                                     && !stop.load(Ordering::Relaxed)
@@ -666,6 +779,7 @@ impl Studio {
                             if send
                                 .send_blocking(Event::Done(
                                     result.map(|v| (v, job.model.video())),
+                                    input,
                                     last,
                                 ))
                                 .is_err()
@@ -685,11 +799,12 @@ impl Studio {
                         let _ = send.send_blocking(Event::Enhanced(result));
                     }
                     Command::Upscale(job) => {
+                        let input = job.input.clone();
                         let result = session.upscale(&job, |s| {
                             send.send_blocking(Event::Progress(s.into())).is_ok()
                                 && !stop.load(Ordering::Relaxed)
                         });
-                        let _ = send.send_blocking(Event::Upscaled(result));
+                        let _ = send.send_blocking(Event::Upscaled(result, input));
                     }
                 }
             }
@@ -773,6 +888,7 @@ impl Studio {
             input: None,
             mask: None,
             result: None,
+            result_input: None,
             video_result: false,
             poster: None,
             icon: app_icon(),
@@ -814,6 +930,7 @@ impl Studio {
             about_open: false,
             enhance: false,
             enhance_generate: false,
+            prompt_undo: None,
             started: None,
             progress: None,
             loading: String::new(),
@@ -866,6 +983,7 @@ impl Studio {
                         }
                     }
                     Ok(_) => {
+                        self.prompt_undo = None;
                         self.error = true;
                         self.status = t(
                             "프롬프트 확장 결과가 비어 있습니다",
@@ -873,7 +991,10 @@ impl Studio {
                         )
                         .into();
                     }
-                    Err(e) => self.fail(e),
+                    Err(e) => {
+                        self.prompt_undo = None;
+                        self.fail(e)
+                    }
                 }
             }
             Event::Poster(path, mut image) => {
@@ -949,7 +1070,7 @@ impl Studio {
                     }
                 }
             }
-            Event::Done(result, last) => {
+            Event::Done(result, input, last) => {
                 self.busy = !last;
                 self.warm = result.is_ok();
                 self.progress = None;
@@ -971,6 +1092,7 @@ impl Studio {
                             ));
                         }
                         self.result = Some(path.clone());
+                        self.result_input = input;
                         self.video_result = video;
                         self.poster = None;
                         self.source = false;
@@ -996,7 +1118,7 @@ impl Studio {
                     }
                 }
             }
-            Event::Upscaled(result) => {
+            Event::Upscaled(result, input) => {
                 self.busy = false;
                 self.warm = result.is_ok();
                 self.progress = None;
@@ -1014,6 +1136,7 @@ impl Studio {
                             path.file_name().unwrap().to_string_lossy()
                         );
                         self.result = Some(path.clone());
+                        self.result_input = Some(input);
                         self.video_result = false;
                         self.poster = None;
                         self.source = false;
@@ -1155,6 +1278,7 @@ impl Studio {
             .get(self.current)
             .context(t("모델을 선택하세요", "Select a model"))?;
         let job = self.cat.enhance_job(&prompt, s.vram)?;
+        self.prompt_undo = Some(prompt);
         self.enhance_generate = generate;
         self.loading = job
             .llm_path
@@ -1456,7 +1580,7 @@ impl Studio {
             .clone()
             .context(t("편집한 결과가 없습니다", "No edited result"))?;
         let input = self
-            .input
+            .result_input
             .clone()
             .context(t("원본 이미지가 없습니다", "No source image"))?;
         let base = image::open(&result)?.into_rgb8();
@@ -1532,7 +1656,7 @@ impl Studio {
             .as_mut()
             .context(t("브러시를 먼저 켜세요", "Turn on the brush first"))?;
         state.end();
-        state.refresh(true);
+        let view = state.composite();
         let format = match self.settings.format.as_str() {
             "jpeg" | "webp" | "png" => self.settings.format.clone(),
             _ => "png".into(),
@@ -1540,9 +1664,8 @@ impl Studio {
         let dir = self.cfg.output_dir();
         std::fs::create_dir_all(&dir)?;
         let path = unique_path(dir.join(format!("iw_{}-brush.{format}", file_stamp())));
-        media::save_image(&path, &format, state.view.clone())?;
+        media::save_image(&path, &format, view.clone())?;
         let original = state.original.clone();
-        let view = state.view.clone();
         self.result = Some(path.clone());
         self.video_result = false;
         self.poster = None;
@@ -1596,6 +1719,7 @@ impl Studio {
             None => {
                 // 입력을 제거하면 미리보기도 닫아 결과 이미지가 남지 않게 한다.
                 self.result = None;
+                self.result_input = None;
                 self.video_result = false;
                 self.poster = None;
                 self.status = self
@@ -2226,13 +2350,15 @@ impl Studio {
                         )
                         .on_click(cx.listener(
                             |s, _, _, cx| {
-                                match s.read(cx).and_then(|settings| {
+                                match s.read(cx).and_then(|mut settings| {
                                     let model = s
                                         .cat
                                         .models
                                         .get(s.current)
                                         .context(t("모델 없음", "No model"))?;
                                     settings.validate(model)?;
+                                    // 업스케일 선택은 cfg.upscale에만 보관한다.
+                                    settings.upscale.clear();
                                     let mut updated = s.cfg.clone();
                                     updated.presets.insert(model.id.clone(), settings);
                                     updated.save()?;
@@ -3437,6 +3563,24 @@ impl Render for Studio {
                                         }
                                         cx.notify()
                                     })),
+                            )
+                            .when_some(
+                                self.prompt_undo.clone().filter(|_| !self.busy),
+                                |r, _| {
+                                    r.child(
+                                        button("enhance-undo", t("되돌리기", "Undo"), false)
+                                            .h(px(24.))
+                                            .text_size(px(12.))
+                                            .on_click(cx.listener(|s, _, _, cx| {
+                                                if let Some(text) = s.prompt_undo.take() {
+                                                    s.prompt.update(cx, |field, cx| {
+                                                        field.set_text(text, cx)
+                                                    });
+                                                }
+                                                cx.notify()
+                                            })),
+                                    )
+                                },
                             ),
                     )
                     .child(row().child(label(t("연속 생성", "Batch count"))).children(

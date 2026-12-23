@@ -4,6 +4,7 @@ use std::{
     io::{BufWriter, Write},
     os::windows::process::CommandExt,
     process::{Command, Stdio},
+    sync::OnceLock,
 };
 pub struct Inputs {
     pub rgb: Option<RgbImage>,
@@ -363,6 +364,37 @@ pub fn restore_fold(mask: &mut [u8], coverage: &[u8], opacity: f32) {
     }
 }
 
+/// Folds a finished stroke into the accumulated restore mask inside `rect`
+/// (`[x, y, width, height]`), so undo replay stays local to what the stroke touched.
+pub fn restore_fold_rect(
+    mask: &mut [u8],
+    coverage: &[u8],
+    width: u32,
+    height: u32,
+    rect: [u32; 4],
+    opacity: f32,
+) {
+    let [x, y, w, h] = rect;
+    let stride = width as usize;
+    if stride == 0 || height == 0 || w == 0 || h == 0 {
+        return;
+    }
+    if mask.len() < stride * height as usize || coverage.len() < mask.len() {
+        return;
+    }
+    let opacity = opacity.clamp(0., 1.);
+    let right = x.saturating_add(w).min(width) as usize;
+    let bottom = y.saturating_add(h).min(height) as usize;
+    for j in y as usize..bottom {
+        for i in x as usize..right {
+            let idx = j * stride + i;
+            let a = mask[idx] as f32 / 255.;
+            let b = coverage[idx] as f32 / 255. * opacity;
+            mask[idx] = ((a + (1. - a) * b) * 255.).round() as u8;
+        }
+    }
+}
+
 /// Composites the original pixels back over the result where the brush passed.
 /// `mask` is the finished coverage and `coverage` the stroke still being drawn.
 pub fn restore_composite(
@@ -490,6 +522,21 @@ pub fn video_poster(path: &Path) -> Result<image::RgbaImage> {
         image::load_from_memory(&decoded.stdout)?
     };
     Ok(frame.thumbnail(1280, 720).into_rgba8())
+}
+/// FFmpeg encodes every video format. Checked once before a render starts so a
+/// long generation does not fail only when the encoder spawns.
+pub fn ffmpeg_available() -> bool {
+    static FOUND: OnceLock<bool> = OnceLock::new();
+    *FOUND.get_or_init(|| {
+        Command::new("ffmpeg")
+            .creation_flags(0x08000000)
+            .arg("-version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    })
 }
 pub fn save_video(
     path: &Path,
@@ -779,5 +826,24 @@ mod region_tests {
         assert!((mask[0] as i32 - 192).abs() <= 1);
         restore_fold(&mut mask, &empty, 1.);
         assert_eq!(mask[0], 192);
+    }
+
+    #[test]
+    fn rect_fold_only_touches_the_stroke_area() {
+        let (w, h) = (8u32, 8u32);
+        let mut mask = vec![0u8; (w * h) as usize];
+        let cov = vec![255u8; (w * h) as usize];
+        restore_fold_rect(&mut mask, &cov, w, h, [2, 3, 3, 2], 1.);
+        for y in 0..h {
+            for x in 0..w {
+                let inside = (2..5).contains(&x) && (3..5).contains(&y);
+                assert_eq!(mask[(y * w + x) as usize], if inside { 255 } else { 0 });
+            }
+        }
+        // 영역 밖으로 나간 사각형은 이미지 안쪽으로 잘린다.
+        let mut clipped = vec![0u8; (w * h) as usize];
+        restore_fold_rect(&mut clipped, &cov, w, h, [6, 6, 5, 5], 0.5);
+        assert!((clipped[(7 * w + 7) as usize] as i32 - 128).abs() <= 1);
+        assert_eq!(clipped[(6 * w + 5) as usize], 0);
     }
 }
