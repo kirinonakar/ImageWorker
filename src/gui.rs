@@ -3590,7 +3590,7 @@ impl Studio {
             let mut paths = Vec::with_capacity(1 + self.refs.len());
             paths.push(path.clone());
             paths.extend(self.refs.iter().cloned());
-            return panel.child(self.reference_gallery(&paths));
+            return panel.child(self.reference_gallery(&paths, w, h));
         }
         // 브러시를 켜면 원본 화면에서도 오른쪽에 복원 마스크를 흑백으로 보여 준다.
         if self.brush.is_some() && !self.video_result {
@@ -3609,8 +3609,8 @@ impl Studio {
         }
         panel
     }
-    /// 선택한 레퍼런스 이미지를 한 화면에 모두 표시한다.
-    fn reference_gallery(&self, paths: &[PathBuf]) -> Div {
+    /// 선택한 레퍼런스 이미지를 영역 크기에 맞춰 한 화면에 모두 표시한다.
+    fn reference_gallery(&self, paths: &[PathBuf], w: f32, h: f32) -> Div {
         let cols = if paths.len() <= 1 {
             1
         } else if paths.len() <= 4 {
@@ -3618,67 +3618,92 @@ impl Studio {
         } else {
             3
         };
-        let mut rows = column().flex_1().min_h_0().w_full().gap(px(10.));
+        let rows = paths.len().div_ceil(cols).max(1);
+        let gap = 10.;
+        let header = 18.;
+        let header_gap = 8.;
+        let grid_h = (h - header - header_gap - gap * rows.saturating_sub(1) as f32).max(1.);
+        let cell_w = ((w - gap * cols.saturating_sub(1) as f32) / cols as f32).max(1.);
+        let cell_h = (grid_h / rows as f32).max(1.);
+        let caption = 18_f32.min((cell_h - 5.).max(0.));
+        let image_h = (cell_h - caption - 4.).max(1.);
+        let mut grid = column().w_full().gap(px(gap));
         for chunk in paths.chunks(cols) {
-            let mut line = row().flex_1().min_h_0().w_full().gap(px(10.));
+            let mut line = row().w_full().h(px(cell_h)).flex_none().gap(px(gap));
             for path in chunk {
                 let frame = self
                     .source_frame
                     .as_ref()
                     .filter(|(p, _)| p == path)
                     .map(|(_, frame)| frame.clone());
-                let size = media::dimensions(path)
+                let dims = media::dimensions(path);
+                let (iw, ih) = dims
+                    .as_ref()
+                    .map(|(w, h)| (*w, *h))
+                    .unwrap_or((1, 1));
+                let size = dims
                     .map(|(w, h)| format!("{w} × {h}"))
                     .unwrap_or_default();
                 let name = path
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
+                let scale = ((cell_w - 2.) / iw as f32).min((image_h - 2.) / ih as f32);
+                let draw_w = (iw as f32 * scale.max(0.)).max(1.);
+                let draw_h = (ih as f32 * scale.max(0.)).max(1.);
+                let image = match frame {
+                    Some(frame) => img(frame),
+                    None => img(path.clone()),
+                };
                 line = line.child(
                     column()
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
+                        .w(px(cell_w))
+                        .h(px(cell_h))
+                        .flex_none()
                         .gap(px(4.))
                         .child(
                             div()
-                                .flex_1()
-                                .min_h_0()
                                 .w_full()
+                                .h(px(image_h))
+                                .flex()
+                                .items_center()
+                                .justify_center()
                                 .overflow_hidden()
                                 .rounded(px(8.))
                                 .border_1()
                                 .border_color(rgb(BORDER))
                                 .bg(rgb(PANEL))
-                                .child(match frame {
-                                    Some(frame) => img(frame)
-                                        .size_full()
-                                        .object_fit(ObjectFit::Contain)
-                                        .into_any_element(),
-                                    None => img(path.clone())
-                                        .size_full()
-                                        .object_fit(ObjectFit::Contain)
-                                        .into_any_element(),
-                                }),
+                                .child(
+                                    image
+                                        .w(px(draw_w))
+                                        .h(px(draw_h))
+                                        .object_fit(ObjectFit::Contain),
+                                ),
                         )
-                        .child(label(format!("{name}   ·   {size}")).truncate()),
+                        .child(
+                            label(format!("{name}   ·   {size}"))
+                                .h(px(caption))
+                                .w_full()
+                                .truncate(),
+                        )
                 );
             }
-            for _ in chunk.len()..cols {
-                line = line.child(div().flex_1().min_w_0());
-            }
-            rows = rows.child(line);
+            grid = grid.child(line);
         }
         column()
             .w_full()
             .h_full()
-            .gap(px(8.))
-            .child(label(tr!(
-                "레퍼런스 {}장  ·  모두 생성에 사용됩니다",
-                "{} references  ·  All used for generation",
-                paths.len()
-            )))
-            .child(rows)
+            .gap(px(header_gap))
+            .child(
+                label(tr!(
+                    "레퍼런스 {}장  ·  모두 생성에 사용됩니다",
+                    "{} references  ·  All used for generation",
+                    paths.len()
+                ))
+                .h(px(header))
+                .flex_none(),
+            )
+            .child(grid)
     }
     /// 브러시가 칠한 복원 마스크를 흑백 썸네일로 보여 준다. 흰색은 결과, 검정은 원본이다.
     /// 선택 영역이 있으면 그 부분만 잘라 보여 준다.
