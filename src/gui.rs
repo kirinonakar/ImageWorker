@@ -3620,9 +3620,7 @@ impl Studio {
         };
         let rows = paths.len().div_ceil(cols).max(1);
         let gap = 10.;
-        let header = 18.;
-        let header_gap = 8.;
-        let grid_h = (h - header - header_gap - gap * rows.saturating_sub(1) as f32).max(1.);
+        let grid_h = (h - gap * rows.saturating_sub(1) as f32).max(1.);
         let cell_w = ((w - gap * cols.saturating_sub(1) as f32) / cols as f32).max(1.);
         let cell_h = (grid_h / rows as f32).max(1.);
         let caption = 18_f32.min((cell_h - 5.).max(0.));
@@ -3690,20 +3688,7 @@ impl Studio {
             }
             grid = grid.child(line);
         }
-        column()
-            .w_full()
-            .h_full()
-            .gap(px(header_gap))
-            .child(
-                label(tr!(
-                    "레퍼런스 {}장  ·  모두 생성에 사용됩니다",
-                    "{} references  ·  All used for generation",
-                    paths.len()
-                ))
-                .h(px(header))
-                .flex_none(),
-            )
-            .child(grid)
+        grid
     }
     /// 브러시가 칠한 복원 마스크를 흑백 썸네일로 보여 준다. 흰색은 결과, 검정은 원본이다.
     /// 선택 영역이 있으면 그 부분만 잘라 보여 준다.
