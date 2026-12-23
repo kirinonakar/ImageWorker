@@ -308,8 +308,8 @@ enum Event {
     Done(Result<(Value, bool)>, Option<PathBuf>, bool),
     Enhanced(Result<String>),
     Upscaled(Result<Value>, PathBuf, bool),
-    /// 동영상 디코더 준비 결과. Ok면 프레임 수신자가 들어 있다.
-    Video(PathBuf, Result<VideoData>),
+    /// 동영상 디코더 준비 결과. 세션 번호와, Ok면 프레임 수신자가 들어 있다.
+    Video(u64, PathBuf, Result<VideoData>),
     Cleared,
     Status(sysmon::Status),
 }
@@ -422,18 +422,24 @@ fn mci(command: &str) -> Result<()> {
     Ok(())
 }
 /// FFmpeg로 영상을 디코딩해 GUI로 프레임을 보낸다. 수신자가 사라지면 멈춘다.
-fn stream_video(path: PathBuf, info: Option<media::VideoInfo>, start: f32, send: Sender<Event>) {
+fn stream_video(
+    seq: u64,
+    path: PathBuf,
+    info: Option<media::VideoInfo>,
+    start: f32,
+    send: Sender<Event>,
+) {
     let info = match info.map_or_else(|| media::video_info(&path), Ok) {
         Ok(info) => info,
         Err(e) => {
-            let _ = send.send_blocking(Event::Video(path, Err(e)));
+            let _ = send.send_blocking(Event::Video(seq, path, Err(e)));
             return;
         }
     };
     let mut stream = match media::VideoStream::open(&path, &info, PLAY_MAX, start) {
         Ok(stream) => stream,
         Err(e) => {
-            let _ = send.send_blocking(Event::Video(path, Err(e)));
+            let _ = send.send_blocking(Event::Video(seq, path, Err(e)));
             return;
         }
     };
@@ -446,7 +452,7 @@ fn stream_video(path: PathBuf, info: Option<media::VideoInfo>, start: f32, send:
         frames: rx,
         audio: media::video_audio(&path),
     };
-    if send.send_blocking(Event::Video(path, Ok(data))).is_err() {
+    if send.send_blocking(Event::Video(seq, path, Ok(data))).is_err() {
         return;
     }
     let mut buf = vec![0u8; stream.width as usize * stream.height as usize * 3];
@@ -1224,11 +1230,16 @@ impl Studio {
                     self.poster = Some(frame);
                 }
             }
-            Event::Video(path, result) => {
+            Event::Video(seq, path, result) => {
                 let mut start = None;
                 let mut still = None;
                 let mut failed = None;
-                if let Some(player) = self.player.as_mut().filter(|p| p.path == path) {
+                // 이전 세션 스트림의 늦은 이벤트는 무시한다.
+                if let Some(player) = self
+                    .player
+                    .as_mut()
+                    .filter(|p| p.seq == seq && p.path == path)
+                {
                     match result {
                         Ok(data) => {
                             player.frames = Some(data.frames);
@@ -1236,9 +1247,11 @@ impl Studio {
                             player.height = data.height;
                             player.fps = data.fps;
                             player.duration = data.duration;
-                            // 오디오는 임시 WAV 파일을 MCI로 재생한다.
+                            // 오디오는 재생 중일 때만 시작한다. 일시정지 상태면 재개할 때 연다.
                             if let Some(wav) = data.audio {
-                                player.audio = Audio::open(player.seq, &wav, player.start);
+                                if player.playing {
+                                    player.audio = Audio::open(player.seq, &wav, player.start);
+                                }
                                 player.audio_file = Some(wav);
                             }
                             if player.playing {
@@ -2108,6 +2121,13 @@ impl Studio {
             resume = player.frames.is_some();
             if let Some(audio) = &player.audio {
                 audio.resume();
+            } else if player.frames.is_some() {
+                // 일시정지 중 탐색했다면 그 위치부터 소리를 다시 연다.
+                let (seq, pos) = (player.seq, player.position());
+                let file = player.audio_file.as_ref().map(|f| f.to_path_buf());
+                if let Some(file) = file {
+                    player.audio = Audio::open(seq, &file, pos);
+                }
             }
         }
         if resume {
@@ -2142,7 +2162,7 @@ impl Studio {
             audio_file: None,
         });
         let send = self.events.clone();
-        thread::spawn(move || stream_video(path, info, start, send));
+        thread::spawn(move || stream_video(seq, path, info, start, send));
     }
     /// 프레임 간격마다 `tick`을 부르는 타이머를 시작한다.
     fn spawn_ticker(&mut self, seq: u64, cx: &mut Context<Self>) {
@@ -2264,7 +2284,12 @@ impl Studio {
         }
         let fraction = (f32::from(position.x - b.origin.x) / width).clamp(0., 1.);
         let time = fraction * player.duration;
-        let (path, info, playing) = (player.path.clone(), player.info(), player.playing);
+        // 끝까지 본 영상을 탐색하면 그 지점부터 다시 재생한다.
+        let (path, info, playing) = (
+            player.path.clone(),
+            player.info(),
+            player.playing || player.ended,
+        );
         self.start_stream(path, Some(info), time, playing);
         cx.notify()
     }
