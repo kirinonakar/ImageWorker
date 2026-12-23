@@ -27,6 +27,7 @@ const SOFT: u32 = 0x9eacbf;
 const ACCENT: u32 = 0x4da3ff;
 const GREEN: u32 = 0x2eb872;
 const FONT: &str = "Malgun Gothic";
+const ICON_FONT: &str = "Segoe UI Symbol";
 type Field = Entity<BlockEditor>;
 fn field(text: impl ToString, cx: &mut Context<Studio>) -> Field {
     cx.new(|cx| BlockEditor::new(text.to_string(), font(FONT), cx))
@@ -44,6 +45,20 @@ fn label(s: impl Into<SharedString>) -> Div {
         .child(s.into())
 }
 fn button(id: impl Into<ElementId>, text: impl Into<SharedString>, active: bool) -> Stateful<Div> {
+    button_style(id, active).child(text.into())
+}
+/// 폭이 정해진 버튼. 긴 텍스트는 말줄임표로 줄인다.
+fn fit_button(
+    id: impl Into<ElementId>,
+    text: impl Into<SharedString>,
+    active: bool,
+    width: f32,
+) -> Stateful<Div> {
+    button_style(id, active)
+        .w(px(width))
+        .child(div().min_w(px(0.)).truncate().child(text.into()))
+}
+fn button_style(id: impl Into<ElementId>, active: bool) -> Stateful<Div> {
     row()
         .id(id)
         .justify_center()
@@ -56,7 +71,6 @@ fn button(id: impl Into<ElementId>, text: impl Into<SharedString>, active: bool)
         .bg(rgb(if active { ACCENT } else { 0x293240 }))
         .text_color(rgb(if active { 0x0b1c30 } else { TEXT }))
         .hover(move |s| s.bg(rgb(if active { 0x86c1ff } else { 0x3b475a })))
-        .child(text.into())
 }
 /// 한 그룹으로 묶어 표시하는 분할 버튼의 조각. 바깥 그룹이 테두리와 모서리를 맡는다.
 fn segment(id: impl Into<ElementId>, text: impl Into<SharedString>, active: bool) -> Stateful<Div> {
@@ -3860,6 +3874,7 @@ impl Studio {
                         button("play", if playing { "⏸" } else { "▶" }, false)
                             .w(px(42.))
                             .px(px(0.))
+                            .font_family(ICON_FONT)
                             .on_click(cx.listener(|s, _, _, cx| {
                                 if let Some(path) = s.result.clone().filter(|_| s.video_result) {
                                     s.toggle_play(&path, cx);
@@ -4566,6 +4581,7 @@ impl Render for Studio {
                             .w(px(34.))
                             .px(px(0.))
                             .text_size(px(16.))
+                            .font_family(ICON_FONT)
                             .on_click(cx.listener(|s, _, _, cx| {
                                 s.settings_open ^= true;
                                 cx.notify()
@@ -4585,7 +4601,11 @@ impl Render for Studio {
         let toolbar = row()
             .flex_none()
             .child(
-                button("open", t("＋ 이미지 열기", "＋ Open image"), false)
+                button("open", "🗁", false)
+                    .w(px(34.))
+                    .px(px(0.))
+                    .text_size(px(16.))
+                    .font_family(ICON_FONT)
                     .on_click(cx.listener(|s, _, _, cx| s.open(false, cx))),
             )
             .when(self.input.is_some() || video_open, |r| {
@@ -4701,7 +4721,7 @@ impl Render for Studio {
                         .to_string()
                 };
                 r.child(
-                    button("upscale-model", model, false).on_click(cx.listener(
+                    fit_button("upscale-model", model, false, 100.).on_click(cx.listener(
                         |s, _, _, cx| {
                             s.page = Page::Upscalers;
                             s.search.update(cx, |field, cx| field.clear(cx));
