@@ -310,7 +310,7 @@ impl Model {
         if self.id != PIKA_FL {
             return None;
         }
-        let (w, h) = image::image_dimensions(path).ok()?;
+        let (w, h) = media::dimensions(path).ok()?;
         let scale = (0.6 * 1024.0 * 1024.0 / (w as f64 * h as f64)).sqrt();
         let snap = |x: u32| ((x as f64 * scale / 32.).round_ties_even() as u32).clamp(2, 128) * 32;
         Some((snap(w), snap(h)))

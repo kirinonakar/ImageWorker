@@ -13,7 +13,7 @@ An image and video generation app for Windows x64, built with Rust + GPUI. Infer
 3. Click a model name on the left to search for models. The last selected model is restored on the next launch. Switching models applies per-file saved settings, or family defaults if none exist. **Save Model Settings** and **Restore Defaults** apply only to the current model. Enter `auto` for the sampler or scheduler to let the engine choose. A seed of `-1` is random.
 4. Enter a prompt and press **Generate** or `Ctrl+Enter`. Enable **Enhance** to rewrite a short prompt into a scene caption using LLM text encoder (Qwen3.5 9B). In sequential generation, the seed increments by 1 per image. Outputs are saved to `output` next to the executable by default; change this with **Output Folder**. Click a thumbnail at the bottom to use it as the input for the next edit. For videos, use **Open Video** below the first frame to play them.
 5. Enter the image size in megapixels and pick an aspect ratio from the list. **Landscape** shows landscape ratios when on and portrait ratios when off (1:1 is always shown). Each ratio displays its shape and pixel size, with pixels rounded to a multiple of 32. Enter custom ratios directly, such as `16:9` or `2.35`.
-   - **Open Image** loads PNG, JPEG, or WebP, or drag a file onto the window.
+   - **Open Image** loads PNG, JPEG, WebP, or AVIF, or drag a file onto the window.
    - **Match Input Size** applies the closest supported resolution to the source image.
    - Edit the whole image, or drag a rectangle in the original view. For precise selection, use **Open Mask** with a grayscale image: white is replaced, black is preserved, and gray is blended proportionally.
    - Input and mask are fitted to the configured output size. To preserve original dimensions, match the output size to the input.
@@ -49,7 +49,7 @@ Both Pika presets use `p-h3-image_text_encoder_int8_convrot.safetensors` with it
 
 SDXL defaults to 832×1216, Euler Ancestral (`euler_a`), Normal (`normal`) and CLIP skip 2. Saved dimensions and presets take precedence. SD 1.5 uses 512×512. Most other image models use 1024×1024. SDXL, Z-Image, FLUX.1, and similar models use a base image and denoise strength. Dedicated inpaint models require a mask. Ideogram, MOSS, Qwen, FLUX.3, Krea, and MiniMax-H3 Image pass the input as a reference image; denoise strength is unused in that case, and drawing a rectangle adds an instruction to match its position, lighting, perspective, and texture. Strict region masking is applied during the final compositing step. Edit capability and required LoRAs differ by model.
 
-Video encoding requires FFmpeg on `PATH`. MP4 uses H.264 with AAC when available; animated WebP and AVIF are silent. MiniMax-H3 defaults to 864×480, 56 frames, 24 fps, and Wan to 832×480, 81 frames, 16 fps. The actual frame count may vary to match the lengths a model supports. For Wan, T2V runs without input and I2V opens a first frame; for MiniMax, FL2VA uses text or a first frame and REF2VA is for reference images.
+Video encoding requires FFmpeg on `PATH`. FFmpeg also decodes AVIF input images; PNG, JPEG, and WebP are read in-process. MP4 uses H.264 with AAC when available; animated WebP and AVIF are silent. MiniMax-H3 defaults to 864×480, 56 frames, 24 fps, and Wan to 832×480, 81 frames, 16 fps. The actual frame count may vary to match the lengths a model supports. For Wan, T2V runs without input and I2V opens a first frame; for MiniMax, FL2VA uses text or a first frame and REF2VA is for reference images.
 
 ## Memory and Speed
 

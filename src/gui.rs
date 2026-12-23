@@ -148,7 +148,7 @@ fn size_status(prefix: &str, path: &std::path::Path) -> String {
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
-    match image::image_dimensions(path) {
+    match media::dimensions(path) {
         Ok((w, h)) => format!("{prefix}{name}   ·   {w} × {h}"),
         Err(e) => format!("{prefix}{name}   ·   {e}"),
     }
@@ -304,6 +304,7 @@ enum Event {
     Loaded(Result<(Config, Catalog)>),
     Progress(String),
     Poster(PathBuf, image::RgbaImage),
+    Source(PathBuf, image::RgbaImage),
     Done(Result<(Value, bool)>, Option<PathBuf>, bool),
     Enhanced(Result<String>),
     Upscaled(Result<Value>, PathBuf, bool),
@@ -704,6 +705,8 @@ struct Studio {
     result_input: Option<PathBuf>,
     video_result: bool,
     poster: Option<Arc<RenderImage>>,
+    /// AVIF 입력은 gpui가 직접 디코딩하지 못해 FFmpeg로 만든 미리보기를 쓴다.
+    source_frame: Option<(PathBuf, Arc<RenderImage>)>,
     icon: Option<Arc<RenderImage>>,
     history: Vec<PathBuf>,
     source: bool,
@@ -908,6 +911,7 @@ impl Studio {
             result_input: None,
             video_result: false,
             poster: None,
+            source_frame: None,
             icon: app_icon(),
             history: vec![],
             source: false,
@@ -979,7 +983,10 @@ impl Studio {
         });
     }
     fn event(&mut self, event: Event, cx: &mut Context<Self>) {
-        if !matches!(event, Event::Poster(..) | Event::Cleared | Event::Status(..)) {
+        if !matches!(
+            event,
+            Event::Poster(..) | Event::Source(..) | Event::Cleared | Event::Status(..)
+        ) {
             self.error = false;
         }
         match event {
@@ -1021,6 +1028,17 @@ impl Studio {
                         pixel.0.swap(0, 2);
                     }
                     self.poster = Some(Arc::new(RenderImage::new(vec![image::Frame::new(image)])));
+                }
+            }
+            Event::Source(path, mut image) => {
+                if self.input.as_ref() == Some(&path) {
+                    for pixel in image.pixels_mut() {
+                        pixel.0.swap(0, 2);
+                    }
+                    self.source_frame = Some((
+                        path,
+                        Arc::new(RenderImage::new(vec![image::Frame::new(image)])),
+                    ));
                 }
             }
             Event::Loaded(Ok((cfg, cat))) => {
@@ -1605,8 +1623,8 @@ impl Studio {
             .result_input
             .clone()
             .context(t("원본 이미지가 없습니다", "No source image"))?;
-        let base = image::open(&result)?.into_rgb8();
-        let mut original = image::open(&input)?.into_rgb8();
+        let base = media::load_image(&result)?.into_rgb8();
+        let mut original = media::load_image(&input)?.into_rgb8();
         if original.dimensions() != base.dimensions() {
             original = image::imageops::resize(
                 &original,
@@ -1716,7 +1734,7 @@ impl Studio {
         };
         let (w, h) = match model_size {
             Some(size) => size,
-            None => match image::image_dimensions(&path) {
+            None => match media::dimensions(&path) {
                 Ok((w, h)) => {
                     let scale = (4096. / (w.max(h) as f32)).min(1.);
                     (snap32(w as f32 * scale), snap32(h as f32 * scale))
@@ -1758,6 +1776,17 @@ impl Studio {
         self.mask = None;
         self.start = None;
         self.brush = None;
+        if !self.input.as_ref().is_some_and(|p| media::is_avif(p)) {
+            self.source_frame = None;
+        } else if let Some(p) = self.input.clone() {
+            let send = self.events.clone();
+            thread::spawn(move || {
+                if let Ok(frame) = media::load_image(&p) {
+                    let thumb = frame.thumbnail(PREVIEW_MAX, PREVIEW_MAX).into_rgba8();
+                    let _ = send.send_blocking(Event::Source(p, thumb));
+                }
+            });
+        }
         self.reset_view();
     }
     fn pair(&self, a: (&str, &str), b: (&str, &str)) -> Div {
@@ -2832,7 +2861,7 @@ impl Studio {
     }
     /// 이미지 표시 영역. w×h 전체를 뷰포트로 쓰고 그 안에 배율을 적용한 이미지를 배치한다.
     fn viewer(&self, path: &PathBuf, w: f32, h: f32, cx: &mut Context<Self>) -> Stateful<Div> {
-        let ratio = image::image_dimensions(path)
+        let ratio = media::dimensions(path)
             .map(|(x, y)| x as f32 / y as f32)
             .unwrap_or(1.);
         let (pw, ph) = (w.min(h * ratio), h.min(w / ratio));
@@ -2854,6 +2883,12 @@ impl Studio {
             .as_ref()
             .filter(|_| !self.source && !self.video_result)
             .map(|b| b.frame.clone());
+        let display = brush.clone().or_else(|| {
+            self.source_frame
+                .as_ref()
+                .filter(|(p, _)| p == path)
+                .map(|(_, frame)| frame.clone())
+        });
         let mut surface = div()
             .id("surface")
             .absolute()
@@ -2861,7 +2896,7 @@ impl Studio {
             .top(px(h / 2. - center.1 * sh))
             .w(px(sw))
             .h(px(sh))
-            .child(match brush.clone() {
+            .child(match display {
                 Some(frame) => img(frame)
                     .size_full()
                     .object_fit(ObjectFit::Fill)
@@ -3176,7 +3211,7 @@ impl Studio {
             .map(|x| x.to_ascii_lowercase())
             .unwrap_or_default();
         ensure!(
-            matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp"),
+            matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "avif"),
             "{}",
             tr!("이미지 파일이 아닙니다 {}", "Not an image file {}", path.display())
         );
@@ -3594,7 +3629,13 @@ impl Render for Studio {
                     .border_1()
                     .border_color(rgb(BORDER))
                     .hover(|d| d.border_color(rgb(ACCENT)))
-                    .child(img(p.clone()).size_full().object_fit(ObjectFit::Cover))
+                    .child({
+                        let thumb = match self.source_frame.as_ref().filter(|(f, _)| f == p) {
+                            Some((_, frame)) => img(frame.clone()),
+                            None => img(p.clone()),
+                        };
+                        thumb.size_full().object_fit(ObjectFit::Cover)
+                    })
                     .on_click(cx.listener(move |s, _, _, cx| {
                         s.input(Some(path.clone()), cx);
                         cx.notify()
@@ -3806,7 +3847,7 @@ impl Render for Studio {
                     p.extension().and_then(|x| x.to_str()).is_some_and(|x| {
                         matches!(
                             x.to_ascii_lowercase().as_str(),
-                            "jpg" | "jpeg" | "png" | "webp"
+                            "jpg" | "jpeg" | "png" | "webp" | "avif"
                         )
                     })
                 }) {

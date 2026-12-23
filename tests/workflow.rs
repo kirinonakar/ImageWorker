@@ -159,6 +159,11 @@ fn encoder_round_trip() -> Result<()> {
         media::save_video(&file, ext, 64, 64, 8, &bytes, None)?;
         let poster = media::video_poster(&file)?;
         assert!(poster.width() > 0 && poster.width() == poster.height());
+        if ext == "avif" {
+            let still = media::load_image(&file)?;
+            assert_eq!((still.width(), still.height()), (64, 64));
+            assert_eq!(media::dimensions(&file)?, (64, 64));
+        }
         let data = fs::read(&file)?;
         if ext == "webp" {
             assert_eq!(data.windows(4).filter(|s| *s == b"ANMF").count(), 4)

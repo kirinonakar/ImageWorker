@@ -419,7 +419,7 @@ impl Engine {
     pub fn upscale(&mut self, j: &UpscaleJob) -> Result<serde_json::Value> {
         j.validate()?;
         fs::create_dir_all(j.output.parent().unwrap())?;
-        let image = image::open(&j.input)?.to_rgb8();
+        let image = media::load_image(&j.input)?.to_rgb8();
         let (pixels, scale) = self.upscale_image(&j.upscale, image, j.vram)?;
         let metadata = serde_json::json!({
             "width": pixels.width(),

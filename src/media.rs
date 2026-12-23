@@ -4,7 +4,7 @@ use std::{
     io::{BufWriter, Write},
     os::windows::process::CommandExt,
     process::{Command, Stdio},
-    sync::OnceLock,
+    sync::{Mutex, OnceLock},
 };
 pub struct Inputs {
     pub rgb: Option<RgbImage>,
@@ -63,7 +63,7 @@ impl Inputs {
         let (w, h) = (j.settings.width, j.settings.height);
         let rgb = if let Some(p) = &j.input {
             Some(
-                image::open(p)?
+                load_image(p)?
                     .resize_exact(w, h, FilterType::Lanczos3)
                     .into_rgb8(),
             )
@@ -72,7 +72,7 @@ impl Inputs {
         };
         let mask = if let Some(p) = &j.mask {
             Some(
-                image::open(p)?
+                load_image(p)?
                     .resize_exact(w, h, FilterType::Nearest)
                     .into_luma8(),
             )
@@ -471,6 +471,61 @@ pub fn flatten_image(inputs: &Inputs, pixels: image::DynamicImage) -> Result<ima
     }
     Ok(pixels)
 }
+/// True for AVIF paths, which the bundled `image` features cannot decode.
+pub fn is_avif(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("avif"))
+}
+/// Decodes the first frame with FFmpeg. Used for AVIF stills and video posters.
+fn ffmpeg_frame(path: &Path) -> Result<image::DynamicImage> {
+    let decoded = Command::new("ffmpeg")
+        .creation_flags(0x08000000)
+        .args(["-nostdin", "-v", "error", "-i"])
+        .arg(path)
+        .args([
+            "-map",
+            "0:v:0",
+            "-frames:v",
+            "1",
+            "-c:v",
+            "png",
+            "-f",
+            "image2pipe",
+            "pipe:1",
+        ])
+        .output()
+        .context("FFmpeg가 PATH에 필요합니다")?;
+    ensure!(
+        decoded.status.success(),
+        "FFmpeg {}",
+        String::from_utf8_lossy(&decoded.stderr).trim()
+    );
+    Ok(image::load_from_memory(&decoded.stdout)?)
+}
+/// Reads an input image. AVIF goes through FFmpeg; other formats use `image`.
+pub fn load_image(path: &Path) -> Result<image::DynamicImage> {
+    if is_avif(path) {
+        return ffmpeg_frame(path);
+    }
+    Ok(image::open(path)?)
+}
+/// Image dimensions without keeping pixels. AVIF needs a decode, so it is cached.
+pub fn dimensions(path: &Path) -> Result<(u32, u32)> {
+    if !is_avif(path) {
+        return Ok(image::image_dimensions(path)?);
+    }
+    static CACHE: OnceLock<Mutex<Vec<(PathBuf, (u32, u32))>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some((_, size)) = cache.lock().unwrap().iter().find(|(p, _)| p == path) {
+        return Ok(*size);
+    }
+    let frame = ffmpeg_frame(path)?;
+    let size = (frame.width(), frame.height());
+    let mut cache = cache.lock().unwrap();
+    cache.insert(0, (path.to_owned(), size));
+    cache.truncate(8);
+    Ok(size)
+}
 pub fn save_image(path: &Path, format: &str, pixels: impl Into<image::DynamicImage>) -> Result<()> {
     let pixels = pixels.into();
     let pixels = if format == "jpeg" && pixels.color().has_alpha() {
@@ -502,24 +557,7 @@ pub fn video_poster(path: &Path) -> Result<image::RgbaImage> {
     let frame = if path.extension().is_some_and(|ext| ext == "webp") {
         image::open(path)?
     } else {
-        let decoded = Command::new("ffmpeg")
-            .creation_flags(0x08000000)
-            .args(["-nostdin", "-v", "error", "-i"])
-            .arg(path)
-            .args([
-                "-map",
-                "0:v:0",
-                "-frames:v",
-                "1",
-                "-c:v",
-                "png",
-                "-f",
-                "image2pipe",
-                "pipe:1",
-            ])
-            .output()?;
-        ensure!(decoded.status.success(), "영상 미리보기 실패");
-        image::load_from_memory(&decoded.stdout)?
+        ffmpeg_frame(path)?
     };
     Ok(frame.thumbnail(1280, 720).into_rgba8())
 }
