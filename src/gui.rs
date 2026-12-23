@@ -4353,34 +4353,40 @@ impl Render for Studio {
             })
             .when(self.input.is_some() || self.result.is_some(), |r| {
                 // 원본/결과는 하나의 분할 버튼 그룹으로 묶어 보여 준다.
+                // 자식 배경은 둥근 테두리 밖으로 잘리지 않으므로 조각에 직접 안쪽 모서리를 준다.
+                let (has_src, has_result) = (self.input.is_some(), self.result.is_some());
                 let mut group = row()
                     .gap(px(0.))
                     .flex_none()
                     .rounded(px(7.))
-                    .overflow_hidden()
                     .border_1()
                     .border_color(rgb(BORDER));
-                if self.input.is_some() {
-                    group = group.child(
-                        segment("src", t("원본", "Source"), self.source).on_click(
-                            cx.listener(|s, _, _, cx| {
-                                s.source = true;
-                                cx.notify()
-                            }),
-                        ),
+                if has_src {
+                    let tab = segment("src", t("원본", "Source"), self.source).on_click(
+                        cx.listener(|s, _, _, cx| {
+                            s.source = true;
+                            cx.notify()
+                        }),
                     );
+                    group = group.child(if has_result {
+                        tab.rounded_l(px(6.))
+                    } else {
+                        tab.rounded(px(6.))
+                    });
                 }
-                if self.result.is_some() {
+                if has_result {
                     let tab = segment("result", t("결과", "Result"), !self.source).on_click(
                         cx.listener(|s, _, _, cx| {
                             s.source = false;
                             cx.notify()
                         }),
                     );
-                    group = group.child(if self.input.is_some() {
-                        tab.border_l_1().border_color(rgb(BORDER))
+                    group = group.child(if has_src {
+                        tab.border_l_1()
+                            .border_color(rgb(BORDER))
+                            .rounded_r(px(6.))
                     } else {
-                        tab
+                        tab.rounded(px(6.))
                     });
                 }
                 r.child(group)
