@@ -413,3 +413,49 @@ fn mcp_background_jobs_get_unique_output_paths() -> Result<()> {
     assert!(proc.wait()?.success());
     Ok(())
 }
+
+#[test]
+fn mcp_stays_up_when_model_folder_is_missing() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let missing = dir.path().join("missing_models");
+    let mut proc = Command::new(env!("CARGO_BIN_EXE_iw"))
+        .arg("mcp")
+        .arg("--root")
+        .arg(&missing)
+        .env("IMAGEWORKER_HOME", dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut input = proc.stdin.take().unwrap();
+    for req in [
+        json!({"id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
+        json!({"id":2,"method":"tools/list"}),
+        json!({"id":3,"method":"tools/call","params":{"name":"models"}}),
+        json!({"id":4,"method":"tools/call","params":{"name":"loras"}}),
+    ] {
+        let mut req = req;
+        req["jsonrpc"] = json!("2.0");
+        writeln!(input, "{req}")?
+    }
+    drop(input);
+    let out = proc.wait_with_output()?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lines = String::from_utf8(out.stdout)?
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(lines.len(), 4);
+    assert_eq!(lines[0]["result"]["serverInfo"]["name"], "imageworker");
+    assert!(lines[1]["result"]["tools"].is_array());
+    assert_eq!(lines[2]["result"]["isError"], true);
+    let error = lines[2]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(error.contains("Model folder not found"), "{error}");
+    assert!(error.contains("missing_models"), "{error}");
+    assert!(error.contains("--root"), "{error}");
+    assert_eq!(lines[3]["result"]["isError"], true);
+    Ok(())
+}

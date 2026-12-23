@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, VecDeque},
     io::{BufRead, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -142,12 +142,19 @@ fn main() -> Result<()> {
     if let Some(dir) = cli.output_dir {
         cfg.output = dir
     }
-    let cat = Catalog::scan(&cfg.root)?;
+    // MCP·배치는 잘못된 모델 폴더에서도 연결을 유지하고 요청 시점에 오류를 돌려준다.
+    let cat = Catalog::scan(&cfg.root);
     let mut session = Session::default();
     session.set_cuda(cfg.cuda.clone());
     match cli.cmd {
-        Cmd::Models => println!("{}", serde_json::to_string_pretty(&cat.models)?),
-        Cmd::Upscalers => println!("{}", json!(cat.upscalers.keys().collect::<Vec<_>>())),
+        Cmd::Models => {
+            let cat = cat?;
+            println!("{}", serde_json::to_string_pretty(&cat.models)?)
+        }
+        Cmd::Upscalers => {
+            let cat = cat?;
+            println!("{}", json!(cat.upscalers.keys().collect::<Vec<_>>()))
+        }
         Cmd::Upscale {
             input,
             model,
@@ -156,6 +163,7 @@ fn main() -> Result<()> {
             format,
             vram,
         } => {
+            let cat = cat?;
             let job = upscale_job(
                 &cat,
                 &cfg,
@@ -175,8 +183,14 @@ fn main() -> Result<()> {
                 })?
             );
         }
-        Cmd::Loras => println!("{}", json!(cat.loras.keys().collect::<Vec<_>>())),
-        Cmd::Defaults { model } => println!("{}", json!(cat.find(&model)?.defaults())),
+        Cmd::Loras => {
+            let cat = cat?;
+            println!("{}", json!(cat.loras.keys().collect::<Vec<_>>()))
+        }
+        Cmd::Defaults { model } => {
+            let cat = cat?;
+            println!("{}", json!(cat.find(&model)?.defaults()))
+        }
         Cmd::Generate {
             model,
             prompt,
@@ -207,6 +221,7 @@ fn main() -> Result<()> {
             upscale,
             upscale_scale,
         } => {
+            let cat = cat?;
             ensure!(
                 (1..=100).contains(&count) && (count == 1 || output.is_none()),
                 "count 1..100, explicit output requires count=1"
@@ -259,29 +274,37 @@ fn main() -> Result<()> {
             if !adapters.is_empty() {
                 settings.insert("loras".into(), json!(adapters));
             }
+            if let Some(seed) = seed {
+                settings.insert("seed".into(), json!(seed));
+            }
+            let first = Request {
+                model,
+                prompt,
+                negative,
+                input,
+                mask,
+                region,
+                output,
+                output_dir: None,
+                settings,
+            }
+            .job(&cat, &cfg)?;
             for i in 0..count {
-                if let Some(seed) = seed {
-                    settings.insert(
-                        "seed".into(),
-                        json!(if seed == -1 {
-                            -1
-                        } else {
-                            seed.checked_add(i as i64).context("seed overflow")?
-                        }),
-                    );
+                let mut j = first.clone();
+                if i > 0 {
+                    // GUI처럼 첫 작업에서 확정된 시드부터 1씩 올린다.
+                    j.settings.seed = first
+                        .settings
+                        .seed
+                        .checked_add(i as i64)
+                        .context("seed overflow")?;
+                    let dir = j.output.parent().map(Path::to_path_buf).unwrap_or_default();
+                    j.output = unique_path(dir.join(format!(
+                        "iw_{}.{}",
+                        file_stamp(),
+                        j.settings.format
+                    )));
                 }
-                let j = Request {
-                    model: model.clone(),
-                    prompt: prompt.clone(),
-                    negative: negative.clone(),
-                    input: input.clone(),
-                    mask: mask.clone(),
-                    region,
-                    output: output.clone(),
-                    output_dir: None,
-                    settings: settings.clone(),
-                }
-                .job(&cat, &cfg)?;
                 println!(
                     "{}",
                     session.run(&j, &AtomicBool::new(false), |s| {
@@ -293,6 +316,7 @@ fn main() -> Result<()> {
         }
         Cmd::Batch | Cmd::Mcp => {
             let mcp = matches!(cli.cmd, Cmd::Mcp);
+            let cat = cat.map_err(|e| format!("{e:#}\n{CATALOG_FIX}"));
             let shared = Arc::new(Shared::new());
             let (tx, rx) = mpsc::channel::<String>();
             let reader = shared.clone();
@@ -335,7 +359,7 @@ fn main() -> Result<()> {
                             session.clear();
                             return Ok(json!({"released":true}));
                         }
-                        let j = serde_json::from_str::<Request>(&line)?.job(&cat, &cfg)?;
+                        let j = serde_json::from_str::<Request>(&line)?.job(catalog(&cat)?, &cfg)?;
                         session.run(&j, &AtomicBool::new(false), |_| true)
                     })()
                     .unwrap_or_else(|e| json!({"error":format!("{e:#}")}));
@@ -752,7 +776,7 @@ fn tools() -> Value {
     props["hires_fix"] = json!({"type":"boolean"});
     props["loras"] = json!({"type":"array","items":{"type":"object","required":["name","weight"],"properties":{"name":{"type":"string"},"weight":{"type":"number"},"high":{"type":"boolean"}}}});
     json!({"tools":[
-    {"name":"models","description":"List model IDs, missing components, defaults and current settings","inputSchema":empty},
+    {"name":"models","description":"List model IDs, missing components, defaults and current settings. Returns the model folder error and how to fix it when the folder is invalid","inputSchema":empty},
     {"name":"loras","description":"List LoRA IDs relative to the shared models directory","inputSchema":empty},
     {"name":"upscalers","description":"List upscaler model IDs (ESRGAN, MoSR, Kandinsky ImageSR) relative to the shared models directory","inputSchema":empty},
     {"name":"release_memory","description":"Unload this session's GPU worker","inputSchema":empty},
@@ -770,9 +794,15 @@ fn tools() -> Value {
     }}}
     ]})
 }
+/// 잘못된 모델 폴더를 만났을 때 함께 안내할 수정 방법.
+const CATALOG_FIX: &str = "Fix: set the model folder in ImageWorker (Model Folder toolbar button) or pass --root <models folder> (MCP args example: [\"--root\", \"<models folder>\", \"mcp\"]).";
+/// Scanned catalog, or the model folder error with instructions to fix it.
+fn catalog(cat: &Result<Catalog, String>) -> Result<&Catalog> {
+    cat.as_ref().map_err(|e| anyhow::anyhow!("{e}"))
+}
 fn rpc(
     req: &Value,
-    cat: &Catalog,
+    cat: &Result<Catalog, String>,
     cfg: &Config,
     shared: &Arc<Shared>,
     gpu: &mpsc::Sender<GpuJob>,
@@ -800,19 +830,28 @@ fn rpc(
             let result = (|| -> Result<Option<Value>> {
                 let args = &req["params"]["arguments"];
                 match req["params"]["name"].as_str().unwrap_or("") {
-                    "models" => Ok(Some(Value::Array(
-                        cat.models
-                            .iter()
-                            .map(|m| {
-                                json!({
-                                    "id":m.id, "family":m.family, "missing":m.missing,
-                                    "defaults":m.defaults(), "settings":cfg.settings(m)
+                    "models" => {
+                        let cat = catalog(cat)?;
+                        Ok(Some(Value::Array(
+                            cat.models
+                                .iter()
+                                .map(|m| {
+                                    json!({
+                                        "id":m.id, "family":m.family, "missing":m.missing,
+                                        "defaults":m.defaults(), "settings":cfg.settings(m)
+                                    })
                                 })
-                            })
-                            .collect(),
-                    ))),
-                    "loras" => Ok(Some(json!(cat.loras.keys().collect::<Vec<_>>()))),
-                    "upscalers" => Ok(Some(json!(cat.upscalers.keys().collect::<Vec<_>>()))),
+                                .collect(),
+                        )))
+                    }
+                    "loras" => {
+                        let cat = catalog(cat)?;
+                        Ok(Some(json!(cat.loras.keys().collect::<Vec<_>>())))
+                    }
+                    "upscalers" => {
+                        let cat = catalog(cat)?;
+                        Ok(Some(json!(cat.upscalers.keys().collect::<Vec<_>>())))
+                    }
                     "job_status" => {
                         let job_id = args["job_id"].as_str().context("job_id is required")?;
                         Ok(Some(shared.status(job_id)?))
@@ -842,7 +881,7 @@ fn rpc(
                         }
                         let args: Args = serde_json::from_value(input)?;
                         let job = upscale_job(
-                            cat,
+                            catalog(cat)?,
                             cfg,
                             args.input,
                             &args.model,
@@ -861,7 +900,7 @@ fn rpc(
                         if let Some(map) = input.as_object_mut() {
                             map.remove("background");
                         }
-                        let job = serde_json::from_value::<Request>(input)?.job(cat, cfg)?;
+                        let job = serde_json::from_value::<Request>(input)?.job(catalog(cat)?, cfg)?;
                         shared.submit(gpu, Task::Generate(job), id, background, token, cancel)
                     }
                     _ => bail!("unknown tool"),
