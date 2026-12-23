@@ -25,6 +25,7 @@ const BORDER: u32 = 0x303847;
 const TEXT: u32 = 0xe9eef7;
 const SOFT: u32 = 0x9eacbf;
 const ACCENT: u32 = 0x4da3ff;
+const GREEN: u32 = 0x2eb872;
 const FONT: &str = "Malgun Gothic";
 static ENGLISH: AtomicBool = AtomicBool::new(false);
 fn english() -> bool {
@@ -3055,6 +3056,7 @@ impl Render for Studio {
             self.title_dark = apply_dark_titlebar();
         }
         let video = self.cat.models.get(self.current).is_some_and(Model::video);
+        let editing = !video && self.input.is_some();
         let pct = |v: f32| {
             if v.is_finite() {
                 format!("{v:.0}%")
@@ -3455,7 +3457,7 @@ impl Render for Studio {
                         } else {
                             t("이미지 생성", "Image generation")
                         })
-                        .text_color(rgb(ACCENT)),
+                        .text_color(rgb(if editing { GREEN } else { ACCENT })),
                     ),
             )
             .child(
@@ -3541,6 +3543,10 @@ impl Render for Studio {
                                 },
                                 true,
                             )
+                            .when(editing, |d| {
+                                d.bg(rgb(GREEN))
+                                    .hover(|s| s.bg(rgb(0x5fd19c)))
+                            })
                             .w_full()
                             .h_full()
                             .font_weight(FontWeight::BOLD)
