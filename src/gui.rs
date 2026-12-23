@@ -1178,7 +1178,7 @@ impl Studio {
             region: None,
             brush: None,
             brush_size: 0.05,
-            brush_opacity: 1.,
+            brush_opacity: 0.3,
             brush_size_track: Default::default(),
             brush_opacity_track: Default::default(),
             brush_slider: None,
