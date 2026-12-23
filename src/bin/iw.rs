@@ -3,6 +3,7 @@ use clap::{Parser, Subcommand};
 use imageworker::{session::Session, *};
 use serde_json::{Value, json};
 use std::{
+    collections::{HashMap, VecDeque},
     io::{BufRead, Write},
     path::PathBuf,
     sync::{
@@ -286,12 +287,38 @@ fn main() -> Result<()> {
         }
         Cmd::Batch | Cmd::Mcp => {
             let mcp = matches!(cli.cmd, Cmd::Mcp);
-            let shared = Arc::new(Rpc::new());
+            let shared = Arc::new(Shared::new());
             let (tx, rx) = mpsc::channel::<String>();
             let reader = shared.clone();
             thread::spawn(move || input(mcp, reader, tx));
-            for line in rx {
-                if !mcp {
+            if mcp {
+                let (gpu_tx, gpu_rx) = mpsc::channel::<GpuJob>();
+                let worker = shared.clone();
+                thread::spawn(move || gpu(session, gpu_rx, worker));
+                for line in rx {
+                    let req: Value = match serde_json::from_str(&line) {
+                        Ok(req) => req,
+                        Err(_) => {
+                            let error = json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}});
+                            if !shared.send(&error) {
+                                break;
+                            }
+                            continue;
+                        }
+                    };
+                    let Some(id) = req.get("id") else {
+                        continue;
+                    };
+                    let cancel = shared.register(id);
+                    if let Some(reply) = rpc(&req, &cat, &cfg, &shared, &gpu_tx, &cancel) {
+                        shared.unregister(id);
+                        if !shared.send(&reply) {
+                            break;
+                        }
+                    }
+                }
+            } else {
+                for line in rx {
                     let result = (|| -> Result<Value> {
                         if line == "clear" {
                             session.clear();
@@ -304,37 +331,6 @@ fn main() -> Result<()> {
                     if !shared.send(&result) {
                         break;
                     }
-                    continue;
-                }
-                let req: Value = match serde_json::from_str(&line) {
-                    Ok(req) => req,
-                    Err(_) => {
-                        let error = json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}});
-                        if !shared.send(&error) {
-                            break;
-                        }
-                        continue;
-                    }
-                };
-                let id = req.get("id").cloned();
-                let cancel = match &id {
-                    Some(id) => match shared.begin(id) {
-                        Some(cancel) => Some(cancel),
-                        // Cancelled while queued: MCP receivers do not reply.
-                        None => continue,
-                    },
-                    None => None,
-                };
-                let reply = rpc(&req, &cat, &cfg, &mut session, &shared, cancel.as_ref());
-                let cancelled = cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst));
-                if let Some(reply) = reply
-                    && !cancelled
-                    && !shared.send(&reply)
-                {
-                    break;
-                }
-                if let Some(id) = &id {
-                    shared.end(id);
                 }
             }
         }
@@ -342,78 +338,326 @@ fn main() -> Result<()> {
     }
     Ok(())
 }
-/// Shared stdio state: the input reader answers `ping` and records
-/// `notifications/cancelled` while the main loop is busy with a request.
-struct Rpc {
+/// Shared state: stdio writer, request cancellation flags and the job registry.
+struct Shared {
     out: Mutex<std::io::Stdout>,
-    state: Mutex<State>,
+    cancels: Mutex<Cancels>,
+    jobs: Mutex<Jobs>,
 }
 #[derive(Default)]
-struct State {
-    active: Option<Value>,
-    cancel: Option<Arc<AtomicBool>>,
-    cancelled: Vec<Value>,
+struct Cancels {
+    active: HashMap<String, Arc<AtomicBool>>,
+    pending: Vec<String>,
 }
-impl Rpc {
+#[derive(Default)]
+struct Jobs {
+    entries: HashMap<String, JobEntry>,
+    order: VecDeque<String>,
+    next: u64,
+}
+struct JobEntry {
+    status: &'static str,
+    stage: String,
+    done: i64,
+    total: i64,
+    result: Option<Value>,
+    error: Option<String>,
+    cancel: Arc<AtomicBool>,
+}
+/// One queued GPU task. `request` is the JSON-RPC id of a synchronous call;
+/// the GPU thread sends that reply when the task finishes.
+struct GpuJob {
+    id: String,
+    request: Option<Value>,
+    token: Option<Value>,
+    cancel: Arc<AtomicBool>,
+    task: Task,
+}
+enum Task {
+    Generate(Job),
+    Upscale(UpscaleJob),
+    Release,
+}
+impl Shared {
     fn new() -> Self {
         Self {
             out: Mutex::new(std::io::stdout()),
-            state: Mutex::default(),
+            cancels: Mutex::default(),
+            jobs: Mutex::default(),
         }
     }
     fn send(&self, value: &Value) -> bool {
         let mut out = self.out.lock().unwrap_or_else(|e| e.into_inner());
         writeln!(out, "{value}").is_ok() && out.flush().is_ok()
     }
-    /// Marks a request as active; returns None when it was cancelled while queued.
-    fn begin(&self, id: &Value) -> Option<Arc<AtomicBool>> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(index) = state.cancelled.iter().position(|x| x == id) {
-            state.cancelled.remove(index);
-            return None;
-        }
+    fn register(&self, id: &Value) -> Arc<AtomicBool> {
+        let key = id.to_string();
+        let mut cancels = self.cancels.lock().unwrap_or_else(|e| e.into_inner());
         let cancel = Arc::new(AtomicBool::new(false));
-        state.active = Some(id.clone());
-        state.cancel = Some(cancel.clone());
-        Some(cancel)
-    }
-    fn end(&self, id: &Value) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.active.as_ref() == Some(id) {
-            state.active = None;
-            state.cancel = None;
+        if let Some(index) = cancels.pending.iter().position(|x| *x == key) {
+            cancels.pending.remove(index);
+            cancel.store(true, Ordering::SeqCst);
         }
+        cancels.active.insert(key, cancel.clone());
+        cancel
+    }
+    fn unregister(&self, id: &Value) {
+        self.cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active
+            .remove(&id.to_string());
     }
     fn cancel(&self, id: &Value) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.active.as_ref() == Some(id) {
-            if let Some(cancel) = &state.cancel {
-                cancel.store(true, Ordering::SeqCst);
+        let key = id.to_string();
+        let mut cancels = self.cancels.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cancel) = cancels.active.get(&key) {
+            cancel.store(true, Ordering::SeqCst);
+        } else {
+            if cancels.pending.len() >= 64 {
+                cancels.pending.remove(0);
             }
-        } else if !state.cancelled.contains(id) {
-            state.cancelled.push(id.clone());
-            if state.cancelled.len() > 64 {
-                state.cancelled.remove(0);
+            cancels.pending.push(key);
+        }
+    }
+    /// Queues a GPU task. A background task answers immediately with a job id;
+    /// a synchronous task replies from the GPU thread when it finishes.
+    fn submit(
+        &self,
+        gpu: &mpsc::Sender<GpuJob>,
+        task: Task,
+        request: &Value,
+        background: bool,
+        token: Option<Value>,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<Option<Value>> {
+        let (job_cancel, reply, token) = if background {
+            (Arc::new(AtomicBool::new(false)), None, None)
+        } else {
+            (cancel.clone(), Some(request.clone()), token)
+        };
+        let id = {
+            let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            jobs.next += 1;
+            let id = format!("job{}", jobs.next);
+            jobs.order.push_back(id.clone());
+            jobs.entries.insert(
+                id.clone(),
+                JobEntry {
+                    status: "queued",
+                    stage: String::new(),
+                    done: 0,
+                    total: 0,
+                    result: None,
+                    error: None,
+                    cancel: job_cancel.clone(),
+                },
+            );
+            while jobs.order.len() > 128 {
+                let Some(old) = jobs.order.front().cloned() else {
+                    break;
+                };
+                let finished = jobs
+                    .entries
+                    .get(&old)
+                    .is_some_and(|e| e.status != "queued" && e.status != "running");
+                if !finished {
+                    break;
+                }
+                jobs.order.pop_front();
+                jobs.entries.remove(&old);
+            }
+            id
+        };
+        let job = GpuJob {
+            id: id.clone(),
+            request: reply,
+            token,
+            cancel: job_cancel,
+            task,
+        };
+        if gpu.send(job).is_err() {
+            if let Some(entry) = self
+                .jobs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entries
+                .get_mut(&id)
+            {
+                entry.status = "error";
+                entry.error = Some("GPU 작업 스레드가 종료되었습니다".into());
+            }
+            bail!("GPU 작업 스레드가 종료되었습니다");
+        }
+        Ok(background.then(|| json!({"job_id": id, "status": "queued"})))
+    }
+    fn status(&self, id: &str) -> Result<Value> {
+        let jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = jobs
+            .entries
+            .get(id)
+            .context(format!("작업을 찾을 수 없습니다 {id}"))?;
+        let mut value = json!({
+            "job_id": id,
+            "status": entry.status,
+            "stage": entry.stage,
+            "done": entry.done,
+            "total": entry.total,
+            "cancel_requested": entry.cancel.load(Ordering::SeqCst),
+        });
+        if let Some(result) = &entry.result {
+            if let Some(path) = result.get("path") {
+                value["path"] = path.clone();
+            }
+            value["result"] = result.clone();
+        }
+        if let Some(error) = &entry.error {
+            value["error"] = json!(error);
+        }
+        Ok(value)
+    }
+    fn cancel_job(&self, id: &str) -> Result<Value> {
+        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = jobs
+            .entries
+            .get_mut(id)
+            .context(format!("작업을 찾을 수 없습니다 {id}"))?;
+        if entry.status == "queued" || entry.status == "running" {
+            entry.cancel.store(true, Ordering::SeqCst);
+            if entry.status == "queued" {
+                entry.status = "cancelled";
+                entry.error = Some("취소됨".into());
+            }
+        }
+        Ok(json!({
+            "job_id": id,
+            "status": entry.status,
+            "cancel_requested": entry.cancel.load(Ordering::SeqCst),
+        }))
+    }
+    /// Worker progress callback: records progress for `job_status` and forwards
+    /// it as `notifications/progress`; returns false when the job is cancelled.
+    fn progress<'a>(
+        &'a self,
+        id: &'a str,
+        token: Option<&'a Value>,
+        cancel: &'a Arc<AtomicBool>,
+    ) -> impl FnMut(&str) -> bool + 'a {
+        let mut count = 0u64;
+        move |line| {
+            if cancel.load(Ordering::SeqCst) {
+                return false;
+            }
+            let mut words = line.split_whitespace();
+            let stage = words.next().unwrap_or_default();
+            let done = words.next().and_then(|w| w.parse::<i64>().ok()).unwrap_or(0);
+            let total = words.next().and_then(|w| w.parse::<i64>().ok()).unwrap_or(0);
+            if let Some(entry) = self
+                .jobs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entries
+                .get_mut(id)
+            {
+                entry.stage = stage.to_owned();
+                entry.done = done;
+                entry.total = total;
+            }
+            if let Some(token) = token {
+                count += 1;
+                let message = if total > 0 {
+                    format!("{stage} {done} / {total}")
+                } else {
+                    stage.to_owned()
+                };
+                self.send(&json!({
+                    "jsonrpc":"2.0",
+                    "method":"notifications/progress",
+                    "params":{"progressToken":token,"progress":count,"message":message}
+                }));
+            }
+            true
+        }
+    }
+    /// Runs one queued task on the owning GPU thread and stores its outcome.
+    fn execute(&self, session: &mut Session, job: GpuJob) {
+        if job.cancel.load(Ordering::SeqCst) {
+            self.complete(&job, Err(anyhow::anyhow!("취소됨")));
+            return;
+        }
+        if let Some(entry) = self
+            .jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .get_mut(&job.id)
+        {
+            entry.status = "running";
+        }
+        let result = match &job.task {
+            Task::Generate(task) => {
+                session.run(task, self.progress(&job.id, job.token.as_ref(), &job.cancel))
+            }
+            Task::Upscale(task) => {
+                session.upscale(task, self.progress(&job.id, job.token.as_ref(), &job.cancel))
+            }
+            Task::Release => {
+                session.clear();
+                Ok(json!({"released": true}))
+            }
+        };
+        self.complete(&job, result);
+    }
+    fn complete(&self, job: &GpuJob, result: Result<Value>) {
+        let cancelled = job.cancel.load(Ordering::SeqCst) && result.is_err();
+        let status = match &result {
+            Ok(_) => "done",
+            Err(_) if cancelled => "cancelled",
+            Err(_) => "error",
+        };
+        if let Some(entry) = self
+            .jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .get_mut(&job.id)
+        {
+            entry.status = status;
+            match &result {
+                Ok(value) => entry.result = Some(value.clone()),
+                Err(e) => entry.error = Some(format!("{e:#}")),
+            }
+        }
+        if let Some(request) = &job.request {
+            self.unregister(request);
+            if status != "cancelled" {
+                self.send(&reply_text(request, result));
             }
         }
     }
 }
+/// Dedicated GPU thread: owns the worker session and runs queued tasks in order.
+fn gpu(mut session: Session, rx: mpsc::Receiver<GpuJob>, shared: Arc<Shared>) {
+    while let Ok(job) = rx.recv() {
+        shared.execute(&mut session, job);
+    }
+}
 /// Reads stdin on its own thread so `ping` and cancellation stay responsive
-/// while the main loop waits for the GPU worker.
-fn input(mcp: bool, rpc: Arc<Rpc>, tx: mpsc::Sender<String>) {
+/// while the main loop dispatches GPU work.
+fn input(mcp: bool, shared: Arc<Shared>, tx: mpsc::Sender<String>) {
     for line in std::io::stdin().lock().lines() {
         let Ok(line) = line else { break };
         if mcp && let Ok(req) = serde_json::from_str::<Value>(&line) {
             match req["method"].as_str().unwrap_or("") {
                 "ping" => {
                     if let Some(id) = req.get("id") {
-                        rpc.send(&json!({"jsonrpc":"2.0","id":id,"result":{}}));
+                        shared.send(&json!({"jsonrpc":"2.0","id":id,"result":{}}));
                     }
                     continue;
                 }
                 "notifications/cancelled" => {
                     if let Some(id) = req["params"].get("requestId") {
-                        rpc.cancel(id);
+                        shared.cancel(id);
                     }
                     continue;
                 }
@@ -425,37 +669,13 @@ fn input(mcp: bool, rpc: Arc<Rpc>, tx: mpsc::Sender<String>) {
         }
     }
 }
-/// Forwards worker progress as `notifications/progress` and stops the job when
-/// the client cancels the active request.
-fn progress<'a>(
-    rpc: &'a Rpc,
-    token: Option<&'a Value>,
-    cancel: Option<&'a Arc<AtomicBool>>,
-) -> impl FnMut(&str) -> bool + 'a {
-    let mut count = 0u64;
-    move |line| {
-        if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
-            return false;
-        }
-        if let Some(token) = token {
-            count += 1;
-            let mut words = line.split_whitespace();
-            let stage = words.next().unwrap_or_default();
-            let done = words.next().unwrap_or_default();
-            let total = words.next().unwrap_or_default();
-            let message = if total.is_empty() || total == "0" {
-                stage.to_owned()
-            } else {
-                format!("{stage} {done} / {total}")
-            };
-            rpc.send(&json!({
-                "jsonrpc":"2.0",
-                "method":"notifications/progress",
-                "params":{"progressToken":token,"progress":count,"message":message}
-            }));
-        }
-        true
-    }
+fn reply_text(id: &Value, result: Result<Value>) -> Value {
+    let failed = result.is_err();
+    let text = match result {
+        Ok(value) => value.to_string(),
+        Err(e) => format!("{e:#}"),
+    };
+    json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":text}],"isError":failed}})
 }
 fn tools() -> Value {
     let empty = json!({"type":"object","properties":{},"additionalProperties":false});
@@ -479,11 +699,17 @@ fn tools() -> Value {
     {"name":"loras","description":"List LoRA IDs relative to the shared models directory","inputSchema":empty},
     {"name":"upscalers","description":"List upscaler model IDs (ESRGAN, MoSR, Kandinsky ImageSR) relative to the shared models directory","inputSchema":empty},
     {"name":"release_memory","description":"Unload this session's GPU worker","inputSchema":empty},
-    {"name":"upscale","description":"Upscale a local image with an upscaler model. scale 0 uses the model's native scale (RealESRGAN is 4x); Kandinsky ImageSR accepts 0 (2x), 1, 2 or 4. Returns output path and dimensions.","inputSchema":{"type":"object","required":["input","model"],"additionalProperties":false,"properties":{
-    "input":{"type":"string"},"model":{"type":"string"},"scale":{"type":"number"},"output":{"type":"string"},"output_dir":{"type":"string"},"format":{"type":"string"},"vram":{"type":"number"}
+    {"name":"job_status","description":"Progress and result of a queued or finished GPU job. Returns status (queued, running, done, error, cancelled), stage, done, total and, when finished, the result with its output path.","inputSchema":{"type":"object","required":["job_id"],"additionalProperties":false,"properties":{
+    "job_id":{"type":"string"}
     }}},
-    {"name":"generate","description":"Create or edit a local image or video. For editing supply input path. Mask white edits, black preserves. Region is [x,y,w,h] at output resolution. output is the destination file; output_dir is the destination folder for auto-named files. Image png/jpeg/webp, video mp4/webp/avif. Returns output path and seed.","inputSchema":{"type":"object","required":["model","prompt"],"additionalProperties":false,"properties":{
-    "model":{"type":"string"},"prompt":{"type":"string"},"negative":{"type":"string"},"input":{"type":"string"},"mask":{"type":"string"},"region":{"type":"array","items":{"type":"integer"},"minItems":4,"maxItems":4},"output":{"type":"string"},"output_dir":{"type":"string"},"settings":{"type":"object","properties":props,"additionalProperties":false}
+    {"name":"job_cancel","description":"Cancel a queued or running GPU job","inputSchema":{"type":"object","required":["job_id"],"additionalProperties":false,"properties":{
+    "job_id":{"type":"string"}
+    }}},
+    {"name":"upscale","description":"Upscale a local image with an upscaler model. scale 0 uses the model's native scale (RealESRGAN is 4x); Kandinsky ImageSR accepts 0 (2x), 1, 2 or 4. background true queues the job and returns a job_id immediately; poll job_status. Returns output path and dimensions.","inputSchema":{"type":"object","required":["input","model"],"additionalProperties":false,"properties":{
+    "input":{"type":"string"},"model":{"type":"string"},"scale":{"type":"number"},"output":{"type":"string"},"output_dir":{"type":"string"},"format":{"type":"string"},"vram":{"type":"number"},"background":{"type":"boolean"}
+    }}},
+    {"name":"generate","description":"Create or edit a local image or video. For editing supply input path. Mask white edits, black preserves. Region is [x,y,w,h] at output resolution. output is the destination file; output_dir is the destination folder for auto-named files. Image png/jpeg/webp, video mp4/webp/avif. background true queues the job and returns a job_id immediately; poll job_status for progress and the result path. Returns output path and seed.","inputSchema":{"type":"object","required":["model","prompt"],"additionalProperties":false,"properties":{
+    "model":{"type":"string"},"prompt":{"type":"string"},"negative":{"type":"string"},"input":{"type":"string"},"mask":{"type":"string"},"region":{"type":"array","items":{"type":"integer"},"minItems":4,"maxItems":4},"output":{"type":"string"},"output_dir":{"type":"string"},"background":{"type":"boolean"},"settings":{"type":"object","properties":props,"additionalProperties":false}
     }}}
     ]})
 }
@@ -491,9 +717,9 @@ fn rpc(
     req: &Value,
     cat: &Catalog,
     cfg: &Config,
-    session: &mut Session,
-    out: &Arc<Rpc>,
-    cancel: Option<&Arc<AtomicBool>>,
+    shared: &Arc<Shared>,
+    gpu: &mpsc::Sender<GpuJob>,
+    cancel: &Arc<AtomicBool>,
 ) -> Option<Value> {
     let id = req.get("id")?;
     let mut reply = json!({"jsonrpc":"2.0","id":id});
@@ -513,10 +739,11 @@ fn rpc(
         "ping" => json!({}),
         "tools/list" => tools(),
         "tools/call" => {
-            let token = req["params"]["_meta"].get("progressToken");
-            let result = (|| -> Result<Value> {
+            let token = req["params"]["_meta"].get("progressToken").cloned();
+            let result = (|| -> Result<Option<Value>> {
+                let args = &req["params"]["arguments"];
                 match req["params"]["name"].as_str().unwrap_or("") {
-                    "models" => Ok(Value::Array(
+                    "models" => Ok(Some(Value::Array(
                         cat.models
                             .iter()
                             .map(|m| {
@@ -526,11 +753,23 @@ fn rpc(
                                 })
                             })
                             .collect(),
-                    )),
-                    "loras" => Ok(json!(cat.loras.keys().collect::<Vec<_>>())),
-                    "upscalers" => Ok(json!(cat.upscalers.keys().collect::<Vec<_>>())),
+                    ))),
+                    "loras" => Ok(Some(json!(cat.loras.keys().collect::<Vec<_>>()))),
+                    "upscalers" => Ok(Some(json!(cat.upscalers.keys().collect::<Vec<_>>()))),
+                    "job_status" => {
+                        let job_id = args["job_id"].as_str().context("job_id가 필요합니다")?;
+                        Ok(Some(shared.status(job_id)?))
+                    }
+                    "job_cancel" => {
+                        let job_id = args["job_id"].as_str().context("job_id가 필요합니다")?;
+                        Ok(Some(shared.cancel_job(job_id)?))
+                    }
                     "upscale" => {
-                        let args = &req["params"]["arguments"];
+                        let background = args["background"].as_bool().unwrap_or(false);
+                        let mut input = args.clone();
+                        if let Some(map) = input.as_object_mut() {
+                            map.remove("background");
+                        }
                         #[derive(serde::Deserialize)]
                         #[serde(deny_unknown_fields)]
                         struct Args {
@@ -544,7 +783,7 @@ fn rpc(
                             #[serde(default)]
                             vram: f64,
                         }
-                        let args: Args = serde_json::from_value(args.clone())?;
+                        let args: Args = serde_json::from_value(input)?;
                         let job = upscale_job(
                             cat,
                             cfg,
@@ -556,26 +795,26 @@ fn rpc(
                             args.format,
                             args.vram,
                         )?;
-                        session.upscale(&job, progress(out, token, cancel))
+                        shared.submit(gpu, Task::Upscale(job), id, background, token, cancel)
                     }
-                    "release_memory" => {
-                        session.clear();
-                        Ok(json!({"released":true}))
-                    }
+                    "release_memory" => shared.submit(gpu, Task::Release, id, false, token, cancel),
                     "generate" => {
-                        let args = &req["params"]["arguments"];
-                        let job = serde_json::from_value::<Request>(args.clone())?.job(cat, cfg)?;
-                        session.run(&job, progress(out, token, cancel))
+                        let background = args["background"].as_bool().unwrap_or(false);
+                        let mut input = args.clone();
+                        if let Some(map) = input.as_object_mut() {
+                            map.remove("background");
+                        }
+                        let job = serde_json::from_value::<Request>(input)?.job(cat, cfg)?;
+                        shared.submit(gpu, Task::Generate(job), id, background, token, cancel)
                     }
                     _ => bail!("unknown tool"),
                 }
             })();
-            let failed = result.is_err();
-            let text = match result {
-                Ok(v) => v.to_string(),
-                Err(e) => format!("{e:#}"),
-            };
-            json!({"content":[{"type":"text","text":text}],"isError":failed})
+            return Some(match result {
+                Ok(Some(value)) => reply_text(id, Ok(value)),
+                Ok(None) => return None,
+                Err(e) => reply_text(id, Err(e)),
+            });
         }
         _ => {
             return Some(

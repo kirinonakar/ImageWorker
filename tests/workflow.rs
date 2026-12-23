@@ -3,7 +3,7 @@ use imageworker::*;
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::Write,
+    io::{BufRead, BufReader, Write},
     path::Path,
     process::{Command, Stdio},
 };
@@ -233,7 +233,16 @@ fn mcp_stdio() -> Result<()> {
     names.sort_unstable();
     assert_eq!(
         names,
-        ["generate", "loras", "models", "release_memory", "upscale", "upscalers"]
+        [
+            "generate",
+            "job_cancel",
+            "job_status",
+            "loras",
+            "models",
+            "release_memory",
+            "upscale",
+            "upscalers"
+        ]
     );
     assert_eq!(lines[2]["result"]["isError"], false);
     assert_eq!(lines[3]["result"]["isError"], true);
@@ -280,5 +289,66 @@ fn mcp_answers_ping_out_of_order_and_ignores_cancel_notice() -> Result<()> {
     assert_eq!(reply(1)["result"]["serverInfo"]["name"], "imageworker");
     assert_eq!(reply(2)["result"], json!({}));
     assert_eq!(reply(3)["result"]["isError"], false);
+    Ok(())
+}
+#[test]
+fn mcp_background_job_reports_status() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cat = catalog(dir.path())?;
+    let model = cat.find("/a.")?.id.clone();
+    let mut proc = Command::new(env!("CARGO_BIN_EXE_iw"))
+        .arg("mcp")
+        .arg("--root")
+        .arg(dir.path())
+        .env("IMAGEWORKER_HOME", dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut input = proc.stdin.take().unwrap();
+    let mut output = BufReader::new(proc.stdout.take().unwrap());
+    let mut call = |id: i64, method: &str, params: Value| -> Result<Value> {
+        let req = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+        writeln!(input, "{req}")?;
+        input.flush()?;
+        let mut line = String::new();
+        output.read_line(&mut line)?;
+        let reply: Value = serde_json::from_str(&line)?;
+        assert_eq!(reply["id"], json!(id), "{line}");
+        Ok(reply)
+    };
+    call(1, "initialize", json!({"protocolVersion":"2025-06-18"}))?;
+    let reply = call(
+        2,
+        "tools/call",
+        json!({"name":"generate","arguments":{"model":model,"prompt":"test","background":true}}),
+    )?;
+    assert_eq!(reply["result"]["isError"], false);
+    let content: Value =
+        serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap())?;
+    let job = content["job_id"].as_str().unwrap().to_string();
+    let mut status = String::new();
+    for i in 0..100 {
+        let reply = call(
+            10 + i,
+            "tools/call",
+            json!({"name":"job_status","arguments":{"job_id":job}}),
+        )?;
+        let content: Value =
+            serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap())?;
+        status = content["status"].as_str().unwrap().to_string();
+        if status != "queued" && status != "running" {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(matches!(status.as_str(), "done" | "error"), "{status}");
+    let reply = call(
+        200,
+        "tools/call",
+        json!({"name":"job_cancel","arguments":{"job_id":"missing"}}),
+    )?;
+    assert_eq!(reply["result"]["isError"], true);
+    drop(input);
+    assert!(proc.wait()?.success());
     Ok(())
 }
