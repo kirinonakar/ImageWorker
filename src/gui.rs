@@ -91,6 +91,21 @@ fn button(id: impl Into<ElementId>, text: impl Into<SharedString>, active: bool)
         .hover(move |s| s.bg(rgb(if active { 0x86c1ff } else { 0x3b475a })))
         .child(text.into())
 }
+/// 설정 하위 메뉴 항목. 왼쪽 정렬이고 호버 시 배경만 바뀐다.
+fn menu_item(id: impl Into<ElementId>, text: impl Into<SharedString>, active: bool) -> Stateful<Div> {
+    row()
+        .id(id)
+        .w_full()
+        .cursor_pointer()
+        .rounded(px(7.))
+        .px(px(10.))
+        .h(px(32.))
+        .text_size(px(13.))
+        .bg(rgb(if active { ACCENT } else { PANEL }))
+        .text_color(rgb(if active { 0x0b1c30 } else { TEXT }))
+        .hover(move |s| s.bg(rgb(if active { 0x86c1ff } else { 0x293240 })))
+        .child(text.into())
+}
 const RATIOS: [(&str, u32, u32); 12] = [
     ("1:1", 1, 1),
     ("5:4", 5, 4),
@@ -731,6 +746,7 @@ struct Studio {
     ratio_synced: String,
     title_dark: bool,
     mcp_open: bool,
+    settings_open: bool,
     about_open: bool,
     enhance: bool,
     /// 확장 후 바로 생성을 이어갈지 여부.
@@ -928,6 +944,7 @@ impl Studio {
             ratio_synced: String::new(),
             title_dark: false,
             mcp_open: false,
+            settings_open: false,
             about_open: false,
             enhance: false,
             enhance_generate: false,
@@ -2306,42 +2323,50 @@ impl Studio {
             "VRAM (GiB)  ·  negative = free space, 0 = auto",
         )))
             .child(
+                row().child(div().flex_1().child(self.fields["vram"].clone())),
+            )
+            .child(
                 row()
-                    .child(button("sage", "Sage 3 · FP4", self.settings.sage).on_click(
-                        cx.listener(|s, _, _, cx| {
-                            s.settings.sage ^= true;
-                            cx.notify()
-                        }),
-                    ))
+                    .child(
+                        button("sage", "Sage 3 · FP4", self.settings.sage)
+                            .flex_1()
+                            .px(px(4.))
+                            .text_size(px(12.))
+                            .whitespace_nowrap()
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.settings.sage ^= true;
+                                cx.notify()
+                            })),
+                    )
                     .child(
                         button(
                             "batched",
                             t("CFG 병렬", "Batched CFG"),
                             self.settings.batched_cfg,
                         )
-                        .on_click(
-                            cx.listener(|s, _, _, cx| {
-                                s.settings.batched_cfg ^= true;
-                                cx.notify()
-                            }),
-                        ),
-                    ),
-            )
-            .child(
-                row()
-                    .child(div().flex_1().child(self.fields["vram"].clone()))
+                        .flex_1()
+                        .px(px(4.))
+                        .text_size(px(12.))
+                        .whitespace_nowrap()
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.settings.batched_cfg ^= true;
+                            cx.notify()
+                        })),
+                    )
                     .child(
                         button(
                             "tile",
                             t("VAE 타일링", "VAE tiling"),
                             self.settings.tile,
                         )
-                        .on_click(cx.listener(
-                            |s, _, _, cx| {
-                                s.settings.tile ^= true;
-                                cx.notify()
-                            },
-                        )),
+                        .flex_1()
+                        .px(px(4.))
+                        .text_size(px(12.))
+                        .whitespace_nowrap()
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.settings.tile ^= true;
+                            cx.notify()
+                        })),
                     ),
             )
             .child(
@@ -2472,6 +2497,67 @@ impl Studio {
                     .font_family("Consolas")
                     .text_size(px(12.))
                     .child(config),
+            )
+    }
+    /// 상단 설정 아이콘의 하위 메뉴. 바깥을 클릭하면 닫힌다.
+    fn settings_menu(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        div()
+            .id("settings-backdrop")
+            .absolute()
+            .inset_0()
+            .size_full()
+            .occlude()
+            .on_click(cx.listener(|s, _, _, cx| {
+                s.settings_open = false;
+                cx.notify()
+            }))
+            .child(
+                column()
+                    .absolute()
+                    .top(px(64.))
+                    .right(px(20.))
+                    .w(px(208.))
+                    .gap(px(4.))
+                    .p(px(8.))
+                    .rounded(px(10.))
+                    .bg(rgb(PANEL))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .child(
+                        menu_item("menu-mcp", t("MCP 설정", "MCP Settings"), self.mcp_open)
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.settings_open = false;
+                                s.mcp_open = true;
+                                cx.notify()
+                            })),
+                    )
+                    .child(
+                        menu_item("menu-cuda", t("CUDA 경로", "CUDA path"), false).on_click(
+                            cx.listener(|s, _, _, cx| {
+                                s.settings_open = false;
+                                s.pick(Pick::Cuda, cx);
+                                cx.notify()
+                            }),
+                        ),
+                    )
+                    .child(
+                        menu_item("menu-root", t("모델 폴더", "Model folder"), false).on_click(
+                            cx.listener(|s, _, _, cx| {
+                                s.settings_open = false;
+                                s.pick(Pick::Root, cx);
+                                cx.notify()
+                            }),
+                        ),
+                    )
+                    .child(
+                        menu_item("menu-out", t("출력 폴더", "Output folder"), false).on_click(
+                            cx.listener(|s, _, _, cx| {
+                                s.settings_open = false;
+                                s.pick(Pick::Output, cx);
+                                cx.notify()
+                            }),
+                        ),
+                    ),
             )
     }
     fn about_overlay(&self, cx: &mut Context<Self>) -> Div {
@@ -3274,23 +3360,6 @@ impl Render for Studio {
             )
             .child(
                 row()
-                    .child(
-                        button("lang", t("EN", "KO"), false)
-                            .h(px(28.))
-                            .on_click(cx.listener(|s, _, _, cx| {
-                                let en = !english();
-                                ENGLISH.store(en, Ordering::Relaxed);
-                                s.cfg.lang = Some(if en { "en" } else { "ko" }.into());
-                                // Loaded 이전에 저장하면 기본 설정으로 덮어쓰므로 막는다.
-                                if !s.cat.models.is_empty()
-                                    && let Err(e) = s.cfg.save()
-                                {
-                                    s.fail(e)
-                                }
-                                cx.notify()
-                            })),
-                    )
-                    .child(div().w(px(1.)).h(px(22.)).bg(rgb(BORDER)))
                     .child(monitor)
                     .child(
                         label(if self.busy {
@@ -3325,25 +3394,31 @@ impl Render for Studio {
                             })),
                     )
                     .child(
-                        button("mcp", t("MCP 설정", "MCP Settings"), self.mcp_open).on_click(
-                            cx.listener(|s, _, _, cx| {
-                                s.mcp_open ^= true;
+                        button("lang", t("EN", "KO"), false)
+                            .h(px(28.))
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                let en = !english();
+                                ENGLISH.store(en, Ordering::Relaxed);
+                                s.cfg.lang = Some(if en { "en" } else { "ko" }.into());
+                                // Loaded 이전에 저장하면 기본 설정으로 덮어쓰므로 막는다.
+                                if !s.cat.models.is_empty()
+                                    && let Err(e) = s.cfg.save()
+                                {
+                                    s.fail(e)
+                                }
                                 cx.notify()
-                            }),
-                        ),
+                            })),
                     )
+                    .child(div().w(px(1.)).h(px(22.)).bg(rgb(BORDER)))
                     .child(
-                        button("cuda", t("CUDA 경로", "CUDA path"), false).on_click(
-                            cx.listener(|s, _, _, cx| s.pick(Pick::Cuda, cx)),
-                        ),
-                    )
-                    .child(button("root", t("모델 폴더", "Model folder"), false).on_click(
-                        cx.listener(|s, _, _, cx| s.pick(Pick::Root, cx)),
-                    ))
-                    .child(
-                        button("out-pick", t("출력 폴더", "Output folder"), false).on_click(
-                            cx.listener(|s, _, _, cx| s.pick(Pick::Output, cx)),
-                        ),
+                        button("settings", "⚙", self.settings_open)
+                            .w(px(34.))
+                            .px(px(0.))
+                            .text_size(px(16.))
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.settings_open ^= true;
+                                cx.notify()
+                            })),
                     )
                     .child(button("out", "↗", false).on_click(cx.listener(|s, _, _, _| {
                             let path = s.cfg.output_dir();
@@ -3707,6 +3782,11 @@ impl Render for Studio {
                         )
                     }),
             );
+        let settings = if self.settings_open {
+            Some(self.settings_menu(cx))
+        } else {
+            None
+        };
         let about = if self.about_open {
             Some(self.about_overlay(cx))
         } else {
@@ -3905,6 +3985,7 @@ impl Render for Studio {
                             ),
                     ),
             )
+            .when_some(settings, |d, overlay| d.child(overlay))
             .when_some(about, |d, overlay| d.child(overlay))
     }
 }
