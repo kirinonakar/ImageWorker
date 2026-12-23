@@ -4132,13 +4132,15 @@ impl Render for Studio {
             );
         let zoomable =
             (self.input.is_some() || self.result.is_some()) && (self.source || !self.video_result);
+        // 동영상 재생 화면도 닫기 버튼으로 닫을 수 있게 한다.
+        let video_open = !self.source && self.video_result && self.result.is_some();
         let toolbar = row()
             .flex_none()
             .child(
                 button("open", t("＋ 이미지 열기", "＋ Open image"), false)
                     .on_click(cx.listener(|s, _, _, cx| s.open(false, cx))),
             )
-            .when(self.input.is_some(), |r| {
+            .when(self.input.is_some() || video_open, |r| {
                 r.child(
                     button("close", t("닫기", "Close"), false).on_click(
                         cx.listener(|s, _, _, cx| {
@@ -4147,7 +4149,9 @@ impl Render for Studio {
                         }),
                     ),
                 )
-                .child(
+            })
+            .when(self.input.is_some(), |r| {
+                r.child(
                     button("src", t("원본", "Source"), self.source)
                         .on_click(cx.listener(|s, _, _, cx| {
                             s.source = true;
