@@ -4688,11 +4688,7 @@ impl Render for Studio {
                 )
             })
             .when(self.source && !video, |r| {
-                r.child(
-                    button("mask", t("마스크 열기", "Open mask"), self.mask.is_some())
-                        .on_click(cx.listener(|s, _, _, cx| s.open(true, cx))),
-                )
-                .when(self.region.is_some() || self.mask.is_some(), |r| {
+                r.when(self.region.is_some() || self.mask.is_some(), |r| {
                     r.child(
                         button(
                             "reset-mask",
