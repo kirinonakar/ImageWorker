@@ -352,3 +352,59 @@ fn mcp_background_job_reports_status() -> Result<()> {
     assert!(proc.wait()?.success());
     Ok(())
 }
+#[test]
+fn mcp_background_jobs_get_unique_output_paths() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cat = catalog(dir.path())?;
+    let model = cat.find("/a.")?.id.clone();
+    let file = dir.path().join("same.png");
+    let mut proc = Command::new(env!("CARGO_BIN_EXE_iw"))
+        .arg("mcp")
+        .arg("--root")
+        .arg(dir.path())
+        .env("IMAGEWORKER_HOME", dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut input = proc.stdin.take().unwrap();
+    let mut out = BufReader::new(proc.stdout.take().unwrap());
+    let mut call = |id: i64, method: &str, params: Value| -> Result<Value> {
+        let req = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+        writeln!(input, "{req}")?;
+        input.flush()?;
+        let mut line = String::new();
+        out.read_line(&mut line)?;
+        Ok(serde_json::from_str(&line)?)
+    };
+    call(1, "initialize", json!({"protocolVersion":"2025-06-18"}))?;
+    let mut jobs = Vec::new();
+    for id in [2, 3] {
+        let reply = call(
+            id,
+            "tools/call",
+            json!({"name":"generate","arguments":{
+                "model":model,"prompt":"test","background":true,"output":file
+            }}),
+        )?;
+        let content: Value =
+            serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap())?;
+        jobs.push(content["job_id"].as_str().unwrap().to_string());
+    }
+    let mut paths = Vec::new();
+    for (i, job) in jobs.iter().enumerate() {
+        let reply = call(
+            10 + i as i64,
+            "tools/call",
+            json!({"name":"job_status","arguments":{"job_id":job}}),
+        )?;
+        let content: Value =
+            serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap())?;
+        paths.push(content["output"].as_str().unwrap().to_string());
+    }
+    assert_ne!(paths[0], paths[1]);
+    assert!(paths[0].ends_with("same.png"), "{paths:?}");
+    assert!(paths[1].ends_with("same_01.png"), "{paths:?}");
+    drop(input);
+    assert!(proc.wait()?.success());
+    Ok(())
+}

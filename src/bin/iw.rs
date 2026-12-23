@@ -294,7 +294,7 @@ fn main() -> Result<()> {
             if mcp {
                 let (gpu_tx, gpu_rx) = mpsc::channel::<GpuJob>();
                 let worker = shared.clone();
-                thread::spawn(move || gpu(session, gpu_rx, worker));
+                let gpu_thread = thread::spawn(move || gpu(session, gpu_rx, worker));
                 for line in rx {
                     let req: Value = match serde_json::from_str(&line) {
                         Ok(req) => req,
@@ -317,6 +317,11 @@ fn main() -> Result<()> {
                         }
                     }
                 }
+                drop(gpu_tx);
+                // 클라이언트가 끊겼으므로 긴 백그라운드 작업은 취소하고,
+                // 대기 중인 동기 응답을 마저 보낸 뒤 종료한다.
+                shared.cancel_background();
+                let _ = gpu_thread.join();
             } else {
                 for line in rx {
                     let result = (|| -> Result<Value> {
@@ -363,6 +368,8 @@ struct JobEntry {
     result: Option<Value>,
     error: Option<String>,
     cancel: Arc<AtomicBool>,
+    output: Option<PathBuf>,
+    background: bool,
 }
 /// One queued GPU task. `request` is the JSON-RPC id of a synchronous call;
 /// the GPU thread sends that reply when the task finishes.
@@ -425,7 +432,7 @@ impl Shared {
     fn submit(
         &self,
         gpu: &mpsc::Sender<GpuJob>,
-        task: Task,
+        mut task: Task,
         request: &Value,
         background: bool,
         token: Option<Value>,
@@ -438,6 +445,24 @@ impl Shared {
         };
         let id = {
             let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            // 자동 파일명이 같은 초에 겹치지 않도록 대기·실행 중인 작업 경로를 피한다.
+            let taken: Vec<PathBuf> = jobs
+                .entries
+                .values()
+                .filter(|e| e.status == "queued" || e.status == "running")
+                .filter_map(|e| e.output.clone())
+                .collect();
+            let output = match &mut task {
+                Task::Generate(job) => {
+                    job.output = unique_path_avoiding(job.output.clone(), &taken);
+                    Some(job.output.clone())
+                }
+                Task::Upscale(job) => {
+                    job.output = unique_path_avoiding(job.output.clone(), &taken);
+                    Some(job.output.clone())
+                }
+                Task::Release => None,
+            };
             jobs.next += 1;
             let id = format!("job{}", jobs.next);
             jobs.order.push_back(id.clone());
@@ -451,6 +476,8 @@ impl Shared {
                     result: None,
                     error: None,
                     cancel: job_cancel.clone(),
+                    output,
+                    background,
                 },
             );
             while jobs.order.len() > 128 {
@@ -511,6 +538,9 @@ impl Shared {
             }
             value["result"] = result.clone();
         }
+        if let Some(output) = &entry.output {
+            value["output"] = json!(output);
+        }
         if let Some(error) = &entry.error {
             value["error"] = json!(error);
         }
@@ -534,6 +564,20 @@ impl Shared {
             "status": entry.status,
             "cancel_requested": entry.cancel.load(Ordering::SeqCst),
         }))
+    }
+    /// Cancels queued and running background jobs when the client disconnects.
+    fn cancel_background(&self) {
+        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        for entry in jobs.entries.values_mut() {
+            if !entry.background || (entry.status != "queued" && entry.status != "running") {
+                continue;
+            }
+            entry.cancel.store(true, Ordering::SeqCst);
+            if entry.status == "queued" {
+                entry.status = "cancelled";
+                entry.error = Some("취소됨".into());
+            }
+        }
     }
     /// Worker progress callback: records progress for `job_status` and forwards
     /// it as `notifications/progress`; returns false when the job is cancelled.
