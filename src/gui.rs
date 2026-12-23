@@ -8,7 +8,7 @@ use imageworker::{session::Session, *};
 use serde_json::{Value, json};
 use std::{
     cell::Cell,
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     path::PathBuf,
     rc::Rc,
     sync::{
@@ -308,8 +308,158 @@ enum Event {
     Done(Result<(Value, bool)>, Option<PathBuf>, bool),
     Enhanced(Result<String>),
     Upscaled(Result<Value>, PathBuf, bool),
+    /// 동영상 디코더 준비 결과. Ok면 프레임 수신자가 들어 있다.
+    Video(PathBuf, Result<VideoData>),
     Cleared,
     Status(sysmon::Status),
+}
+/// 앱 안 재생 시 프레임의 최대 변 길이.
+const PLAY_MAX: u32 = 720;
+/// 재생 컨트롤 줄과 경로 표시가 차지하는 높이.
+const PLAYER_CONTROLS: f32 = 70.;
+/// 영역을 넘지 않으면서 비율을 유지하는 영상 표시 크기.
+fn fit_video(image: &RenderImage, width: f32, height: f32) -> (f32, f32) {
+    let size = image.size(0);
+    let (iw, ih) = (size.width.0.max(1) as f32, size.height.0.max(1) as f32);
+    let ratio = iw / ih;
+    (width.min(height * ratio), height.min(width / ratio))
+}
+/// FFmpeg 디코더가 준비되면 GUI로 넘기는 값.
+struct VideoData {
+    width: u32,
+    height: u32,
+    fps: f32,
+    duration: f32,
+    frames: async_channel::Receiver<image::RgbaImage>,
+    /// WAV(PCM)로 뽑은 오디오 파일. 오디오가 없는 영상이면 None.
+    audio: Option<tempfile::TempPath>,
+}
+/// 앱 안에서 동영상을 재생하는 상태.
+struct Player {
+    path: PathBuf,
+    /// 재생 세션 번호. 타이머가 자기 세션인지 확인한다.
+    seq: u64,
+    /// 디코더가 준비되기 전에는 None.
+    frames: Option<async_channel::Receiver<image::RgbaImage>>,
+    frame: Option<Arc<RenderImage>>,
+    width: u32,
+    height: u32,
+    fps: f32,
+    duration: f32,
+    /// 탐색 위치(초)와 그 뒤로 받은 프레임 수.
+    start: f32,
+    index: u32,
+    playing: bool,
+    ended: bool,
+    audio: Option<Audio>,
+    audio_file: Option<tempfile::TempPath>,
+}
+impl Player {
+    fn info(&self) -> media::VideoInfo {
+        media::VideoInfo {
+            width: self.width,
+            height: self.height,
+            fps: self.fps,
+            duration: self.duration,
+        }
+    }
+    /// 현재 재생 위치(초).
+    fn position(&self) -> f32 {
+        let pos = self.start + self.index as f32 / self.fps.max(1.);
+        if self.duration > 0. {
+            pos.min(self.duration)
+        } else {
+            pos
+        }
+    }
+}
+/// MCI(waveaudio)로 WAV를 재생한다. 영상에 소리가 있을 때만 쓴다.
+struct Audio {
+    alias: String,
+}
+impl Audio {
+    /// 임시 WAV 파일을 열고 `from`초부터 재생한다. 실패하면 조용히 None.
+    fn open(id: u64, file: &std::path::Path, from: f32) -> Option<Self> {
+        let alias = format!("iw{id}");
+        mci(&format!(
+            "open \"{}\" type waveaudio alias {alias}",
+            file.display()
+        ))
+        .ok()?;
+        let audio = Self { alias };
+        audio.play(from);
+        Some(audio)
+    }
+    fn play(&self, from: f32) {
+        let _ = mci(&format!(
+            "play {} from {}",
+            self.alias,
+            (from.max(0.) * 1000.) as u32
+        ));
+    }
+    fn pause(&self) {
+        let _ = mci(&format!("pause {}", self.alias));
+    }
+    fn resume(&self) {
+        let _ = mci(&format!("resume {}", self.alias));
+    }
+}
+impl Drop for Audio {
+    fn drop(&mut self) {
+        let _ = mci(&format!("stop {}", self.alias));
+        let _ = mci(&format!("close {}", self.alias));
+    }
+}
+/// MCI 명령을 실행한다. 재생 장치가 없으면 오류 코드가 온다.
+fn mci(command: &str) -> Result<()> {
+    #[link(name = "winmm")]
+    unsafe extern "system" {
+        fn mciSendStringW(command: *const u16, ret: *mut u16, len: u32, callback: isize) -> u32;
+    }
+    let wide: Vec<u16> = command.encode_utf16().chain([0]).collect();
+    let code = unsafe { mciSendStringW(wide.as_ptr(), std::ptr::null_mut(), 0, 0) };
+    ensure!(code == 0, "MCI 오류 {code}");
+    Ok(())
+}
+/// FFmpeg로 영상을 디코딩해 GUI로 프레임을 보낸다. 수신자가 사라지면 멈춘다.
+fn stream_video(path: PathBuf, info: Option<media::VideoInfo>, start: f32, send: Sender<Event>) {
+    let info = match info.map_or_else(|| media::video_info(&path), Ok) {
+        Ok(info) => info,
+        Err(e) => {
+            let _ = send.send_blocking(Event::Video(path, Err(e)));
+            return;
+        }
+    };
+    let mut stream = match media::VideoStream::open(&path, &info, PLAY_MAX, start) {
+        Ok(stream) => stream,
+        Err(e) => {
+            let _ = send.send_blocking(Event::Video(path, Err(e)));
+            return;
+        }
+    };
+    let (tx, rx) = async_channel::bounded(6);
+    let data = VideoData {
+        width: info.width,
+        height: info.height,
+        fps: info.fps,
+        duration: info.duration,
+        frames: rx,
+        audio: media::video_audio(&path),
+    };
+    if send.send_blocking(Event::Video(path, Ok(data))).is_err() {
+        return;
+    }
+    let mut buf = vec![0u8; stream.width as usize * stream.height as usize * 3];
+    while stream.read_frame(&mut buf).unwrap_or(false) {
+        // GPUI가 그리는 BGRA 순서로 바꿔 보낸다.
+        let mut image = image::RgbaImage::new(stream.width, stream.height);
+        for (dst, src) in image.pixels_mut().zip(buf.chunks_exact(3)) {
+            dst.0 = [src[2], src[1], src[0], 255];
+        }
+        if tx.send_blocking(image).is_err() {
+            break;
+        }
+    }
 }
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
@@ -705,10 +855,23 @@ struct Studio {
     result_input: Option<PathBuf>,
     video_result: bool,
     poster: Option<Arc<RenderImage>>,
+    /// 동영상 재생 상태. 결과가 바뀌면 버린다.
+    player: Option<Player>,
+    /// 재생 세션 번호.
+    player_seq: u64,
+    /// 타이머 번호. 일시정지/재개가 겹쳐 타이머가 둘로 늘지 않게 한다.
+    tick_seq: u64,
+    /// 반복 재생 여부.
+    loop_play: bool,
+    /// 재생 막대 위치를 재는 데 쓴다.
+    seek_track: Rc<Cell<Bounds<Pixels>>>,
+    /// 동영상 히스토리 썸네일.
+    thumbs: HashMap<PathBuf, Arc<RenderImage>>,
     /// AVIF 입력은 gpui가 직접 디코딩하지 못해 FFmpeg로 만든 미리보기를 쓴다.
     source_frame: Option<(PathBuf, Arc<RenderImage>)>,
     icon: Option<Arc<RenderImage>>,
-    history: Vec<PathBuf>,
+    /// (경로, 동영상 여부)
+    history: Vec<(PathBuf, bool)>,
     source: bool,
     bounds: Rc<Cell<Bounds<Pixels>>>,
     start: Option<(f32, f32)>,
@@ -747,6 +910,11 @@ struct Studio {
     ratio_open: bool,
     mp_synced: String,
     ratio_synced: String,
+    /// 동영상 길이(초) 필드. 프레임·FPS와 서로 맞춘다.
+    duration: Field,
+    duration_synced: String,
+    frames_synced: String,
+    fps_synced: String,
     title_dark: bool,
     mcp_open: bool,
     settings_open: bool,
@@ -875,6 +1043,19 @@ impl Studio {
             }
         })
         .detach();
+        let duration = field("", cx);
+        cx.observe(&duration, |s, e, cx| {
+            let text = e.read(cx).text().trim().to_string();
+            if text == s.duration_synced || !s.is_video() {
+                return;
+            }
+            s.duration_synced = text.clone();
+            if let Some(frames) = s.frames_from_duration(&text, cx) {
+                s.set_frames(frames, cx);
+            }
+            cx.notify()
+        })
+        .detach();
         let monitor = events.clone();
         thread::spawn(move || {
             let mut sampler = sysmon::Monitor::new();
@@ -889,6 +1070,7 @@ impl Studio {
             search,
             mp,
             ratio,
+            duration,
             cfg,
             cat: Catalog::default(),
             current: 0,
@@ -911,6 +1093,12 @@ impl Studio {
             result_input: None,
             video_result: false,
             poster: None,
+            player: None,
+            player_seq: 0,
+            tick_seq: 0,
+            loop_play: false,
+            seek_track: Default::default(),
+            thumbs: HashMap::new(),
             source_frame: None,
             icon: app_icon(),
             history: vec![],
@@ -946,6 +1134,9 @@ impl Studio {
             ratio_open: false,
             mp_synced: String::new(),
             ratio_synced: String::new(),
+            duration_synced: String::new(),
+            frames_synced: String::new(),
+            fps_synced: String::new(),
             title_dark: false,
             mcp_open: false,
             settings_open: false,
@@ -1023,11 +1214,51 @@ impl Studio {
                 }
             }
             Event::Poster(path, mut image) => {
+                for pixel in image.pixels_mut() {
+                    pixel.0.swap(0, 2);
+                }
+                let frame = Arc::new(RenderImage::new(vec![image::Frame::new(image)]));
+                // 히스토리 썸네일로도 쓴다.
+                self.thumbs.insert(path.clone(), frame.clone());
                 if self.result.as_ref() == Some(&path) {
-                    for pixel in image.pixels_mut() {
-                        pixel.0.swap(0, 2);
+                    self.poster = Some(frame);
+                }
+            }
+            Event::Video(path, result) => {
+                let mut start = None;
+                let mut still = None;
+                let mut failed = None;
+                if let Some(player) = self.player.as_mut().filter(|p| p.path == path) {
+                    match result {
+                        Ok(data) => {
+                            player.frames = Some(data.frames);
+                            player.width = data.width;
+                            player.height = data.height;
+                            player.fps = data.fps;
+                            player.duration = data.duration;
+                            // 오디오는 임시 WAV 파일을 MCI로 재생한다.
+                            if let Some(wav) = data.audio {
+                                player.audio = Audio::open(player.seq, &wav, player.start);
+                                player.audio_file = Some(wav);
+                            }
+                            if player.playing {
+                                start = Some(player.seq);
+                            } else {
+                                still = Some(player.seq);
+                            }
+                        }
+                        Err(e) => failed = Some(e),
                     }
-                    self.poster = Some(Arc::new(RenderImage::new(vec![image::Frame::new(image)])));
+                }
+                if let Some(e) = failed {
+                    self.player = None;
+                    self.fail(e);
+                }
+                if let Some(seq) = start {
+                    self.spawn_ticker(seq, cx);
+                } else if let Some(seq) = still {
+                    // 일시정지 상태로 탐색했으면 그 위치의 프레임 한 장을 받아 온다.
+                    self.spawn_still(seq, cx);
                 }
             }
             Event::Source(path, mut image) => {
@@ -1131,19 +1362,20 @@ impl Studio {
                         self.result_input = input;
                         self.video_result = video;
                         self.poster = None;
+                        self.player = None;
                         self.source = false;
                         self.reset_view();
                         self.brush = None;
                         if video {
                             let send = self.events.clone();
+                            let target = path.clone();
                             thread::spawn(move || {
-                                if let Ok(frame) = media::video_poster(&path) {
-                                    let _ = send.send_blocking(Event::Poster(path, frame));
+                                if let Ok(frame) = media::video_poster(&target) {
+                                    let _ = send.send_blocking(Event::Poster(target, frame));
                                 }
                             });
-                        } else {
-                            self.remember(path)
                         }
+                        self.remember(path, video);
                     }
                     Err(e) => self.fail(e),
                 }
@@ -1178,10 +1410,11 @@ impl Studio {
                         }
                         self.video_result = false;
                         self.poster = None;
+                        self.player = None;
                         self.source = false;
                         self.reset_view();
                         self.brush = None;
-                        self.remember(path)
+                        self.remember(path, false)
                     }
                     Err(e) => self.fail(e),
                 }
@@ -1278,6 +1511,7 @@ impl Studio {
         if !self.cfg.upscale.is_empty() && self.cat.upscalers.contains_key(&self.cfg.upscale) {
             self.settings.upscale = self.cfg.upscale.clone();
         }
+        self.sync_video_fields(cx);
         self.apply_input_size(cx);
     }
     fn read(&self, cx: &App) -> Result<Settings> {
@@ -1295,6 +1529,95 @@ impl Studio {
             }
         }
         Ok(serde_json::from_value(v)?)
+    }
+    /// 현재 모델이 동영상인지.
+    fn is_video(&self) -> bool {
+        self.cat.models.get(self.current).is_some_and(Model::video)
+    }
+    /// 숫자 필드 값을 읽는다.
+    fn field_number(&self, k: &str, cx: &App) -> Option<f32> {
+        self.fields
+            .get(k)?
+            .read(cx)
+            .text()
+            .trim()
+            .parse::<f32>()
+            .ok()
+    }
+    /// 입력한 길이(초)를 현재 FPS 기준 프레임 수로 바꾼다.
+    fn frames_from_duration(&self, text: &str, cx: &App) -> Option<u32> {
+        let seconds = text.trim().parse::<f32>().ok()?;
+        let fps = self.field_number("fps", cx)?;
+        if !(seconds.is_finite() && seconds > 0. && fps.is_finite() && fps > 0.) {
+            return None;
+        }
+        Some(((seconds * fps).round() as i64).clamp(2, 481) as u32)
+    }
+    /// 프레임 필드를 바꾼다. 이 변경으로 길이가 되돌아 덮이지 않게 표시를 남긴다.
+    fn set_frames(&mut self, frames: u32, cx: &mut Context<Self>) {
+        let text = frames.to_string();
+        self.frames_synced = text.clone();
+        if let Some(f) = self.fields.get("frames")
+            && f.read(cx).text().trim() != text.as_str()
+        {
+            f.update(cx, |f, cx| f.set_text(text, cx));
+        }
+    }
+    /// 프레임·FPS 필드 값으로 길이(초) 필드를 갱신한다.
+    fn sync_duration(&mut self, cx: &mut Context<Self>) {
+        if !self.is_video() {
+            return;
+        }
+        let (Some(frames), Some(fps)) =
+            (self.field_number("frames", cx), self.field_number("fps", cx))
+        else {
+            return;
+        };
+        if !(frames.is_finite() && frames > 0. && fps.is_finite() && fps > 0.) {
+            return;
+        }
+        let text = fmt_num(frames / fps);
+        self.duration_synced = text.clone();
+        if self.duration.read(cx).text().trim() != text.as_str() {
+            self.duration.update(cx, |f, cx| f.set_text(text, cx));
+        }
+    }
+    /// 길이 필드를 현재 프레임·FPS에 맞추고, 세 필드의 변경을 서로 연결한다.
+    fn sync_video_fields(&mut self, cx: &mut Context<Self>) {
+        self.frames_synced = self.settings.frames.to_string();
+        self.fps_synced = self.settings.fps.to_string();
+        let seconds = if self.settings.fps > 0 && self.settings.frames > 0 {
+            fmt_num(self.settings.frames as f32 / self.settings.fps as f32)
+        } else {
+            String::new()
+        };
+        self.duration_synced = seconds.clone();
+        if self.duration.read(cx).text().trim() != seconds.as_str() {
+            self.duration.update(cx, |f, cx| f.set_text(seconds, cx));
+        }
+        for (key, frames_field) in [("frames", true), ("fps", false)] {
+            let Some(f) = self.fields.get(key).cloned() else {
+                continue;
+            };
+            cx.observe(&f, move |s, e, cx| {
+                if !s.is_video() {
+                    return;
+                }
+                let text = e.read(cx).text().trim().to_string();
+                let synced = if frames_field {
+                    &mut s.frames_synced
+                } else {
+                    &mut s.fps_synced
+                };
+                if text == *synced {
+                    return;
+                }
+                *synced = text;
+                s.sync_duration(cx);
+                cx.notify()
+            })
+            .detach();
+        }
     }
     fn run(&mut self, cx: &mut Context<Self>) -> Result<()> {
         ensure!(!self.busy, t("이미 생성 중입니다", "Already generating"));
@@ -1709,8 +2032,9 @@ impl Studio {
         self.result = Some(path.clone());
         self.video_result = false;
         self.poster = None;
+        self.player = None;
         self.source = false;
-        self.remember(path.clone());
+        self.remember(path.clone(), false);
         self.brush = Some(BrushState::new(view, original));
         self.status = t("브러시 결과를 저장했습니다", "Saved brushed result").into();
         Ok(())
@@ -1748,10 +2072,221 @@ impl Studio {
         self.set_size(w, h, cx);
     }
     /// 하단 썸네일 목록에 경로를 추가한다. 이미 있으면 맨 앞으로 옮긴다.
-    fn remember(&mut self, path: PathBuf) {
-        self.history.retain(|p| p != &path);
-        self.history.insert(0, path);
-        self.history.truncate(12)
+    fn remember(&mut self, path: PathBuf, video: bool) {
+        self.history.retain(|(p, _)| p != &path);
+        self.history.insert(0, (path, video));
+        self.history.truncate(12);
+        // 목록에서 밀려난 동영상 썸네일은 버린다.
+        self.thumbs
+            .retain(|p, _| self.history.iter().any(|(h, _)| h == p));
+    }
+    /// 동영상을 앱 안에서 재생한다. 이미 열린 영상이면 재생/일시정지를 전환한다.
+    fn toggle_play(&mut self, path: &PathBuf, cx: &mut Context<Self>) {
+        // 아직 열지 않았거나 끝까지 본 영상은 처음부터 다시 연다.
+        let restart = match self.player.as_ref().filter(|p| &p.path == path) {
+            Some(p) => p.ended,
+            None => true,
+        };
+        if restart {
+            self.start_stream(path.clone(), None, 0., true);
+            cx.notify();
+            return;
+        }
+        let Some(player) = self.player.as_mut() else {
+            return;
+        };
+        let seq = player.seq;
+        let mut resume = false;
+        if player.playing {
+            player.playing = false;
+            if let Some(audio) = &player.audio {
+                audio.pause();
+            }
+        } else {
+            player.playing = true;
+            // 디코더가 아직 준비 전이면 Event::Video에서 타이머를 시작한다.
+            resume = player.frames.is_some();
+            if let Some(audio) = &player.audio {
+                audio.resume();
+            }
+        }
+        if resume {
+            self.spawn_ticker(seq, cx);
+        }
+        cx.notify()
+    }
+    /// FFmpeg 디코더 스레드를 시작한다. `info`가 있으면 다시 탐색하지 않는다.
+    fn start_stream(
+        &mut self,
+        path: PathBuf,
+        info: Option<media::VideoInfo>,
+        start: f32,
+        playing: bool,
+    ) {
+        self.player_seq += 1;
+        let seq = self.player_seq;
+        self.player = Some(Player {
+            path: path.clone(),
+            seq,
+            frames: None,
+            frame: None,
+            width: info.map_or(0, |i| i.width),
+            height: info.map_or(0, |i| i.height),
+            fps: info.map_or(24., |i| i.fps),
+            duration: info.map_or(0., |i| i.duration),
+            start,
+            index: 0,
+            playing,
+            ended: false,
+            audio: None,
+            audio_file: None,
+        });
+        let send = self.events.clone();
+        thread::spawn(move || stream_video(path, info, start, send));
+    }
+    /// 프레임 간격마다 `tick`을 부르는 타이머를 시작한다.
+    fn spawn_ticker(&mut self, seq: u64, cx: &mut Context<Self>) {
+        let fps = self.player.as_ref().map_or(24., |p| p.fps).max(1.);
+        let interval = Duration::from_secs_f32(1. / fps);
+        // 새 타이머가 이전 타이머를 밀어낸다.
+        self.tick_seq += 1;
+        let tick = self.tick_seq;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(interval).await;
+                match this.update(cx, |s, cx| s.tick(seq, tick, cx)) {
+                    Ok(true) => {}
+                    _ => break,
+                }
+            }
+        })
+        .detach();
+    }
+    /// 타이머 한 번. 다음 프레임을 꺼내 화면에 올린다. 계속 재생할지 돌려준다.
+    fn tick(&mut self, seq: u64, tick: u64, cx: &mut Context<Self>) -> bool {
+        enum Next {
+            Continue,
+            Stop,
+            Loop(PathBuf, media::VideoInfo),
+        }
+        let next = {
+            let Some(player) = self
+                .player
+                .as_mut()
+                .filter(|p| p.seq == seq && p.playing && self.tick_seq == tick)
+            else {
+                return false;
+            };
+            let info = player.info();
+            match player.frames.as_ref().map(|f| f.try_recv()) {
+                Some(Ok(frame)) => {
+                    player.frame = Some(Arc::new(RenderImage::new(vec![image::Frame::new(
+                        frame,
+                    )])));
+                    player.index += 1;
+                    Next::Continue
+                }
+                Some(Err(async_channel::TryRecvError::Closed)) if self.loop_play => {
+                    Next::Loop(player.path.clone(), info)
+                }
+                Some(Err(async_channel::TryRecvError::Closed)) => {
+                    player.playing = false;
+                    player.ended = true;
+                    Next::Stop
+                }
+                // 아직 프레임이 없으면 이전 프레임을 유지한다.
+                _ => Next::Continue,
+            }
+        };
+        match next {
+            Next::Continue => {
+                cx.notify();
+                true
+            }
+            Next::Stop => {
+                if let Some(player) = &self.player
+                    && let Some(audio) = &player.audio
+                {
+                    audio.pause();
+                }
+                cx.notify();
+                false
+            }
+            Next::Loop(path, info) => {
+                // 반복 재생은 처음부터 디코더를 다시 연다.
+                self.start_stream(path, Some(info), 0., true);
+                false
+            }
+        }
+    }
+    /// 일시정지 상태에서 탐색했을 때 그 위치의 첫 프레임을 받아 온다.
+    fn spawn_still(&mut self, seq: u64, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            for _ in 0..40 {
+                cx.background_executor().timer(Duration::from_millis(25)).await;
+                let Ok(true) = this.update(cx, |s, cx| s.still(seq, cx)) else {
+                    break;
+                };
+            }
+        })
+        .detach();
+    }
+    /// 프레임을 한 장 받으면 true. 세션이 바뀌었으면 false.
+    fn still(&mut self, seq: u64, cx: &mut Context<Self>) -> bool {
+        let Some(player) = self.player.as_mut().filter(|p| p.seq == seq && !p.playing) else {
+            return false;
+        };
+        let Some(frames) = &player.frames else {
+            return true;
+        };
+        match frames.try_recv() {
+            Ok(frame) => {
+                player.frame = Some(Arc::new(RenderImage::new(vec![image::Frame::new(
+                    frame,
+                )])));
+                player.index += 1;
+                cx.notify();
+                false
+            }
+            Err(async_channel::TryRecvError::Closed) => false,
+            Err(_) => true,
+        }
+    }
+    /// 재생 막대를 누른 위치로 이동한다.
+    fn seek_at(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let b = self.seek_track.get();
+        let width = f32::from(b.size.width);
+        let Some(player) = self.player.as_ref() else {
+            return;
+        };
+        if width <= 0. || player.duration <= 0. {
+            return;
+        }
+        let fraction = (f32::from(position.x - b.origin.x) / width).clamp(0., 1.);
+        let time = fraction * player.duration;
+        let (path, info, playing) = (player.path.clone(), player.info(), player.playing);
+        self.start_stream(path, Some(info), time, playing);
+        cx.notify()
+    }
+    /// 히스토리에서 동영상을 골라 재생 화면으로 연다.
+    fn show_video(&mut self, path: PathBuf) {
+        self.result = Some(path.clone());
+        self.video_result = true;
+        self.source = false;
+        self.player = None;
+        self.poster = self.thumbs.get(&path).cloned();
+        self.brush = None;
+        self.reset_view();
+        if self.poster.is_none() {
+            // 썸네일이 아직 없으면 포스터를 새로 만든다.
+            let send = self.events.clone();
+            let target = path.clone();
+            thread::spawn(move || {
+                if let Ok(frame) = media::video_poster(&target) {
+                    let _ = send.send_blocking(Event::Poster(target, frame));
+                }
+            });
+        }
     }
     fn input(&mut self, path: Option<PathBuf>, _cx: &mut Context<Self>) {
         match &path {
@@ -1762,6 +2297,7 @@ impl Studio {
                 self.result_input = None;
                 self.video_result = false;
                 self.poster = None;
+                self.player = None;
                 self.status = self
                     .cat
                     .models
@@ -1799,6 +2335,15 @@ impl Studio {
                 .child(self.fields[k].clone())
         };
         row().child(item(a)).child(item(b))
+    }
+    /// 길이·프레임·FPS처럼 한 줄에 나란히 놓는 입력 칸.
+    fn video_cell(&self, title: &str, input: Field) -> Div {
+        column()
+            .gap(px(3.))
+            .flex_1()
+            .min_w_0()
+            .child(label(title.to_string()))
+            .child(input)
     }
     fn set_dims(&mut self, w: u32, h: u32, cx: &mut Context<Self>) {
         for (k, v) in [("width", w), ("height", h)] {
@@ -2292,7 +2837,18 @@ impl Studio {
                 ("strength", t("변경 강도", "Strength")),
             ))
             .when(video, |c| {
-                c.child(self.pair(("frames", t("프레임", "Frames")), ("fps", "FPS")))
+                c.child(
+                    row()
+                        .child(self.video_cell(
+                            t("길이 (초)", "Duration (s)"),
+                            self.duration.clone(),
+                        ))
+                        .child(self.video_cell(
+                            t("프레임", "Frames"),
+                            self.fields["frames"].clone(),
+                        ))
+                        .child(self.video_cell("FPS", self.fields["fps"].clone())),
+                )
             })
             .child(
                 row().justify_between().child(label(t("출력 형식", "Output format"))).children(
@@ -2739,28 +3295,6 @@ impl Studio {
                     ),
             );
         };
-        if !self.source && self.video_result {
-            let open_path = path.clone();
-            return panel
-                .when_some(self.poster.clone(), |d, p| {
-                    d.child(
-                        img(p)
-                            .w_full()
-                            .flex_1()
-                            .min_h_0()
-                            .object_fit(ObjectFit::Contain),
-                    )
-                })
-                .child(
-                    button("play", t("▶  동영상 열기", "▶  Open video"), false)
-                        .on_click(move |_, _, _| {
-                            let _ = std::process::Command::new("explorer.exe")
-                                .arg(&open_path)
-                                .spawn();
-                        }),
-                )
-                .child(label(path.display().to_string()).truncate());
-        }
         // 레이아웃이 확정된 미리보기 패널의 실제 크기를 쓴다. 측정 전에는 추정값으로 대체한다.
         let (w, h) = match self.area.get() {
             (w, h) if w > 0. && h > 0. => (w, h),
@@ -2774,6 +3308,9 @@ impl Studio {
                 )
             }
         };
+        if !self.source && self.video_result {
+            return panel.child(self.player_view(path, w, h, cx));
+        }
         // 브러시를 켜면 원본 화면에서도 오른쪽에 복원 마스크를 흑백으로 보여 준다.
         if self.brush.is_some() && !self.video_result {
             let width = (w - MASK_PANEL).max(120.);
@@ -2858,6 +3395,138 @@ impl Studio {
             .child(crop(true))
             .child(label(t("마스크만", "Mask only")))
             .child(crop(false))
+    }
+    /// 동영상 재생 화면. 프레임을 클릭하면 재생/일시정지한다.
+    /// 컨트롤 아래에 영상을 비율에 맞춰 맞추고, 영역을 넘지 않게 한다.
+    fn player_view(&self, path: &PathBuf, w: f32, h: f32, cx: &mut Context<Self>) -> Div {
+        let player = self.player.as_ref().filter(|p| &p.path == path);
+        let playing = player.is_some_and(|p| p.playing);
+        let duration = player.map_or(0., |p| p.duration);
+        let position = player.map_or(0., |p| p.position());
+        let frame = player.and_then(|p| p.frame.clone());
+        let fraction = if duration > 0. {
+            (position / duration).clamp(0., 1.)
+        } else {
+            0.
+        };
+        let track = self.seek_track.clone();
+        let image = frame.or_else(|| self.poster.clone());
+        let (pw, ph) = image
+            .as_ref()
+            .map(|image| fit_video(image, (w - 4.).max(60.), (h - PLAYER_CONTROLS).max(60.)))
+            .unwrap_or((0., 0.));
+        let area = div()
+            .id("video")
+            .relative()
+            .flex_1()
+            .w_full()
+            .min_h_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .overflow_hidden()
+            .cursor_pointer()
+            .on_click(cx.listener(|s, _, _, cx| {
+                if let Some(path) = s.result.clone().filter(|_| s.video_result) {
+                    s.toggle_play(&path, cx);
+                }
+            }))
+            .child(match image {
+                Some(image) => img(image)
+                    .w(px(pw))
+                    .h(px(ph))
+                    .object_fit(ObjectFit::Fill)
+                    .into_any_element(),
+                None => label(t("프레임을 불러오는 중…", "Loading frames…")).into_any_element(),
+            });
+        let seek = div()
+            .id("seek")
+            .relative()
+            .flex_1()
+            .h(px(24.))
+            .cursor_pointer()
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(px(10.))
+                    .h(px(4.))
+                    .rounded(px(2.))
+                    .bg(rgb(0x293240)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top(px(10.))
+                    .h(px(4.))
+                    .w(relative(fraction))
+                    .rounded(px(2.))
+                    .bg(rgb(ACCENT)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(relative(fraction))
+                    .top(px(5.))
+                    .ml(px(-6.))
+                    .size(px(12.))
+                    .rounded(px(6.))
+                    .bg(rgb(TEXT)),
+            )
+            .child(
+                canvas(move |b, _, _| track.set(b), |_, _, _, _| {})
+                    .absolute()
+                    .inset_0()
+                    .size_full(),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|s, e: &MouseDownEvent, _, cx| s.seek_at(e.position, cx)),
+            );
+        column()
+            .w_full()
+            .h_full()
+            .gap(px(8.))
+            .child(area)
+            .child(
+                row()
+                    .flex_none()
+                    .w_full()
+                    .child(
+                        button("play", if playing { "⏸" } else { "▶" }, false)
+                            .w(px(42.))
+                            .px(px(0.))
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                if let Some(path) = s.result.clone().filter(|_| s.video_result) {
+                                    s.toggle_play(&path, cx);
+                                }
+                            })),
+                    )
+                    .child(
+                        label(format!("{:.1} / {:.1} s", position, duration))
+                            .whitespace_nowrap(),
+                    )
+                    .child(seek)
+                    .child(
+                        button("loop", "↻", self.loop_play).on_click(cx.listener(
+                            |s, _, _, cx| {
+                                s.loop_play ^= true;
+                                cx.notify()
+                            },
+                        )),
+                    )
+                    .child(button("video-open", "↗", false).on_click({
+                        let open_path = path.clone();
+                        move |_, _, _| {
+                            let _ = std::process::Command::new("explorer.exe")
+                                .arg(&open_path)
+                                .spawn();
+                        }
+                    })),
+            )
+            .child(label(path.display().to_string()).truncate())
     }
     /// 이미지 표시 영역. w×h 전체를 뷰포트로 쓰고 그 안에 배율을 적용한 이미지를 배치한다.
     fn viewer(&self, path: &PathBuf, w: f32, h: f32, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -3221,7 +3890,7 @@ impl Studio {
             self.region = None;
             self.source = true;
         } else {
-            self.remember(path.clone());
+            self.remember(path.clone(), false);
             self.input(Some(path), cx);
         }
         Ok(())
@@ -3618,10 +4287,12 @@ impl Render for Studio {
         let history = row()
             .flex_none()
             .overflow_hidden()
-            .children(self.history.iter().enumerate().map(|(i, p)| {
+            .children(self.history.iter().enumerate().map(|(i, (p, video))| {
                 let path = p.clone();
+                let video = *video;
                 div()
                     .id(("history", i))
+                    .relative()
                     .size(px(46.))
                     .rounded(px(6.))
                     .cursor_pointer()
@@ -3630,14 +4301,38 @@ impl Render for Studio {
                     .border_color(rgb(BORDER))
                     .hover(|d| d.border_color(rgb(ACCENT)))
                     .child({
-                        let thumb = match self.source_frame.as_ref().filter(|(f, _)| f == p) {
-                            Some((_, frame)) => img(frame.clone()),
-                            None => img(p.clone()),
-                        };
-                        thumb.size_full().object_fit(ObjectFit::Cover)
+                        let style = |e: Img| e.size_full().object_fit(ObjectFit::Cover);
+                        match self.source_frame.as_ref().filter(|(f, _)| f == p) {
+                            Some((_, frame)) => style(img(frame.clone())).into_any_element(),
+                            None if video => match self.thumbs.get(p) {
+                                Some(frame) => style(img(frame.clone())).into_any_element(),
+                                None => row()
+                                    .justify_center()
+                                    .size_full()
+                                    .text_size(px(16.))
+                                    .child("▶")
+                                    .into_any_element(),
+                            },
+                            None => style(img(path.clone())).into_any_element(),
+                        }
+                    })
+                    .when(video, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .bottom(px(1.))
+                                .right(px(3.))
+                                .text_size(px(10.))
+                                .text_color(rgb(TEXT))
+                                .child("▶"),
+                        )
                     })
                     .on_click(cx.listener(move |s, _, _, cx| {
-                        s.input(Some(path.clone()), cx);
+                        if video {
+                            s.show_video(path.clone());
+                        } else {
+                            s.input(Some(path.clone()), cx);
+                        }
                         cx.notify()
                     }))
             }))
@@ -3851,7 +4546,7 @@ impl Render for Studio {
                         )
                     })
                 }) {
-                    s.remember(path.clone());
+                    s.remember(path.clone(), false);
                     s.input(Some(path.to_owned()), cx);
                     cx.notify()
                 }

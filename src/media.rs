@@ -1,9 +1,9 @@
 use crate::*;
 use image::{GrayImage, RgbImage, imageops::FilterType};
 use std::{
-    io::{BufWriter, Write},
+    io::{BufWriter, Read, Write},
     os::windows::process::CommandExt,
-    process::{Command, Stdio},
+    process::{Child, ChildStdout, Command, Stdio},
     sync::{Mutex, OnceLock},
 };
 pub struct Inputs {
@@ -561,6 +561,156 @@ pub fn video_poster(path: &Path) -> Result<image::RgbaImage> {
     };
     Ok(frame.thumbnail(1280, 720).into_rgba8())
 }
+/// 영상 스트림 정보. FFmpeg의 `-i` 출력에서 읽는다.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VideoInfo {
+    pub width: u32,
+    pub height: u32,
+    pub fps: f32,
+    pub duration: f32,
+}
+
+/// "832x480" 같은 크기 토큰을 읽는다. 코덱의 16진수(`0x31637661`)는 걸러 낸다.
+fn parse_size(token: &str) -> Option<(u32, u32)> {
+    let (w, h) = token.split_once('x')?;
+    let (w, h) = (w.parse::<u32>().ok()?, h.parse::<u32>().ok()?);
+    ((16..=16384).contains(&w) && (16..=16384).contains(&h)).then_some((w, h))
+}
+
+/// FFmpeg 출력에서 크기·프레임레이트·길이를 뽑는다.
+fn parse_video_info(text: &str) -> Option<VideoInfo> {
+    let line = text.lines().find(|l| l.contains("Video:"))?;
+    let (width, height) = line
+        .split_whitespace()
+        .map(|t| t.trim_matches(|c: char| !c.is_ascii_digit() && c != 'x'))
+        .find_map(parse_size)?;
+    // "24 fps"처럼 숫자 뒤에 단위가 붙는다.
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    let fps = tokens
+        .windows(2)
+        .find(|p| p[1].starts_with("fps") || p[1].starts_with("tbr"))
+        .and_then(|p| p[0].parse::<f32>().ok())
+        .unwrap_or(24.);
+    let duration = text
+        .lines()
+        .find_map(|l| {
+            let rest = l.trim().strip_prefix("Duration:")?.trim();
+            let mut parts = rest.split(',').next()?.trim().split(':');
+            let h: f32 = parts.next()?.parse().ok()?;
+            let m: f32 = parts.next()?.parse().ok()?;
+            let s: f32 = parts.next()?.parse().ok()?;
+            Some(h * 3600. + m * 60. + s)
+        })
+        .unwrap_or(0.);
+    Some(VideoInfo {
+        width,
+        height,
+        fps: fps.max(1.),
+        duration,
+    })
+}
+
+/// FFmpeg로 영상 크기·프레임레이트·길이를 읽는다. 디코딩은 하지 않는다.
+pub fn video_info(path: &Path) -> Result<VideoInfo> {
+    let out = Command::new("ffmpeg")
+        .creation_flags(0x08000000)
+        .args(["-hide_banner", "-i"])
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .context("FFmpeg가 PATH에 필요합니다")?;
+    parse_video_info(&String::from_utf8_lossy(&out.stderr)).context("영상 정보를 읽지 못했습니다")
+}
+
+/// 앱 안 재생용으로 영상 프레임을 RGB24로 스트리밍하는 FFmpeg 프로세스.
+pub struct VideoStream {
+    child: Child,
+    stdout: ChildStdout,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl VideoStream {
+    /// 가장 긴 변을 `max_side` 이하로 줄여 `start`초부터 디코딩한다.
+    pub fn open(path: &Path, info: &VideoInfo, max_side: u32, start: f32) -> Result<Self> {
+        let longest = info.width.max(info.height).max(1) as f32;
+        let scale = (max_side as f32 / longest).min(1.);
+        let width = ((info.width as f32 * scale).round() as u32).max(2) & !1;
+        let height = ((info.height as f32 * scale).round() as u32).max(2) & !1;
+        let mut cmd = Command::new("ffmpeg");
+        cmd.creation_flags(0x08000000)
+            .args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
+        if start > 0. {
+            cmd.args(["-ss", &format!("{start:.3}")]);
+        }
+        cmd.arg("-i").arg(path).args([
+            "-an",
+            "-vf",
+            &format!("scale={width}:{height}"),
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "pipe:1",
+        ]);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = cmd.spawn().context("FFmpeg가 PATH에 필요합니다")?;
+        let stdout = child.stdout.take().context("FFmpeg 출력이 없습니다")?;
+        Ok(Self {
+            child,
+            stdout,
+            width,
+            height,
+        })
+    }
+    /// 다음 프레임을 `buf`에 채운다. 스트림이 끝나면 false.
+    pub fn read_frame(&mut self, buf: &mut [u8]) -> Result<bool> {
+        let mut filled = 0;
+        while filled < buf.len() {
+            match self.stdout.read(&mut buf[filled..]) {
+                Ok(0) => return Ok(false),
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(true)
+    }
+}
+
+impl Drop for VideoStream {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// 재생용으로 오디오를 WAV(PCM) 임시 파일로 뽑는다. 오디오가 없는 영상이면 None.
+/// 파이프로 내보내면 RIFF/데이터 크기가 자리표시자로 남아 MCI가 재생하지 못한다.
+pub fn video_audio(path: &Path) -> Option<tempfile::TempPath> {
+    // 핸들을 닫고 경로만 남겨 FFmpeg가 그대로 덮어쓰게 한다.
+    let temp = tempfile::Builder::new()
+        .suffix(".wav")
+        .tempfile()
+        .ok()?
+        .into_temp_path();
+    let status = Command::new("ffmpeg")
+        .creation_flags(0x08000000)
+        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i"])
+        .arg(path)
+        .args(["-vn", "-c:a", "pcm_s16le", "-ar", "44100", "-ac", "2"])
+        .arg(&*temp)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .ok()?;
+    (status.success() && std::fs::metadata(&temp).is_ok_and(|m| m.len() > 44)).then_some(temp)
+}
 /// FFmpeg encodes every video format. Checked once before a render starts so a
 /// long generation does not fail only when the encoder spawns.
 pub fn ffmpeg_available() -> bool {
@@ -883,5 +1033,34 @@ mod region_tests {
         restore_fold_rect(&mut clipped, &cov, w, h, [6, 6, 5, 5], 0.5);
         assert!((clipped[(7 * w + 7) as usize] as i32 - 128).abs() <= 1);
         assert_eq!(clipped[(6 * w + 5) as usize], 0);
+    }
+}
+
+#[cfg(test)]
+mod video_tests {
+    use super::*;
+
+    #[test]
+    fn reads_size_fps_and_duration_from_ffmpeg_output() {
+        let text = "Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'coast.mp4':\n  Duration: 00:00:03.20, start: 0.000000, bitrate: 1234 kb/s\n  Stream #0:0[0x1](und): Video: h264 (High) (avc1 / 0x31637661), yuv420p(tv, bt709), 832x480 [SAR 1:1 DAR 26:15], 24 fps, 24 tbr, 12288 tbn\n";
+        let info = parse_video_info(text).unwrap();
+        assert_eq!((info.width, info.height), (832, 480));
+        assert_eq!(info.fps, 24.);
+        assert!((info.duration - 3.2).abs() < 0.001);
+    }
+
+    #[test]
+    fn falls_back_when_the_stream_has_no_rate_or_duration() {
+        let text =
+            "  Duration: N/A, bitrate: N/A\n  Stream #0:0: Video: webp, yuv420p, 512x512\n";
+        let info = parse_video_info(text).unwrap();
+        assert_eq!((info.width, info.height), (512, 512));
+        assert_eq!(info.fps, 24.);
+        assert_eq!(info.duration, 0.);
+    }
+
+    #[test]
+    fn rejects_output_without_a_video_stream() {
+        assert!(parse_video_info("Stream #0:0: Audio: aac, 44100 Hz, stereo").is_none());
     }
 }
