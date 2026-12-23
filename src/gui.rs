@@ -143,6 +143,13 @@ fn fmt_num(v: f32) -> String {
 fn mp_text(w: u32, h: u32) -> String {
     fmt_num(w as f32 * h as f32 / MEGAPIXEL)
 }
+/// "2", "2mp", "2 MP" 같은 리사이즈 크기 입력을 메가픽셀로 읽는다.
+fn parse_mp(text: &str) -> Option<f32> {
+    let text = text.trim().to_lowercase();
+    let text = text.strip_suffix("mp").unwrap_or(&text).trim();
+    let mp: f32 = text.parse().ok()?;
+    (mp.is_finite() && mp > 0.).then_some(mp)
+}
 fn size_status(prefix: &str, path: &std::path::Path) -> String {
     let name = path
         .file_name()
@@ -292,11 +299,26 @@ fn mcp_config() -> String {
     }))
     .unwrap_or_default()
 }
+/// 편집 툴바의 Lanczos 리사이즈 작업.
+#[derive(Clone, Debug)]
+struct ResizeJob {
+    input: PathBuf,
+    output: PathBuf,
+    format: String,
+    /// 목표 크기. 32의 배수로 맞춘다.
+    width: u32,
+    height: u32,
+    /// 리사이즈 대상이 현재 결과였는지.
+    from_result: bool,
+    /// 결과를 새 결과 이미지 대신 입력 이미지로 삼는다(동영상 입력).
+    replace_input: bool,
+}
 enum Command {
     Render(Vec<Job>),
     Enhance(TextJob),
     /// 업스케일 작업과, 업스케일 대상이 현재 결과였는지 여부.
     Upscale(UpscaleJob, bool),
+    Resize(ResizeJob),
     Cuda(PathBuf),
     Clear,
 }
@@ -308,6 +330,7 @@ enum Event {
     Done(Result<(Value, bool)>, Option<PathBuf>, bool),
     Enhanced(Result<String>),
     Upscaled(Result<Value>, PathBuf, bool),
+    Resized(Result<Value>, ResizeJob),
     /// 동영상 디코더 준비 결과. 세션 번호와, Ok면 프레임 수신자가 들어 있다.
     Video(u64, PathBuf, Result<VideoData>),
     Cleared,
@@ -910,6 +933,8 @@ struct Studio {
     error: bool,
     stats: sysmon::Status,
     mp: Field,
+    /// 편집 툴바 리사이즈 크기(MP) 입력.
+    resize_mp: Field,
     ratio: Field,
     aspect: (f32, f32),
     landscape: bool,
@@ -1000,6 +1025,23 @@ impl Studio {
                         });
                         let _ = send.send_blocking(Event::Upscaled(result, input, from_result));
                     }
+                    Command::Resize(job) => {
+                        let result = media::resize_image(
+                            &job.input,
+                            &job.output,
+                            &job.format,
+                            job.width,
+                            job.height,
+                        )
+                        .map(|()| {
+                            json!({
+                                "path": job.output,
+                                "width": job.width,
+                                "height": job.height,
+                            })
+                        });
+                        let _ = send.send_blocking(Event::Resized(result, job));
+                    }
                 }
             }
         });
@@ -1023,6 +1065,7 @@ impl Studio {
         let search = field("", cx);
         cx.observe(&search, |_, _, cx| cx.notify()).detach();
         let mp = field("1", cx);
+        let resize_mp = field("2", cx);
         let ratio = field("", cx);
         cx.observe(&mp, |s, e, cx| {
             let text = e.read(cx).text().trim().to_string();
@@ -1075,6 +1118,7 @@ impl Studio {
         let mut s = Self {
             search,
             mp,
+            resize_mp,
             ratio,
             duration,
             cfg,
@@ -1389,6 +1433,9 @@ impl Studio {
                             });
                         }
                         self.remember(path, video);
+                        if !video {
+                            self.sync_resize(cx);
+                        }
                     }
                     Err(e) => self.fail(e),
                 }
@@ -1427,7 +1474,48 @@ impl Studio {
                         self.source = false;
                         self.reset_view();
                         self.brush = None;
-                        self.remember(path, false)
+                        self.remember(path, false);
+                        self.sync_resize(cx);
+                    }
+                    Err(e) => self.fail(e),
+                }
+            }
+            Event::Resized(result, job) => {
+                self.busy = false;
+                self.progress = None;
+                self.started = None;
+                match result {
+                    Ok(v) => {
+                        let path = PathBuf::from(v["path"].as_str().unwrap_or_default());
+                        if job.replace_input {
+                            // 동영상 입력 이미지는 리사이즈한 파일을 새 입력으로 삼는다.
+                            self.input(Some(path.clone()), cx);
+                            self.status = size_status(
+                                t("리사이즈 완료   ·   ", "Resize done   ·   "),
+                                &path,
+                            );
+                            self.remember(path, false);
+                        } else {
+                            self.status = tr!(
+                                "리사이즈 완료   ·   {}×{}   ·   {}",
+                                "Resize done   ·   {}×{}   ·   {}",
+                                v["width"],
+                                v["height"],
+                                path.file_name().unwrap().to_string_lossy()
+                            );
+                            self.result = Some(path.clone());
+                            if !job.from_result {
+                                self.result_input = Some(job.input.clone());
+                            }
+                            self.video_result = false;
+                            self.poster = None;
+                            self.player = None;
+                            self.source = false;
+                            self.reset_view();
+                            self.brush = None;
+                            self.remember(path, false);
+                        }
+                        self.sync_resize(cx);
                     }
                     Err(e) => self.fail(e),
                 }
@@ -1818,6 +1906,78 @@ impl Studio {
         self.started = Some(Instant::now());
         self.progress = None;
         self.status = t("업스케일 준비 중…", "Preparing upscale…").into();
+        Ok(())
+    }
+    /// 현재 보고 있는 이미지 크기를 리사이즈 입력 칸에 채운다.
+    fn sync_resize(&mut self, cx: &mut Context<Self>) {
+        let path = if self.source {
+            self.input.clone()
+        } else {
+            self.result.clone().or_else(|| self.input.clone())
+        };
+        let Some(path) = path else {
+            return;
+        };
+        let Ok((w, h)) = media::dimensions(&path) else {
+            return;
+        };
+        let text = mp_text(w, h);
+        if self.resize_mp.read(cx).text().trim() != text.as_str() {
+            self.resize_mp.update(cx, |f, cx| f.set_text(text, cx));
+        }
+    }
+    /// 편집 툴바에서 현재 이미지를 입력한 MP 크기로 Lanczos 리사이즈한다.
+    fn resize(&mut self, cx: &mut Context<Self>) -> Result<()> {
+        ensure!(!self.busy, t("이미 작업 중입니다", "Already working"));
+        let video = self.cat.models.get(self.current).is_some_and(Model::video);
+        ensure!(
+            !video || self.source,
+            t(
+                "동영상은 입력 이미지만 리사이즈할 수 있습니다",
+                "Only the video input image can be resized"
+            )
+        );
+        let from_result = !self.source && self.result.is_some();
+        let source = if self.source {
+            self.input.clone()
+        } else {
+            self.result.clone().or_else(|| self.input.clone())
+        }
+        .context(t("리사이즈할 이미지가 없습니다", "No image to resize"))?;
+        let mp = parse_mp(&self.resize_mp.read(cx).text()).context(t(
+            "리사이즈 크기를 MP로 입력하세요 (예: 2)",
+            "Enter the resize size in MP (e.g. 2)",
+        ))?;
+        let (iw, ih) = media::dimensions(&source)?;
+        // 목표 크기는 32의 배수로 맞춘다.
+        let (width, height) = size_from(mp, iw as f32, ih as f32);
+        let format = if matches!(self.settings.format.as_str(), "png" | "jpeg" | "webp") {
+            self.settings.format.clone()
+        } else {
+            "png".into()
+        };
+        let output = unique_path(
+            self.cfg
+                .output_dir()
+                .join(format!("iw_{}-resize.{format}", file_stamp())),
+        );
+        let output = std::path::absolute(output)?;
+        std::fs::create_dir_all(output.parent().unwrap())?;
+        let job = ResizeJob {
+            input: source,
+            output,
+            format,
+            width,
+            height,
+            from_result,
+            replace_input: video,
+        };
+        self.commands.send(Command::Resize(job))?;
+        self.busy = true;
+        self.error = false;
+        self.started = Some(Instant::now());
+        self.progress = None;
+        self.status = t("리사이즈 중…", "Resizing…").into();
         Ok(())
     }
     /// 확대 배율과 중심을 표시 영역 안으로 맞춘다.
@@ -2313,7 +2473,7 @@ impl Studio {
             });
         }
     }
-    fn input(&mut self, path: Option<PathBuf>, _cx: &mut Context<Self>) {
+    fn input(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
         match &path {
             Some(p) => self.status = size_status("", p),
             None => {
@@ -2349,6 +2509,7 @@ impl Studio {
             });
         }
         self.reset_view();
+        self.sync_resize(cx);
     }
     fn pair(&self, a: (&str, &str), b: (&str, &str)) -> Div {
         let item = |(k, label_text): (&str, &str)| {
@@ -4194,7 +4355,7 @@ impl Render for Studio {
                     ),
                 )
             })
-            .when(self.input.is_some() && self.result.is_some() && !self.video_result, |r| {
+            .when(!video && self.input.is_some() && self.result.is_some() && !self.video_result, |r| {
                 r.child(
                     button("brush", t("브러시", "Brush"), self.brush.is_some()).on_click(
                         cx.listener(|s, _, _, cx| {
@@ -4278,6 +4439,23 @@ impl Render for Studio {
                         })),
                 )
             })
+            .when(
+                self.input.is_some() && (self.source || !self.video_result),
+                |r| {
+                    r.child(label("MP"))
+                        .child(div().w(px(56.)).child(self.resize_mp.clone()))
+                        .child(
+                            button("resize-run", t("리사이즈", "Resize"), false).on_click(
+                                cx.listener(|s, _, _, cx| {
+                                    if let Err(e) = s.resize(cx) {
+                                        s.fail(e)
+                                    }
+                                    cx.notify()
+                                }),
+                            ),
+                        )
+                },
+            )
             .when(zoomable, |r| {
                 r.child(div().flex_1()).child(self.zoom_controls(cx))
             });

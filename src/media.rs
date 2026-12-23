@@ -547,6 +547,17 @@ pub fn save_image(path: &Path, format: &str, pixels: impl Into<image::DynamicIma
     tmp.persist_noclobber(path)?;
     Ok(())
 }
+/// Lanczos로 목표 크기에 맞춰 리사이즈해 새 파일로 저장한다.
+pub fn resize_image(
+    input: &Path,
+    output: &Path,
+    format: &str,
+    width: u32,
+    height: u32,
+) -> Result<()> {
+    let pixels = load_image(input)?.resize_exact(width, height, FilterType::Lanczos3);
+    save_image(output, format, pixels)
+}
 pub struct Sound<'a> {
     pub rate: u32,
     pub channels: usize,
