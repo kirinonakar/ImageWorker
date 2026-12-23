@@ -58,7 +58,7 @@ description: Use the ImageWorker iw.exe CLI to list models and run image generat
 - `upscalers` lists `upscale_models`, `upscalers`, `esrgan` (ESRGAN/RRDBNet, MoSR) plus Kandinsky ImageSR in `diffusion_models`; unsupported architectures (DAT, SwinIR, HAT …) are omitted and fail if passed directly.
 - `--upscale`/`--upscale-scale` are image-only and run after the mask/region blend.
 - `iw.exe upscale`: `-i/--input`, `-m/--model` (upscaler ID), `--scale`, `-o/--output`, `--format`, `--vram`. RealESRGAN is fixed 4×: `2` = one 4× pass + Lanczos resize, `0` = native scale.
-- Kandinsky ImageSR needs `ae.safetensors` (FLUX VAE) in `vae`; allowed scales 0 (2×), 1, 2, 4.
+- Kandinsky ImageSR allowed scales 0 (2×), 1, 2, 4.
 
 ### Output rules
 
