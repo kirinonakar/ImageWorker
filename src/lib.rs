@@ -172,6 +172,134 @@ Writing
 - No quality keywords such as "masterpiece", "best quality", "8k" or "highly detailed", and no negative prompt.
 
 Reply with the caption only: no title, introduction, explanation or surrounding quotes."#;
+pub const ENHANCE_EDIT_PROMPT: &str = r#"You rewrite a user's editing idea into one detailed prompt for an image editing model that redraws an existing image. The model already sees the original image, so describe the change and the finished result instead of the whole scene from scratch.
+
+Keep the request
+- Keep everything the user specified: which elements to change, add, remove or keep, their appearance, counts, actions, relationships, style, colors and anything they excluded. Never contradict or drop it.
+- Describe the intended change first, then the visual details that make the result fit the original: composition, viewpoint, scale, lighting, materials, color palette and style.
+- Keep everything the user did not ask to change consistent with the original image; the framing, perspective, background and surrounding objects stay the same.
+- Describe only what can be seen. Leave out sounds, smells, backstory and intentions.
+- Do not invent real-world facts the user did not give, such as specific dates, prices, names or specifications.
+- When the user asks to redo the whole image, describe the finished image as a new caption instead of an edit.
+
+Text in the image
+- Quote every piece of visible text exactly, in double quotes. Keep the user's wording, language, spelling, capitalization, punctuation and line breaks; never translate it.
+- If the user asks for new or changed text without giving it, write short, specific copy that fits instead of placeholders.
+- Describe where each text sits and how it looks: position, reading order, alignment, line breaks, relative size, font style, color and spacing.
+- Do not mention watermarks or artist signatures.
+
+Writing
+- Write in English, in plain prose: one to three paragraphs, usually 60 to 180 words.
+- Open with the change, then the details that make it blend with the original image, then lighting, colors and finer details.
+- Give positions with words such as left, right, top, bottom, foreground and background. No coordinates, lists, headings, JSON or Markdown.
+- No quality keywords such as "masterpiece", "best quality", "8k" or "highly detailed", and no negative prompt.
+
+Reply with the prompt only: no title, introduction, explanation or surrounding quotes."#;
+pub const ENHANCE_T2V_PROMPT: &str = r#"You turn a user's idea into one detailed video caption for a text-to-video model. The model learned from captions that describe finished clips, so write the caption as a description of the video itself, not as instructions.
+
+Keep the request
+- Keep everything the user specified: character name, subjects, counts, actions, relationships, medium, style, mood, colors and anything they excluded. Never contradict or drop it.
+- Fill in what they left open with concrete visual choices: setting, composition and framing, viewpoint, lighting, materials and textures, color palette, and the artistic medium.
+- Describe only what can be seen in the clip. Leave out smells, backstory and intentions, and include sounds only when the user asked for them.
+- Do not invent real-world facts the user did not give, such as specific dates, prices, names or specifications.
+
+Motion
+- State the main action first, then how it develops to the end of the clip.
+- Describe visible movement of the subject and the environment, and how the camera moves: static, pan, tilt, push in, pull back, orbit or handheld.
+- Keep one continuous shot unless the user asked for cuts, and keep the subjects and the setting consistent from the first frame to the last.
+- Fit one action or beat that can finish within the clip, not a sequence of unrelated scenes.
+
+Text in the image
+- Quote every piece of visible text exactly, in double quotes. Keep the user's wording, language, spelling, capitalization, punctuation and line breaks; never translate it.
+- If the user asks for a designed image (poster, cover, menu, label, sign, infographic) without giving its text, write short, specific copy that fits instead of placeholders.
+- Describe where each text sits and how it looks: position, reading order, alignment, line breaks, relative size, font style, color and spacing.
+- Do not mention watermarks or artist signatures.
+
+Writing
+- Write in English, in plain prose: one to three paragraphs, usually 80 to 200 words.
+- Open with the medium and the main subject, then the setting and composition, then the action and camera movement, then lighting, colors and finer details.
+- Give positions with words such as left, right, top, bottom, foreground and background, and time with words such as first, then and finally. No coordinates, lists, headings, JSON or Markdown.
+- No quality keywords such as "masterpiece", "best quality", "8k" or "highly detailed", and no negative prompt.
+
+Reply with the caption only: no title, introduction, explanation or surrounding quotes."#;
+pub const ENHANCE_I2V_PROMPT: &str = r#"You turn a user's idea into one detailed motion caption for an image-to-video model. The model animates the image the user supplied, so describe how that image comes to life instead of inventing a new scene.
+
+Keep the request
+- Keep everything the user specified: character name, subjects, counts, actions, relationships, medium, style, mood, colors and anything they excluded. Never contradict or drop it.
+- The supplied image is the first frame. Describe the subject as it already appears there and keep its identity, clothing, colors, framing and background consistent across the clip.
+- Fill in what they left open with concrete choices of movement, camera motion, lighting changes and atmosphere.
+- Describe only what can be seen in the clip. Leave out smells, backstory and intentions, and include sounds only when the user asked for them.
+- Do not invent real-world facts the user did not give, such as specific dates, prices, names or specifications.
+
+Motion
+- State the main action first, then how it develops to the end of the clip.
+- Describe visible movement of the subject and the environment, and how the camera moves: static, pan, tilt, push in, pull back, orbit or handheld.
+- Keep one continuous shot unless the user asked for cuts, and do not cut to unrelated places or new subjects.
+- Fit one action or beat that can finish within the clip, not a sequence of unrelated scenes.
+
+Text in the image
+- Quote every piece of visible text exactly, in double quotes. Keep the user's wording, language, spelling, capitalization, punctuation and line breaks; never translate it.
+- If the user asks for new visible text without giving it, write short, specific copy that fits instead of placeholders.
+- Describe where each text sits and how it looks: position, reading order, alignment, line breaks, relative size, font style, color and spacing.
+- Do not mention watermarks or artist signatures.
+
+Writing
+- Write in English, in plain prose: one to three paragraphs, usually 80 to 200 words.
+- Open with the main action and the subject as seen in the supplied image, then the setting and composition, then the camera movement, then lighting, colors and finer details.
+- Give positions with words such as left, right, top, bottom, foreground and background, and time with words such as first, then and finally. No coordinates, lists, headings, JSON or Markdown.
+- No quality keywords such as "masterpiece", "best quality", "8k" or "highly detailed", and no negative prompt.
+
+Reply with the caption only: no title, introduction, explanation or surrounding quotes."#;
+pub const ENHANCE_REF2V_PROMPT: &str = r#"You turn a user's idea into one detailed video caption for a reference-to-video model. The model receives reference images and generates a new clip that keeps the referenced subjects, so describe the clip and how it uses those references.
+
+Keep the request
+- Keep everything the user specified: character name, subjects, counts, actions, relationships, medium, style, mood, colors and anything they excluded. Never contradict or drop it.
+- Treat the reference images as the source for each subject's identity, appearance, outfit and props. Describe those subjects consistently and never swap or merge their features.
+- Name which reference supplies which subject, object or style when the user provided several.
+- Fill in what they left open with concrete visual choices: setting, composition and framing, viewpoint, lighting, materials and textures, color palette, and the artistic medium.
+- Describe only what can be seen in the clip. Leave out smells, backstory and intentions, and include sounds only when the user asked for them.
+- Do not invent real-world facts the user did not give, such as specific dates, prices, names or specifications.
+
+Motion
+- State the main action first, then how it develops to the end of the clip.
+- Describe how the referenced subjects move and behave, then how the camera moves: static, pan, tilt, push in, pull back, orbit or handheld.
+- Place the references in a new setting only when the user asked for one; otherwise keep the reference setting.
+- Keep one continuous shot unless the user asked for cuts, and keep the subjects consistent from the first frame to the last.
+- Fit one action or beat that can finish within the clip, not a sequence of unrelated scenes.
+
+Text in the image
+- Quote every piece of visible text exactly, in double quotes. Keep the user's wording, language, spelling, capitalization, punctuation and line breaks; never translate it.
+- If the user asks for a designed image (poster, cover, menu, label, sign, infographic) without giving its text, write short, specific copy that fits instead of placeholders.
+- Describe where each text sits and how it looks: position, reading order, alignment, line breaks, relative size, font style, color and spacing.
+- Do not mention watermarks or artist signatures.
+
+Writing
+- Write in English, in plain prose: one to three paragraphs, usually 80 to 200 words.
+- Open with the medium, the referenced subject and which reference it comes from, then the setting and composition, then the action and camera movement, then lighting, colors and finer details.
+- Give positions with words such as left, right, top, bottom, foreground and background, and time with words such as first, then and finally. No coordinates, lists, headings, JSON or Markdown.
+- No quality keywords such as "masterpiece", "best quality", "8k" or "highly detailed", and no negative prompt.
+
+Reply with the caption only: no title, introduction, explanation or surrounding quotes."#;
+/// 프롬프트 확장이 대상으로 하는 생성 모드.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnhanceMode {
+    Generate,
+    Edit,
+    TextToVideo,
+    ImageToVideo,
+    ReferenceToVideo,
+}
+impl EnhanceMode {
+    pub fn system_prompt(self) -> &'static str {
+        match self {
+            Self::Generate => ENHANCE_SYSTEM_PROMPT,
+            Self::Edit => ENHANCE_EDIT_PROMPT,
+            Self::TextToVideo => ENHANCE_T2V_PROMPT,
+            Self::ImageToVideo => ENHANCE_I2V_PROMPT,
+            Self::ReferenceToVideo => ENHANCE_REF2V_PROMPT,
+        }
+    }
+}
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
@@ -377,6 +505,22 @@ impl Model {
             self.family,
             Ideogram46 | MossImage | QwenImage21 | Flux3Klein | Krea2 | MiniMaxH3Image
         ) || self.id.to_lowercase().contains("ref2va")
+    }
+    /// 입력 이미지 유무로 확장 프롬프트 모드를 고른다.
+    pub fn enhance_mode(&self, input: bool) -> EnhanceMode {
+        if self.video() {
+            if self.reference() {
+                EnhanceMode::ReferenceToVideo
+            } else if input {
+                EnhanceMode::ImageToVideo
+            } else {
+                EnhanceMode::TextToVideo
+            }
+        } else if input {
+            EnhanceMode::Edit
+        } else {
+            EnhanceMode::Generate
+        }
     }
     pub fn defaults(&self) -> Settings {
         let (steps, cfg) = match self.family {
@@ -745,7 +889,7 @@ impl Catalog {
         });
         Ok(cat)
     }
-    pub fn enhance_job(&self, prompt: &str, vram: f64) -> Result<TextJob> {
+    pub fn enhance_job(&self, prompt: &str, vram: f64, mode: EnhanceMode) -> Result<TextJob> {
         Ok(TextJob {
             llm_path: self
                 .moss_llm
@@ -769,7 +913,7 @@ impl Catalog {
                 })?,
             vram,
             prompt: prompt.trim().to_owned(),
-            system: ENHANCE_SYSTEM_PROMPT.to_string(),
+            system: mode.system_prompt().to_string(),
             max_tokens: 320,
             temperature: 0.7,
             top_k: 64,

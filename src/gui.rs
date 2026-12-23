@@ -1744,11 +1744,13 @@ impl Studio {
             t("프롬프트를 입력하세요", "Enter a prompt")
         );
         let s = self.read(cx)?;
-        self.cat
+        let mode = self
+            .cat
             .models
             .get(self.current)
-            .context(t("모델을 선택하세요", "Select a model"))?;
-        let job = self.cat.enhance_job(&prompt, s.vram)?;
+            .context(t("모델을 선택하세요", "Select a model"))?
+            .enhance_mode(self.input.is_some());
+        let job = self.cat.enhance_job(&prompt, s.vram, mode)?;
         self.prompt_undo = Some(prompt);
         self.enhance_generate = generate;
         self.loading = job
