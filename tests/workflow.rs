@@ -240,3 +240,45 @@ fn mcp_stdio() -> Result<()> {
     assert_eq!(lines[4]["result"]["isError"], false);
     Ok(())
 }
+#[test]
+fn mcp_answers_ping_out_of_order_and_ignores_cancel_notice() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    catalog(dir.path())?;
+    let mut proc = Command::new(env!("CARGO_BIN_EXE_iw"))
+        .arg("mcp")
+        .arg("--root")
+        .arg(dir.path())
+        .env("IMAGEWORKER_HOME", dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut input = proc.stdin.take().unwrap();
+    for req in [
+        json!({"id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
+        json!({"id":2,"method":"ping"}),
+        json!({"method":"notifications/cancelled","params":{"requestId":99}}),
+        json!({"id":3,"method":"tools/call","params":{"name":"release_memory"}}),
+    ] {
+        let mut req = req;
+        req["jsonrpc"] = json!("2.0");
+        writeln!(input, "{req}")?
+    }
+    drop(input);
+    let out = proc.wait_with_output()?;
+    assert!(out.status.success());
+    let replies = String::from_utf8(out.stdout)?
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(replies.len(), 3);
+    let reply = |id: i64| {
+        replies
+            .iter()
+            .find(|v| v["id"].as_i64() == Some(id))
+            .unwrap()
+    };
+    assert_eq!(reply(1)["result"]["serverInfo"]["name"], "imageworker");
+    assert_eq!(reply(2)["result"], json!({}));
+    assert_eq!(reply(3)["result"]["isError"], false);
+    Ok(())
+}

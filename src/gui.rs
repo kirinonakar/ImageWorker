@@ -280,7 +280,8 @@ fn mcp_config() -> String {
 enum Command {
     Render(Vec<Job>),
     Enhance(TextJob),
-    Upscale(UpscaleJob),
+    /// 업스케일 작업과, 업스케일 대상이 현재 결과였는지 여부.
+    Upscale(UpscaleJob, bool),
     Cuda(PathBuf),
     Clear,
 }
@@ -290,7 +291,7 @@ enum Event {
     Poster(PathBuf, image::RgbaImage),
     Done(Result<(Value, bool)>, Option<PathBuf>, bool),
     Enhanced(Result<String>),
-    Upscaled(Result<Value>, PathBuf),
+    Upscaled(Result<Value>, PathBuf, bool),
     Cleared,
     Status(sysmon::Status),
 }
@@ -456,7 +457,7 @@ impl Stroke {
     }
 }
 /// 브러시 미리보기의 긴 변 상한. 합성 비용을 원본 해상도와 분리한다.
-const PREVIEW_MAX: u32 = 1024;
+const PREVIEW_MAX: u32 = 2048;
 /// 미리보기 크기. 원본이 상한보다 작으면 그대로 쓴다.
 fn preview_size(width: u32, height: u32) -> (u32, u32) {
     let longest = width.max(height).max(1) as f32;
@@ -798,13 +799,13 @@ impl Studio {
                         let result = session.generate_text(&job);
                         let _ = send.send_blocking(Event::Enhanced(result));
                     }
-                    Command::Upscale(job) => {
+                    Command::Upscale(job, from_result) => {
                         let input = job.input.clone();
                         let result = session.upscale(&job, |s| {
                             send.send_blocking(Event::Progress(s.into())).is_ok()
                                 && !stop.load(Ordering::Relaxed)
                         });
-                        let _ = send.send_blocking(Event::Upscaled(result, input));
+                        let _ = send.send_blocking(Event::Upscaled(result, input, from_result));
                     }
                 }
             }
@@ -1118,7 +1119,7 @@ impl Studio {
                     }
                 }
             }
-            Event::Upscaled(result, input) => {
+            Event::Upscaled(result, input, from_result) => {
                 self.busy = false;
                 self.warm = result.is_ok();
                 self.progress = None;
@@ -1136,7 +1137,10 @@ impl Studio {
                             path.file_name().unwrap().to_string_lossy()
                         );
                         self.result = Some(path.clone());
-                        self.result_input = Some(input);
+                        // 현재 결과를 업스케일한 경우에는 브러시가 되살릴 원본을 그대로 둔다.
+                        if !from_result {
+                            self.result_input = Some(input);
+                        }
                         self.video_result = false;
                         self.poster = None;
                         self.source = false;
@@ -1402,6 +1406,7 @@ impl Studio {
             !self.settings.upscale.trim().is_empty(),
             t("업스케일 모델을 선택하세요", "Select an upscale model")
         );
+        let from_result = !self.source && self.result.is_some();
         let source = if self.source {
             self.input.clone()
         } else {
@@ -1436,7 +1441,7 @@ impl Studio {
         };
         job.validate()?;
         self.cancel.store(false, Ordering::Relaxed);
-        self.commands.send(Command::Upscale(job))?;
+        self.commands.send(Command::Upscale(job, from_result))?;
         self.busy = true;
         self.error = false;
         self.started = Some(Instant::now());

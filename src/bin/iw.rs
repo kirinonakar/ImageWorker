@@ -5,6 +5,12 @@ use serde_json::{Value, json};
 use std::{
     io::{BufRead, Write},
     path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
 };
 #[derive(Parser)]
 #[command(version, about = "ImageWorker • native CUDA image and video studio")]
@@ -280,22 +286,13 @@ fn main() -> Result<()> {
         }
         Cmd::Batch | Cmd::Mcp => {
             let mcp = matches!(cli.cmd, Cmd::Mcp);
-            for line in std::io::stdin().lock().lines() {
-                let line = line?;
-                let result = if mcp {
-                    match serde_json::from_str::<Value>(&line) {
-                        Ok(req) => {
-                            let Some(response) = rpc(&req, &cat, &cfg, &mut session) else {
-                                continue;
-                            };
-                            response
-                        }
-                        Err(_) => {
-                            json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}})
-                        }
-                    }
-                } else {
-                    (|| -> Result<Value> {
+            let shared = Arc::new(Rpc::new());
+            let (tx, rx) = mpsc::channel::<String>();
+            let reader = shared.clone();
+            thread::spawn(move || input(mcp, reader, tx));
+            for line in rx {
+                if !mcp {
+                    let result = (|| -> Result<Value> {
                         if line == "clear" {
                             session.clear();
                             return Ok(json!({"released":true}));
@@ -303,15 +300,162 @@ fn main() -> Result<()> {
                         let j = serde_json::from_str::<Request>(&line)?.job(&cat, &cfg)?;
                         session.run(&j, |_| true)
                     })()
-                    .unwrap_or_else(|e| json!({"error":format!("{e:#}")}))
+                    .unwrap_or_else(|e| json!({"error":format!("{e:#}")}));
+                    if !shared.send(&result) {
+                        break;
+                    }
+                    continue;
+                }
+                let req: Value = match serde_json::from_str(&line) {
+                    Ok(req) => req,
+                    Err(_) => {
+                        let error = json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}});
+                        if !shared.send(&error) {
+                            break;
+                        }
+                        continue;
+                    }
                 };
-                println!("{result}");
-                std::io::stdout().flush()?;
+                let id = req.get("id").cloned();
+                let cancel = match &id {
+                    Some(id) => match shared.begin(id) {
+                        Some(cancel) => Some(cancel),
+                        // Cancelled while queued: MCP receivers do not reply.
+                        None => continue,
+                    },
+                    None => None,
+                };
+                let reply = rpc(&req, &cat, &cfg, &mut session, &shared, cancel.as_ref());
+                let cancelled = cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst));
+                if let Some(reply) = reply
+                    && !cancelled
+                    && !shared.send(&reply)
+                {
+                    break;
+                }
+                if let Some(id) = &id {
+                    shared.end(id);
+                }
             }
         }
         Cmd::Worker => unreachable!(),
     }
     Ok(())
+}
+/// Shared stdio state: the input reader answers `ping` and records
+/// `notifications/cancelled` while the main loop is busy with a request.
+struct Rpc {
+    out: Mutex<std::io::Stdout>,
+    state: Mutex<State>,
+}
+#[derive(Default)]
+struct State {
+    active: Option<Value>,
+    cancel: Option<Arc<AtomicBool>>,
+    cancelled: Vec<Value>,
+}
+impl Rpc {
+    fn new() -> Self {
+        Self {
+            out: Mutex::new(std::io::stdout()),
+            state: Mutex::default(),
+        }
+    }
+    fn send(&self, value: &Value) -> bool {
+        let mut out = self.out.lock().unwrap_or_else(|e| e.into_inner());
+        writeln!(out, "{value}").is_ok() && out.flush().is_ok()
+    }
+    /// Marks a request as active; returns None when it was cancelled while queued.
+    fn begin(&self, id: &Value) -> Option<Arc<AtomicBool>> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(index) = state.cancelled.iter().position(|x| x == id) {
+            state.cancelled.remove(index);
+            return None;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        state.active = Some(id.clone());
+        state.cancel = Some(cancel.clone());
+        Some(cancel)
+    }
+    fn end(&self, id: &Value) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.active.as_ref() == Some(id) {
+            state.active = None;
+            state.cancel = None;
+        }
+    }
+    fn cancel(&self, id: &Value) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.active.as_ref() == Some(id) {
+            if let Some(cancel) = &state.cancel {
+                cancel.store(true, Ordering::SeqCst);
+            }
+        } else if !state.cancelled.contains(id) {
+            state.cancelled.push(id.clone());
+            if state.cancelled.len() > 64 {
+                state.cancelled.remove(0);
+            }
+        }
+    }
+}
+/// Reads stdin on its own thread so `ping` and cancellation stay responsive
+/// while the main loop waits for the GPU worker.
+fn input(mcp: bool, rpc: Arc<Rpc>, tx: mpsc::Sender<String>) {
+    for line in std::io::stdin().lock().lines() {
+        let Ok(line) = line else { break };
+        if mcp && let Ok(req) = serde_json::from_str::<Value>(&line) {
+            match req["method"].as_str().unwrap_or("") {
+                "ping" => {
+                    if let Some(id) = req.get("id") {
+                        rpc.send(&json!({"jsonrpc":"2.0","id":id,"result":{}}));
+                    }
+                    continue;
+                }
+                "notifications/cancelled" => {
+                    if let Some(id) = req["params"].get("requestId") {
+                        rpc.cancel(id);
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if tx.send(line).is_err() {
+            break;
+        }
+    }
+}
+/// Forwards worker progress as `notifications/progress` and stops the job when
+/// the client cancels the active request.
+fn progress<'a>(
+    rpc: &'a Rpc,
+    token: Option<&'a Value>,
+    cancel: Option<&'a Arc<AtomicBool>>,
+) -> impl FnMut(&str) -> bool + 'a {
+    let mut count = 0u64;
+    move |line| {
+        if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            return false;
+        }
+        if let Some(token) = token {
+            count += 1;
+            let mut words = line.split_whitespace();
+            let stage = words.next().unwrap_or_default();
+            let done = words.next().unwrap_or_default();
+            let total = words.next().unwrap_or_default();
+            let message = if total.is_empty() || total == "0" {
+                stage.to_owned()
+            } else {
+                format!("{stage} {done} / {total}")
+            };
+            rpc.send(&json!({
+                "jsonrpc":"2.0",
+                "method":"notifications/progress",
+                "params":{"progressToken":token,"progress":count,"message":message}
+            }));
+        }
+        true
+    }
 }
 fn tools() -> Value {
     let empty = json!({"type":"object","properties":{},"additionalProperties":false});
@@ -343,7 +487,14 @@ fn tools() -> Value {
     }}}
     ]})
 }
-fn rpc(req: &Value, cat: &Catalog, cfg: &Config, session: &mut Session) -> Option<Value> {
+fn rpc(
+    req: &Value,
+    cat: &Catalog,
+    cfg: &Config,
+    session: &mut Session,
+    out: &Arc<Rpc>,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Option<Value> {
     let id = req.get("id")?;
     let mut reply = json!({"jsonrpc":"2.0","id":id});
     reply["result"] = match req["method"].as_str().unwrap_or("") {
@@ -362,6 +513,7 @@ fn rpc(req: &Value, cat: &Catalog, cfg: &Config, session: &mut Session) -> Optio
         "ping" => json!({}),
         "tools/list" => tools(),
         "tools/call" => {
+            let token = req["params"]["_meta"].get("progressToken");
             let result = (|| -> Result<Value> {
                 match req["params"]["name"].as_str().unwrap_or("") {
                     "models" => Ok(Value::Array(
@@ -404,7 +556,7 @@ fn rpc(req: &Value, cat: &Catalog, cfg: &Config, session: &mut Session) -> Optio
                             args.format,
                             args.vram,
                         )?;
-                        session.upscale(&job, |_| true)
+                        session.upscale(&job, progress(out, token, cancel))
                     }
                     "release_memory" => {
                         session.clear();
@@ -413,7 +565,7 @@ fn rpc(req: &Value, cat: &Catalog, cfg: &Config, session: &mut Session) -> Optio
                     "generate" => {
                         let args = &req["params"]["arguments"];
                         let job = serde_json::from_value::<Request>(args.clone())?.job(cat, cfg)?;
-                        session.run(&job, |_| true)
+                        session.run(&job, progress(out, token, cancel))
                     }
                     _ => bail!("unknown tool"),
                 }
