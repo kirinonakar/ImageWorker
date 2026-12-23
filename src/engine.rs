@@ -248,8 +248,6 @@ impl Opts<'_> {
         &self,
         key: &str,
         channels: i64,
-        w: u32,
-        h: u32,
         images: &[&image::RgbImage],
     ) -> Result<()> {
         ensure!(
@@ -263,6 +261,7 @@ impl Opts<'_> {
             let mut tensors = Vec::with_capacity(images.len());
             for image in images {
                 let bytes = image.as_raw();
+                let (w, h) = image.dimensions();
                 let t = (a.sd_tensor_create)(
                     1,
                     3,
@@ -355,10 +354,16 @@ impl Engine {
         opts.set("prompt", prompt.as_ref())?;
         opts.set("negative_prompt", j.negative.as_str())?;
         opts.set("seed", s.seed)?;
-        let (width, height) = inputs
-            .rgb
-            .as_ref()
-            .map_or((s.width, s.height), |img| img.dimensions());
+        // 레퍼런스(에디트) 모델은 출력 크기를 설정값으로 정하고
+        // 레퍼런스 이미지 해상도와 분리한다.
+        let (width, height) = if j.model.reference() {
+            (s.width, s.height)
+        } else {
+            inputs
+                .rgb
+                .as_ref()
+                .map_or((s.width, s.height), |img| img.dimensions())
+        };
         opts.set("width", width)?;
         opts.set("height", height)?;
         if j.model.family == Family::Sdxl {
@@ -397,7 +402,7 @@ impl Engine {
                 let mut refs = Vec::with_capacity(1 + inputs.refs.len());
                 refs.push(rgb);
                 refs.extend(inputs.refs.iter());
-                opts.tensors("ref_images", 3, width, height, &refs)?
+                opts.tensors("ref_images", 3, &refs)?
             } else {
                 opts.tensor("init_image", 3, width, height, rgb)?;
                 if !video {

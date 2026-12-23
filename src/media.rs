@@ -29,6 +29,23 @@ fn hires_rect([x, y, w, h]: [u32; 4]) -> [u32; 4] {
     let top = hires_size(y);
     [left, top, hires_size(x + w) - left, hires_size(y + h) - top]
 }
+/// 레퍼런스 이미지의 긴 변 최대 크기. 출력 크기와 따로 관리한다.
+const REFERENCE_MAX: u32 = 1536;
+
+/// 레퍼런스 이미지는 최대 1536을 넘을 때만 비율을 유지해 Lanczos로 줄이고,
+/// 그보다 작으면 원본 그대로 넘긴다.
+fn fit_reference(image: image::DynamicImage) -> image::DynamicImage {
+    let longest = image.width().max(image.height());
+    if longest <= REFERENCE_MAX {
+        return image;
+    }
+    let scale = REFERENCE_MAX as f32 / longest as f32;
+    image.resize_exact(
+        ((image.width() as f32 * scale).round() as u32).max(1),
+        ((image.height() as f32 * scale).round() as u32).max(1),
+        FilterType::Lanczos3,
+    )
+}
 
 impl Inputs {
     pub(crate) fn finish_hires(
@@ -63,10 +80,15 @@ impl Inputs {
 
     pub fn new(j: &Job) -> Result<Self> {
         let (w, h) = (j.settings.width, j.settings.height);
+        // 레퍼런스(에디트) 모델은 레퍼런스 이미지 해상도를 출력 크기와 따로 관리한다.
+        let reference = j.model.reference();
         let load = |p: &Path| -> Result<RgbImage> {
-            Ok(load_image(p)?
-                .resize_exact(w, h, FilterType::Lanczos3)
-                .into_rgb8())
+            let image = load_image(p)?;
+            Ok(if reference {
+                fit_reference(image).into_rgb8()
+            } else {
+                image.resize_exact(w, h, FilterType::Lanczos3).into_rgb8()
+            })
         };
         let rgb = j.input.as_deref().map(|p| load(p)).transpose()?;
         let refs = j
@@ -168,13 +190,18 @@ impl Inputs {
         }
         if let (Some(src), Some(mask)) = (&self.rgb, &self.mask) {
             ensure!(
-                src.dimensions() == out.dimensions() && src.dimensions() == mask.dimensions(),
+                out.dimensions() == mask.dimensions(),
                 "{}",
                 crate::tr!(
                     "출력과 마스크 크기가 다릅니다",
                     "Output and mask sizes differ"
                 )
             );
+            // 레퍼런스 이미지는 출력 크기와 해상도가 다를 수 있으므로 합성 크기에 맞춘다.
+            let resized = (src.dimensions() != out.dimensions()).then(|| {
+                image::imageops::resize(src, out.width(), out.height(), FilterType::Lanczos3)
+            });
+            let src = resized.as_ref().unwrap_or(src);
             if let Some(region) = self.region {
                 blend_region(src, out, region);
                 return Ok(());
@@ -470,19 +497,17 @@ pub fn decode_image(
 }
 /// Blends an edited result back onto the original image when a mask is present.
 pub fn flatten_image(inputs: &Inputs, pixels: image::DynamicImage) -> Result<image::DynamicImage> {
-    if inputs.mask.is_some() {
+    if let Some(mask) = &inputs.mask {
         let mut rgb = pixels.into_rgb8();
-        if let Some(src) = &inputs.rgb {
-            // SDXL/UNet models round the init canvas up to a multiple of 64, so
-            // align the generated size to the input before compositing the edit.
-            if rgb.dimensions() != src.dimensions() {
-                rgb = image::imageops::resize(
-                    &rgb,
-                    src.width(),
-                    src.height(),
-                    FilterType::Lanczos3,
-                );
-            }
+        // SDXL/UNet models round the init canvas up to a multiple of 64, so
+        // align the generated size to the mask canvas before compositing the edit.
+        if rgb.dimensions() != mask.dimensions() {
+            rgb = image::imageops::resize(
+                &rgb,
+                mask.width(),
+                mask.height(),
+                FilterType::Lanczos3,
+            );
         }
         inputs.blend(&mut rgb)?;
         return Ok(rgb.into());
@@ -1036,6 +1061,37 @@ mod region_tests {
         assert_eq!(out.dimensions(), (64, 64));
         assert_eq!(out[(4, 4)], src[(4, 4)]);
         assert_eq!(out[(32, 32)].0, [220; 3]);
+        Ok(())
+    }
+
+    #[test]
+    fn reference_images_cap_at_1536_and_keep_their_aspect() {
+        let small = image::DynamicImage::ImageRgb8(RgbImage::new(1200, 800));
+        let small = fit_reference(small);
+        assert_eq!((small.width(), small.height()), (1200, 800));
+        let large = image::DynamicImage::ImageRgb8(RgbImage::new(4096, 2048));
+        let large = fit_reference(large);
+        assert_eq!((large.width(), large.height()), (1536, 768));
+        let tall = image::DynamicImage::ImageRgb8(RgbImage::new(900, 3000));
+        let tall = fit_reference(tall);
+        assert_eq!((tall.width(), tall.height()), (461, 1536));
+    }
+
+    #[test]
+    fn reference_blend_scales_the_source_to_the_output_canvas() -> Result<()> {
+        let src = RgbImage::from_pixel(96, 64, Rgb([20, 30, 40]));
+        let inputs = Inputs {
+            rgb: Some(src),
+            refs: vec![],
+            mask: Some(GrayImage::from_pixel(256, 256, image::Luma([255]))),
+            region: Some([64, 64, 128, 128]),
+            detail: None,
+        };
+        let out = flatten_image(&inputs, RgbImage::from_pixel(256, 256, Rgb([220; 3])).into())?
+            .to_rgb8();
+        assert_eq!(out.dimensions(), (256, 256));
+        assert_eq!(out[(8, 8)].0, [20, 30, 40]);
+        assert_eq!(out[(128, 128)].0, [220; 3]);
         Ok(())
     }
 

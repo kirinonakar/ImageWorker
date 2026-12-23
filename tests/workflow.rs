@@ -95,6 +95,48 @@ fn scan_and_pair() -> Result<()> {
     Ok(())
 }
 #[test]
+fn reference_model_keeps_reference_resolution_separate_from_output() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let input = dir.path().join("reference.png");
+    image::RgbImage::from_pixel(96, 64, image::Rgb([20, 30, 40])).save(&input)?;
+    let model = Model {
+        id: "qwen_image_edit".into(),
+        family: Family::QwenImage21,
+        files: Default::default(),
+        missing: vec![],
+        preset_lora: None,
+    };
+    let mut settings = model.defaults();
+    settings.width = 256;
+    settings.height = 256;
+    let job = Job {
+        model,
+        settings,
+        prompt: "edit".into(),
+        negative: String::new(),
+        input: Some(input),
+        refs: vec![],
+        mask: None,
+        region: Some([32, 32, 64, 64]),
+        output: dir.path().join("out.png"),
+        adapters: vec![],
+        upscale: None,
+    };
+    job.validate()?;
+    let inputs = media::Inputs::new(&job)?;
+    assert_eq!(inputs.rgb.as_ref().unwrap().dimensions(), (96, 64));
+    assert_eq!(inputs.mask.as_ref().unwrap().dimensions(), (256, 256));
+    let out = media::flatten_image(
+        &inputs,
+        image::RgbImage::from_pixel(256, 256, image::Rgb([220; 3])).into(),
+    )?
+    .to_rgb8();
+    assert_eq!(out.dimensions(), (256, 256));
+    assert_eq!(out[(4, 4)].0, [20, 30, 40]);
+    Ok(())
+}
+
+#[test]
 fn hires_fix_is_opt_in_for_sdxl_only() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let cat = catalog(dir.path())?;
