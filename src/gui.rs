@@ -2829,8 +2829,6 @@ impl Studio {
             let mut list = column()
                 .id("ratios")
                 .gap(px(4.))
-                .max_h(px(228.))
-                .overflow_y_scroll()
                 .flex_none();
             for (i, (name, rw, rh)) in RATIOS.into_iter().enumerate() {
                 // Square ratios stay visible in both modes.
