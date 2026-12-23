@@ -761,7 +761,10 @@ fn reply_text(id: &Value, result: Result<Value>) -> Value {
 fn tools() -> Value {
     let empty = json!({"type":"object","properties":{},"additionalProperties":false});
     let mut props = json!({});
-    for k in ["width", "height", "steps", "seed", "frames", "fps"] {
+    for k in ["width", "height"] {
+        props[k] = json!({"type":"integer","minimum":64,"maximum":4096,"multipleOf":16,"description":"Output pixels, 64-4096 and a multiple of 16"})
+    }
+    for k in ["steps", "seed", "frames", "fps"] {
         props[k] = json!({"type":"integer"})
     }
     for k in ["strength", "vram", "cfg", "upscale_scale"] {
@@ -789,7 +792,7 @@ fn tools() -> Value {
     {"name":"upscale","description":"Upscale a local image with an upscaler model. scale 0 uses the model's native scale (RealESRGAN is 4x); Kandinsky ImageSR accepts 0 (2x), 1, 2 or 4. background true queues the job and returns a job_id immediately; poll job_status. Returns output path and dimensions.","inputSchema":{"type":"object","required":["input","model"],"additionalProperties":false,"properties":{
     "input":{"type":"string"},"model":{"type":"string"},"scale":{"type":"number"},"output":{"type":"string"},"output_dir":{"type":"string"},"format":{"type":"string"},"vram":{"type":"number"},"background":{"type":"boolean"}
     }}},
-    {"name":"generate","description":"Create or edit a local image or video. For editing supply input path. Mask white edits, black preserves. Region is [x,y,w,h] at output resolution. output is the destination file; output_dir is the destination folder for auto-named files. Image png/jpeg/webp, video mp4/webp/avif. background true queues the job and returns a job_id immediately; poll job_status for progress and the result path. Returns output path and seed.","inputSchema":{"type":"object","required":["model","prompt"],"additionalProperties":false,"properties":{
+    {"name":"generate","description":"Create or edit a local image or video. For editing supply input path. Mask white edits, black preserves. Region is [x,y,w,h] at output resolution. Output size is settings.width x settings.height in pixels, each 64-4096 and a multiple of 16; video models also require width*height*frames <= 512000000. Omitted width or height uses the model default, saved preset, or input image size. output is the destination file; output_dir is the destination folder for auto-named files. Image png/jpeg/webp, video mp4/webp/avif. background true queues the job and returns a job_id immediately; poll job_status for progress and the result path. Returns output path and seed.","inputSchema":{"type":"object","required":["model","prompt"],"additionalProperties":false,"properties":{
     "model":{"type":"string"},"prompt":{"type":"string"},"negative":{"type":"string"},"input":{"type":"string"},"mask":{"type":"string"},"region":{"type":"array","items":{"type":"integer"},"minItems":4,"maxItems":4},"output":{"type":"string"},"output_dir":{"type":"string"},"background":{"type":"boolean"},"settings":{"type":"object","properties":props,"additionalProperties":false}
     }}}
     ]})
