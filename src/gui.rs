@@ -295,6 +295,25 @@ struct ResizeJob {
     /// 결과를 새 결과 이미지 대신 입력 이미지로 삼는다(동영상 입력).
     replace_input: bool,
 }
+/// 예약 큐에 넣는 작업. 생성과 업스케일을 같은 줄에 세운다.
+enum Queued {
+    Render(Job),
+    Upscale {
+        job: UpscaleJob,
+        /// 업스케일 대상이 누른 시점의 결과 이미지였는지.
+        from_result: bool,
+        /// 진행 표시에 쓸 업스케일 모델 이름.
+        name: String,
+    },
+}
+impl Queued {
+    fn output(&self) -> &PathBuf {
+        match self {
+            Self::Render(job) => &job.output,
+            Self::Upscale { job, .. } => &job.output,
+        }
+    }
+}
 enum Command {
     Render(Vec<Job>),
     Enhance(TextJob),
@@ -910,7 +929,7 @@ struct Studio {
     area: Rc<Cell<(f32, f32)>>,
     status: String,
     busy: bool,
-    queue: VecDeque<Job>,
+    queue: VecDeque<Queued>,
     count: u32,
     warm: bool,
     error: bool,
@@ -1427,10 +1446,8 @@ impl Studio {
                     Err(e) => self.fail(e),
                 }
                 // 큐에 남은 작업이 있으면 하나만 꺼내 이어서 실행한다.
-                if last && let Some(job) = self.queue.pop_front() {
-                    if let Err(e) = self.dispatch(vec![job]) {
-                        self.fail(e)
-                    }
+                if last && let Err(e) = self.advance() {
+                    self.fail(e)
                 }
             }
             Event::Upscaled(result, input, from_result) => {
@@ -1465,6 +1482,10 @@ impl Studio {
                         self.sync_resize(cx);
                     }
                     Err(e) => self.fail(e),
+                }
+                // 큐에 남은 작업이 있으면 하나만 꺼내 이어서 실행한다.
+                if let Err(e) = self.advance() {
+                    self.fail(e)
                 }
             }
             Event::Resized(result, job) => {
@@ -1759,8 +1780,6 @@ impl Studio {
             .models
             .get(self.current)
             .context(t("모델을 선택하세요", "Select a model"))?;
-        self.loading = display_name(&model.id);
-        self.diffusion_upscale = false;
         let region = self.region.map(|[x, y, w, h]| {
             let x0 = (x * s.width as f32) as u32;
             let y0 = (y * s.height as f32) as u32;
@@ -1812,7 +1831,7 @@ impl Studio {
     fn enqueue(&mut self, cx: &mut Context<Self>) -> Result<()> {
         let jobs = self.jobs(cx)?;
         let queued = jobs.len();
-        self.queue.extend(jobs);
+        self.queue.extend(jobs.into_iter().map(Queued::Render));
         self.status = tr!("예약 {}개", "{} queued", queued);
         Ok(())
     }
@@ -1820,7 +1839,7 @@ impl Studio {
     fn dispatch(&mut self, mut jobs: Vec<Job>) -> Result<()> {
         // 예약해 둔 작업은 실행 시점에 다른 작업이 같은 이름을 이미 썼을 수 있으므로
         // 빈 이름(`_01`, `_02` …)으로 다시 맞춘 뒤 보낸다.
-        let mut taken: Vec<PathBuf> = self.queue.iter().map(|j| j.output.clone()).collect();
+        let mut taken: Vec<PathBuf> = self.queue.iter().map(|j| j.output().clone()).collect();
         for job in &mut jobs {
             job.output = unique_path_avoiding(job.output.clone(), &taken);
             taken.push(job.output.clone());
@@ -1830,8 +1849,10 @@ impl Studio {
             .pop_front()
             .context(t("실행할 작업이 없습니다", "No job to run"))?;
         for job in rest.into_iter().rev() {
-            self.queue.push_front(job);
+            self.queue.push_front(Queued::Render(job));
         }
+        self.loading = display_name(&first.model.id);
+        self.diffusion_upscale = false;
         self.cancel.store(false, Ordering::Relaxed);
         self.commands.send(Command::Render(vec![first]))?;
         self.busy = true;
@@ -1845,13 +1866,13 @@ impl Studio {
         let jobs = self.jobs(cx)?;
         self.dispatch(jobs)
     }
-    /// 편집 모드 툴바에서 현재 이미지를 독립적으로 업스케일한다.
+    /// 편집 모드 툴바에서 선택한 이미지를 업스케일한다. 작업 중이면 예약한다.
     fn upscale(&mut self, cx: &mut Context<Self>) -> Result<()> {
-        ensure!(!self.busy, t("이미 작업 중입니다", "Already working"));
         ensure!(
             !self.settings.upscale.trim().is_empty(),
             t("업스케일 모델을 선택하세요", "Select an upscale model")
         );
+        // 누른 시점에 보고 있는 이미지를 그대로 작업에 담아 둔다.
         let from_result = !self.source && self.result.is_some();
         let source = if self.source {
             self.input.clone()
@@ -1861,17 +1882,18 @@ impl Studio {
         .context(t("업스케일할 이미지가 없습니다", "No image to upscale"))?;
         let settings = self.read(cx)?;
         let upscaler = self.cat.upscaler(&self.settings.upscale)?;
-        self.loading = display_name(&self.settings.upscale);
-        self.diffusion_upscale = upscaler.diffusion();
+        let name = display_name(&self.settings.upscale);
         let format = if matches!(settings.format.as_str(), "png" | "jpeg" | "webp") {
             settings.format.clone()
         } else {
             "png".into()
         };
-        let output = unique_path(
+        let taken: Vec<PathBuf> = self.queue.iter().map(|j| j.output().clone()).collect();
+        let output = unique_path_avoiding(
             self.cfg
                 .output_dir()
                 .join(format!("iw_{}-up.{format}", file_stamp())),
+            &taken,
         );
         let job = UpscaleJob {
             input: source,
@@ -1886,6 +1908,27 @@ impl Studio {
             vram: settings.vram,
         };
         job.validate()?;
+        if self.busy {
+            self.queue
+                .push_back(Queued::Upscale { job, from_result, name });
+            self.status = tr!("업스케일 예약 {}개", "{} upscale queued", self.queue.len());
+            return Ok(());
+        }
+        self.dispatch_upscale(job, from_result, name)
+    }
+    /// 업스케일 작업 하나를 워커로 보내 실행한다.
+    fn dispatch_upscale(
+        &mut self,
+        mut job: UpscaleJob,
+        from_result: bool,
+        name: String,
+    ) -> Result<()> {
+        // 예약해 둔 작업이 같은 이름을 쓸 수 있으므로 빈 이름으로 다시 맞춘다.
+        let taken: Vec<PathBuf> = self.queue.iter().map(|j| j.output().clone()).collect();
+        job.output = unique_path_avoiding(job.output.clone(), &taken);
+        job.validate()?;
+        self.loading = name;
+        self.diffusion_upscale = job.upscale.diffusion;
         self.cancel.store(false, Ordering::Relaxed);
         self.commands.send(Command::Upscale(job, from_result))?;
         self.busy = true;
@@ -1894,6 +1937,18 @@ impl Studio {
         self.progress = None;
         self.status = t("업스케일 준비 중…", "Preparing upscale…").into();
         Ok(())
+    }
+    /// 예약 큐에서 작업 하나를 꺼내 이어서 실행한다.
+    fn advance(&mut self) -> Result<()> {
+        match self.queue.pop_front() {
+            Some(Queued::Render(job)) => self.dispatch(vec![job]),
+            Some(Queued::Upscale {
+                job,
+                from_result,
+                name,
+            }) => self.dispatch_upscale(job, from_result, name),
+            None => Ok(()),
+        }
     }
     /// 현재 보고 있는 이미지 크기를 리사이즈 입력 칸에 채운다.
     fn sync_resize(&mut self, cx: &mut Context<Self>) {
