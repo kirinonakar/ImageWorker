@@ -127,8 +127,14 @@ enum Cmd {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     if matches!(cli.cmd, Cmd::Worker) {
+        let lang = std::env::var("IMAGEWORKER_LANG")
+            .ok()
+            .or_else(|| Config::read().ok().and_then(|c| c.lang));
+        apply_language(lang.as_deref());
         return session::worker();
     }
+    // CLI output and errors are always English.
+    apply_language(Some("en"));
     let mut cfg = Config::read()?;
     if let Some(root) = cli.root {
         cfg.root = root
@@ -278,7 +284,7 @@ fn main() -> Result<()> {
                 .job(&cat, &cfg)?;
                 println!(
                     "{}",
-                    session.run(&j, |s| {
+                    session.run(&j, &AtomicBool::new(false), |s| {
                         eprintln!("{s}");
                         true
                     })?
@@ -330,7 +336,7 @@ fn main() -> Result<()> {
                             return Ok(json!({"released":true}));
                         }
                         let j = serde_json::from_str::<Request>(&line)?.job(&cat, &cfg)?;
-                        session.run(&j, |_| true)
+                        session.run(&j, &AtomicBool::new(false), |_| true)
                     })()
                     .unwrap_or_else(|e| json!({"error":format!("{e:#}")}));
                     if !shared.send(&result) {
@@ -512,9 +518,9 @@ impl Shared {
                 .get_mut(&id)
             {
                 entry.status = "error";
-                entry.error = Some("GPU 작업 스레드가 종료되었습니다".into());
+                entry.error = Some("GPU worker thread stopped".into());
             }
-            bail!("GPU 작업 스레드가 종료되었습니다");
+            bail!("GPU worker thread stopped");
         }
         Ok(background.then(|| json!({"job_id": id, "status": "queued"})))
     }
@@ -523,7 +529,7 @@ impl Shared {
         let entry = jobs
             .entries
             .get(id)
-            .context(format!("작업을 찾을 수 없습니다 {id}"))?;
+            .context(format!("Job not found {id}"))?;
         let mut value = json!({
             "job_id": id,
             "status": entry.status,
@@ -551,12 +557,12 @@ impl Shared {
         let entry = jobs
             .entries
             .get_mut(id)
-            .context(format!("작업을 찾을 수 없습니다 {id}"))?;
+            .context(format!("Job not found {id}"))?;
         if entry.status == "queued" || entry.status == "running" {
             entry.cancel.store(true, Ordering::SeqCst);
             if entry.status == "queued" {
                 entry.status = "cancelled";
-                entry.error = Some("취소됨".into());
+                entry.error = Some("Cancelled".into());
             }
         }
         Ok(json!({
@@ -575,7 +581,7 @@ impl Shared {
             entry.cancel.store(true, Ordering::SeqCst);
             if entry.status == "queued" {
                 entry.status = "cancelled";
-                entry.error = Some("취소됨".into());
+                entry.error = Some("Cancelled".into());
             }
         }
     }
@@ -585,11 +591,11 @@ impl Shared {
         &'a self,
         id: &'a str,
         token: Option<&'a Value>,
-        cancel: &'a Arc<AtomicBool>,
+        cancel: Option<&'a Arc<AtomicBool>>,
     ) -> impl FnMut(&str) -> bool + 'a {
         let mut count = 0u64;
         move |line| {
-            if cancel.load(Ordering::SeqCst) {
+            if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
                 return false;
             }
             let mut words = line.split_whitespace();
@@ -626,7 +632,7 @@ impl Shared {
     /// Runs one queued task on the owning GPU thread and stores its outcome.
     fn execute(&self, session: &mut Session, job: GpuJob) {
         if job.cancel.load(Ordering::SeqCst) {
-            self.complete(&job, Err(anyhow::anyhow!("취소됨")));
+            self.complete(&job, Err(anyhow::anyhow!("Cancelled")));
             return;
         }
         if let Some(entry) = self
@@ -640,10 +646,17 @@ impl Shared {
         }
         let result = match &job.task {
             Task::Generate(task) => {
-                session.run(task, self.progress(&job.id, job.token.as_ref(), &job.cancel))
+                session.run(
+                    task,
+                    &job.cancel,
+                    self.progress(&job.id, job.token.as_ref(), None),
+                )
             }
             Task::Upscale(task) => {
-                session.upscale(task, self.progress(&job.id, job.token.as_ref(), &job.cancel))
+                session.upscale(
+                    task,
+                    self.progress(&job.id, job.token.as_ref(), Some(&job.cancel)),
+                )
             }
             Task::Release => {
                 session.clear();
@@ -801,11 +814,11 @@ fn rpc(
                     "loras" => Ok(Some(json!(cat.loras.keys().collect::<Vec<_>>()))),
                     "upscalers" => Ok(Some(json!(cat.upscalers.keys().collect::<Vec<_>>()))),
                     "job_status" => {
-                        let job_id = args["job_id"].as_str().context("job_id가 필요합니다")?;
+                        let job_id = args["job_id"].as_str().context("job_id is required")?;
                         Ok(Some(shared.status(job_id)?))
                     }
                     "job_cancel" => {
-                        let job_id = args["job_id"].as_str().context("job_id가 필요합니다")?;
+                        let job_id = args["job_id"].as_str().context("job_id is required")?;
                         Ok(Some(shared.cancel_job(job_id)?))
                     }
                     "upscale" => {
@@ -883,7 +896,7 @@ fn upscale_job(
 ) -> Result<UpscaleJob> {
     ensure!(
         !(output.is_some() && output_dir.is_some()),
-        "output과 output_dir 중 하나만 지정하세요"
+        "Specify either output or output_dir"
     );
     let upscaler = cat.upscaler(model)?;
     let format = match format {

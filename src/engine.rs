@@ -5,6 +5,7 @@ use std::{
     ffi::{CStr, CString, c_char, c_void},
     ptr::null_mut,
     slice,
+    sync::{Arc, Mutex},
 };
 type Ptr = *mut c_void;
 type Str = *const c_char;
@@ -100,7 +101,7 @@ macro_rules! api {
         impl Api {
             fn load()->Result<Self>{
                 let dll=std::env::current_exe()?.with_file_name("stable-diffusion.dll");
-                let lib=unsafe{Library::new(&dll)}.context(format!("{} / CUDA 13 DLL 로드 실패",dll.display()))?;
+                let lib=unsafe{Library::new(&dll)}.context(crate::tr!("{} / CUDA 13 DLL 로드 실패","{} / CUDA 13 DLL load failed",dll.display()))?;
                 // The pinned library must outlive every handle and callback.
                 Ok(Self{
                     $($name:unsafe{*lib.get(concat!(stringify!($name),"\0").as_bytes())?},)*
@@ -154,6 +155,8 @@ api! {
  sd_upscaler_get_scale(Ptr)->i32;
  sd_upscale(Ptr,Ptr,*mut Ptr)->i32;
  sd_set_log_callback(extern "C" fn(i32,Str,Ptr),Ptr,bool);
+ sd_cancel_generation(Ptr,i32);
+ sd_dgl_ctx_cancel(Ptr)->i32;
 }
 struct Owned(Ptr, unsafe extern "C" fn(Ptr));
 impl Drop for Owned {
@@ -177,15 +180,27 @@ impl Api {
         Ok(())
     }
     fn options(&self, ptr: Ptr) -> Result<Opts<'_>> {
-        ensure!(!ptr.is_null(), "옵션 생성 실패");
+        ensure!(
+            !ptr.is_null(),
+            "{}",
+            crate::tr!("옵션 생성 실패", "Failed to create options")
+        );
         Ok(Opts(self, Owned(ptr, self.sd_opt_free)))
     }
     // All tensor views are consumed before the owning result is freed.
     unsafe fn bytes<'r>(&self, t: Ptr, _result: &'r Owned) -> Result<&'r [u8]> {
-        ensure!(!t.is_null(), "결과 텐서 없음");
+        ensure!(
+            !t.is_null(),
+            "{}",
+            crate::tr!("결과 텐서 없음", "Missing result tensor")
+        );
         let p = unsafe { (self.sd_tensor_data)(t) };
         let n = unsafe { (self.sd_tensor_byte_size)(t) };
-        ensure!(!p.is_null() && n > 0 && n <= isize::MAX as usize, "빈 텐서");
+        ensure!(
+            !p.is_null() && n > 0 && n <= isize::MAX as usize,
+            "{}",
+            crate::tr!("빈 텐서", "Empty tensor")
+        );
         Ok(unsafe { slice::from_raw_parts(p, n) })
     }
 }
@@ -234,20 +249,57 @@ impl Opts<'_> {
         }
     }
 }
+/// Runs cooperative cancellation from the worker's control thread.
+pub struct Cancel {
+    ctx: Mutex<Option<usize>>,
+    dgl: Mutex<Option<usize>>,
+    cancel: unsafe extern "C" fn(Ptr, i32),
+    dgl_cancel: unsafe extern "C" fn(Ptr) -> i32,
+}
+impl Cancel {
+    /// Requests SD_CANCEL_ALL on the active context; ignored while idle.
+    pub fn request(&self) {
+        let slot = self.ctx.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ctx) = *slot {
+            unsafe { (self.cancel)(ctx as Ptr, 0) };
+        }
+        drop(slot);
+        let slot = self.dgl.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(dgl) = *slot {
+            unsafe { (self.dgl_cancel)(dgl as Ptr) };
+        }
+    }
+}
 pub struct Engine {
     ctx: Option<Owned>,
     key: String,
     api: Api,
+    cancel: Arc<Cancel>,
 }
 impl Engine {
     pub fn new() -> Result<Self> {
         let api = Api::load()?;
         unsafe { (api.sd_set_log_callback)(log, null_mut(), false) };
+        let cancel = Arc::new(Cancel {
+            ctx: Mutex::new(None),
+            dgl: Mutex::new(None),
+            cancel: api.sd_cancel_generation,
+            dgl_cancel: api.sd_dgl_ctx_cancel,
+        });
         Ok(Self {
             ctx: None,
             key: String::new(),
             api,
+            cancel,
         })
+    }
+    pub fn cancel_handle(&self) -> Arc<Cancel> {
+        self.cancel.clone()
+    }
+    /// Frees the context after detaching it from the cancellation handle.
+    fn release(&mut self) {
+        *self.cancel.ctx.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.ctx = None;
     }
     pub fn run(&mut self, j: &Job) -> Result<serde_json::Value> {
         j.validate()?;
@@ -354,12 +406,16 @@ impl Engine {
                 a.sd_generate_image
             };
             a.check(generate(ctx, opts.1.0, &mut result))?;
-            ensure!(!result.is_null(), "결과 없음");
+            ensure!(
+                !result.is_null(),
+                "{}",
+                crate::tr!("결과 없음", "No result")
+            );
             let owned = Owned(result, a.sd_result_free);
             if video {
                 let v = (a.sd_result_get_video)(result)
                     .as_ref()
-                    .context("비디오 출력 없음")?;
+                    .context(crate::tr!("비디오 출력 없음", "No video output"))?;
                 let pixels = a.bytes(v.data, &owned)?;
                 let sound = if v.audio.data.is_null() {
                     None
@@ -401,16 +457,33 @@ impl Engine {
             } else {
                 media::flatten_image(&inputs, pixels)?
             };
+            let upscaled = j.upscale.is_some();
+            if upscaled {
+                // Save the generated image first so a failed upscale does not lose it.
+                media::save_image(&j.output, &s.format, pixels.clone())?;
+            }
             let pixels: image::DynamicImage = match &j.upscale {
                 Some(ups) => {
-                    let (rgb, _) = self.upscale_image(ups, pixels.to_rgb8(), s.vram)?;
+                    let (rgb, _) = self
+                        .upscale_image(ups, pixels.to_rgb8(), s.vram)
+                        .with_context(|| {
+                            crate::tr!(
+                                "업스케일 실패, 원본은 {}에 저장했습니다",
+                                "Upscale failed; kept the generated image at {}",
+                                j.output.display()
+                            )
+                        })?;
                     rgb.into()
                 }
                 None => pixels,
             };
             metadata["width"] = pixels.width().into();
             metadata["height"] = pixels.height().into();
-            media::save_image(&j.output, &s.format, pixels)?;
+            if upscaled {
+                media::replace_image(&j.output, &s.format, pixels)?;
+            } else {
+                media::save_image(&j.output, &s.format, pixels)?;
+            }
         }
         Ok(metadata)
     }
@@ -440,7 +513,10 @@ impl Engine {
             let vae = ups
                 .vae
                 .as_ref()
-                .context("Kandinsky ImageSR에는 FLUX VAE(ae.safetensors)가 필요합니다")?;
+                .context(crate::tr!(
+                    "Kandinsky ImageSR에는 FLUX VAE(ae.safetensors)가 필요합니다",
+                    "Kandinsky ImageSR requires a FLUX VAE (ae.safetensors)"
+                ))?;
             let factor = match ups.scale.round() as u32 {
                 1 => 1,
                 4 => 4,
@@ -463,7 +539,14 @@ impl Engine {
             (a.sd_upscaler_set_progress_callback)(upscaler.0, progress, null_mut(), null_mut())
         })?;
         let native = unsafe { (a.sd_upscaler_get_scale)(upscaler.0) };
-        ensure!(native > 0, "업스케일 배율을 읽지 못했습니다");
+        ensure!(
+            native > 0,
+            "{}",
+            crate::tr!(
+                "업스케일 배율을 읽지 못했습니다",
+                "Could not read upscale factor"
+            )
+        );
         // The model scale is fixed, so repeats reach the requested factor and any
         // remainder is finished with a Lanczos resize.
         let unit = f64::from(native);
@@ -473,16 +556,25 @@ impl Engine {
         }
         let total = unit.powi(repeats as i32) as f32;
         let (w, h) = image.dimensions();
+        // sd_upscale enforces the same limits on this native-scale output.
         scaled_dimensions(w, h, total)?;
         let opt = a.options(unsafe { (a.sd_upscale_opt_create)() })?;
         opt.tensor("image", 3, w, h, image.as_raw())?;
         opt.set("repeats", repeats as i64)?;
         let mut result = null_mut();
         a.check(unsafe { (a.sd_upscale)(upscaler.0, opt.1.0, &mut result) })?;
-        ensure!(!result.is_null(), "업스케일 결과 없음");
+        ensure!(
+            !result.is_null(),
+            "{}",
+            crate::tr!("업스케일 결과 없음", "No upscale result")
+        );
         let owned = Owned(result, a.sd_result_free);
         let t = unsafe { (a.sd_result_get_image)(owned.0, 0) };
-        ensure!(!t.is_null(), "업스케일 결과 없음");
+        ensure!(
+            !t.is_null(),
+            "{}",
+            crate::tr!("업스케일 결과 없음", "No upscale result")
+        );
         let bytes = unsafe { a.bytes(t, &owned) }?;
         let pixels = media::decode_image(
             unsafe { (a.sd_tensor_dim)(t, 1) as u32 },
@@ -541,7 +633,14 @@ impl Engine {
         let source = CString::new(kandinsky_upscale_script(dit, vae, &input, &output, factor))?;
         let a = &self.api;
         let dgl = unsafe { (a.sd_ctx_get_dgl_ctx)(self.ctx.as_ref().unwrap().0) };
-        ensure!(!dgl.is_null(), "업스케일 컨텍스트를 만들지 못했습니다");
+        ensure!(
+            !dgl.is_null(),
+            "{}",
+            crate::tr!(
+                "업스케일 컨텍스트를 만들지 못했습니다",
+                "Could not create upscale context"
+            )
+        );
         let mut result = null_mut();
         let status = unsafe { (a.sd_dgl_run)(dgl, source.as_ptr(), null_mut(), 0, &mut result) };
         if status != 0 {
@@ -553,16 +652,36 @@ impl Engine {
                     .to_string_lossy()
                     .into_owned()
             };
-            bail!("Kandinsky ImageSR 업스케일 실패 ({status}) {message}");
+            bail!(
+                "{}",
+                crate::tr!(
+                    "Kandinsky ImageSR 업스케일 실패 ({}) {}",
+                    "Kandinsky ImageSR upscale failed ({}) {}",
+                    status,
+                    message
+                )
+            );
         }
         let _owned = Owned(result, a.sd_dgl_result_free);
         let pixels = image::open(&output)
-            .with_context(|| format!("업스케일 출력을 찾지 못했습니다 {}", output.display()))?
+            .with_context(|| {
+                crate::tr!(
+                    "업스케일 출력을 찾지 못했습니다 {}",
+                    "Upscale output not found {}",
+                    output.display()
+                )
+            })?
             .into_rgb8();
         ensure!(
             pixels.dimensions() == (tw, th),
-            "업스케일 출력 크기가 다릅니다 {:?} (기대 {tw}×{th})",
-            pixels.dimensions()
+            "{}",
+            crate::tr!(
+                "업스케일 출력 크기가 다릅니다 {:?} (기대 {}×{})",
+                "Upscale output size mismatch {:?} (expected {}×{})",
+                pixels.dimensions(),
+                tw,
+                th
+            )
         );
         Ok(pixels)
     }
@@ -573,12 +692,12 @@ impl Engine {
         s: &Settings,
         adapters: &[(PathBuf, f32, bool)],
     ) -> Result<bool> {
-        let a = &self.api;
         let key = serde_json::to_string(&(&model.files, s.vram, adapters, s.sage, s.batched_cfg))?;
         if self.ctx.is_some() && key == self.key {
             return Ok(true);
         }
-        self.ctx = None;
+        self.release();
+        let a = &self.api;
         let opts = a.options(unsafe { (a.sd_ctx_opt_create)() })?;
         for (k, p) in &model.files {
             opts.set(k, p.to_string_lossy().as_ref())?
@@ -608,6 +727,7 @@ impl Engine {
         a.check(unsafe {
             (a.sd_ctx_set_progress_callback)(ctx, progress, null_mut(), null_mut())
         })?;
+        *self.cancel.ctx.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctx as usize);
         self.ctx = Some(owned);
         self.key = key;
         Ok(false)
@@ -615,10 +735,17 @@ impl Engine {
 
     pub fn generate_text(&mut self, j: &TextJob) -> Result<String> {
         // Free cached image weights before loading the standalone MOSS encoder.
-        self.ctx = None;
+        self.release();
         let a = &self.api;
         let dgl = unsafe { (a.sd_dgl_ctx_create_once)() };
-        ensure!(!dgl.is_null(), "텍스트 인코더 컨텍스트를 만들지 못했습니다");
+        ensure!(
+            !dgl.is_null(),
+            "{}",
+            crate::tr!(
+                "텍스트 인코더 컨텍스트를 만들지 못했습니다",
+                "Could not create text encoder context"
+            )
+        );
         let _ctx = Owned(dgl, a.sd_dgl_ctx_free);
         let vram = CString::new(j.vram.to_string())?;
         for (key, value) in [
@@ -628,12 +755,19 @@ impl Engine {
         ] {
             ensure!(
                 unsafe { (a.sd_dgl_ctx_set)(dgl, key.as_ptr(), value.as_ptr()) },
-                "MOSS Image 설정 실패 {key:?}"
+                "{}",
+                crate::tr!(
+                    "MOSS Image 설정 실패 {:?}",
+                    "MOSS Image configuration failed {:?}",
+                    key
+                )
             );
         }
         let source = CString::new(text_gen_script(j))?;
         let mut result = null_mut();
+        *self.cancel.dgl.lock().unwrap_or_else(|e| e.into_inner()) = Some(dgl as usize);
         let status = unsafe { (a.sd_dgl_run)(dgl, source.as_ptr(), null_mut(), 0, &mut result) };
+        *self.cancel.dgl.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if status != 0 {
             let error = unsafe { (a.sd_dgl_error)() };
             let message = if error.is_null() {
@@ -643,7 +777,15 @@ impl Engine {
                     .to_string_lossy()
                     .into_owned()
             };
-            bail!("프롬프트 확장 실패 ({status}) {message}");
+            bail!(
+                "{}",
+                crate::tr!(
+                    "프롬프트 확장 실패 ({}) {}",
+                    "Prompt enhancement failed ({}) {}",
+                    status,
+                    message
+                )
+            );
         }
         let owned = Owned(result, a.sd_dgl_result_free);
         let root = unsafe { (a.sd_dgl_result_root)(owned.0) };
@@ -652,7 +794,11 @@ impl Engine {
         let status = unsafe { (a.sd_dgl_value_get_string)(root, &mut text, &mut size) };
         ensure!(
             status == 0 && !text.is_null(),
-            "프롬프트 확장 결과를 읽지 못했습니다"
+            "{}",
+            crate::tr!(
+                "프롬프트 확장 결과를 읽지 못했습니다",
+                "Could not read prompt enhancement result"
+            )
         );
         let bytes = unsafe { slice::from_raw_parts(text as *const u8, size) };
         Ok(String::from_utf8_lossy(bytes).into_owned())
@@ -713,7 +859,13 @@ fn scaled_dimensions(w: u32, h: u32, scale: f32) -> Result<(u32, u32)> {
     let th = (h as f32 * scale).round().max(1.) as u32;
     ensure!(
         tw <= 16384 && th <= 16384 && u64::from(tw) * u64::from(th) <= 64 * 1024 * 1024,
-        "업스케일 출력이 너무 큽니다 ({tw}×{th})"
+        "{}",
+        crate::tr!(
+            "업스케일 출력이 너무 큽니다 ({}×{})",
+            "Upscale output is too large ({}×{})",
+            tw,
+            th
+        )
     );
     Ok((tw, th))
 }

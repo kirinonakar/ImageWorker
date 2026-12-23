@@ -4,7 +4,7 @@ use anyhow::{Context as _, Result, ensure};
 use async_channel::Sender;
 use editor::BlockEditor;
 use gpui::{Context, prelude::*, *};
-use imageworker::{session::Session, *};
+use imageworker::{session::Session, tr, *};
 use serde_json::{Value, json};
 use std::{
     cell::Cell,
@@ -27,39 +27,6 @@ const SOFT: u32 = 0x9eacbf;
 const ACCENT: u32 = 0x4da3ff;
 const GREEN: u32 = 0x2eb872;
 const FONT: &str = "Malgun Gothic";
-static ENGLISH: AtomicBool = AtomicBool::new(false);
-fn english() -> bool {
-    ENGLISH.load(Ordering::Relaxed)
-}
-fn t(ko: &'static str, en: &'static str) -> &'static str {
-    if english() { en } else { ko }
-}
-/// Windows 표시 언어가 한국어인지 확인한다(기본 LANGID 0x12).
-fn system_korean() -> bool {
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetUserDefaultUILanguage() -> u16;
-    }
-    (unsafe { GetUserDefaultUILanguage() } & 0x3ff) == 0x12
-}
-/// 저장된 언어("ko"/"en")를 적용한다. 값이 없으면 Windows 표시 언어를 따른다.
-fn apply_language(saved: Option<&str>) {
-    let en = match saved {
-        Some("en") => true,
-        Some("ko") => false,
-        _ => !system_korean(),
-    };
-    ENGLISH.store(en, Ordering::Relaxed);
-}
-macro_rules! tr {
-    ($ko:literal, $en:literal $(, $arg:expr)* $(,)?) => {
-        if english() {
-            format!($en $(, $arg)*)
-        } else {
-            format!($ko $(, $arg)*)
-        }
-    };
-}
 type Field = Entity<BlockEditor>;
 fn field(text: impl ToString, cx: &mut Context<Studio>) -> Field {
     cx.new(|cx| BlockEditor::new(text.to_string(), font(FONT), cx))
@@ -336,6 +303,7 @@ enum Command {
     Resize(ResizeJob),
     Cuda(PathBuf),
     Clear,
+    Reset,
 }
 enum Event {
     Loaded(Result<(Config, Catalog)>),
@@ -456,7 +424,7 @@ fn mci(command: &str) -> Result<()> {
     }
     let wide: Vec<u16> = command.encode_utf16().chain([0]).collect();
     let code = unsafe { mciSendStringW(wide.as_ptr(), std::ptr::null_mut(), 0, 0) };
-    ensure!(code == 0, "MCI 오류 {code}");
+    ensure!(code == 0, "{}", tr!("MCI 오류 {}", "MCI error {}", code));
     Ok(())
 }
 /// FFmpeg로 영상을 디코딩해 GUI로 프레임을 보낸다. 수신자가 사라지면 멈춘다.
@@ -1003,9 +971,9 @@ impl Studio {
                         let total = jobs.len();
                         for (index, job) in jobs.into_iter().enumerate() {
                             let input = job.input.clone();
-                            let result = session.run(&job, |s| {
-                                send.send_blocking(Event::Progress(s.into())).is_ok()
-                                    && !stop.load(Ordering::Relaxed)
+                            let result = session.run(&job, &stop, |s| {
+                                stop.load(Ordering::Relaxed)
+                                    || send.send_blocking(Event::Progress(s.into())).is_ok()
                             });
                             let last = index + 1 == total
                                 || result.is_err()
@@ -1027,6 +995,7 @@ impl Studio {
                         session.clear();
                         let _ = send.send_blocking(Event::Cleared);
                     }
+                    Command::Reset => session.clear(),
                     Command::Cuda(cuda) => session.set_cuda(cuda),
                     Command::Enhance(job) => {
                         let result = session.generate_text(&job);
@@ -4303,14 +4272,17 @@ impl Render for Studio {
                             .h(px(28.))
                             .on_click(cx.listener(|s, _, _, cx| {
                                 let en = !english();
-                                ENGLISH.store(en, Ordering::Relaxed);
                                 s.cfg.lang = Some(if en { "en" } else { "ko" }.into());
+                                apply_language(s.cfg.lang.as_deref());
                                 // Loaded 이전에 저장하면 기본 설정으로 덮어쓰므로 막는다.
                                 if !s.cat.models.is_empty()
                                     && let Err(e) = s.cfg.save()
                                 {
                                     s.fail(e)
                                 }
+                                // 워커가 이전 언어로 실행 중이면 새 언어로 다시 시작한다.
+                                s.warm = false;
+                                let _ = s.commands.send(Command::Reset);
                                 cx.notify()
                             })),
                     )

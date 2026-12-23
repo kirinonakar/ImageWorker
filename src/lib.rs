@@ -4,6 +4,7 @@ use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 use walkdir::WalkDir;
@@ -15,6 +16,47 @@ pub mod sysmon;
 pub const ROOT: &str = r"D:\ComfyUI_windows_portable\ComfyUI\models";
 pub const DEFAULT_NEGATIVE: &str =
     "low quality, worst quality, normal quality, extra limbs, mutated, blurry";
+static ENGLISH: AtomicBool = AtomicBool::new(false);
+
+/// Returns true when English messages are active.
+pub fn english() -> bool {
+    ENGLISH.load(Ordering::Relaxed)
+}
+
+/// Uses the saved language ("ko"/"en"); unset follows the Windows display language.
+pub fn apply_language(saved: Option<&str>) {
+    let en = match saved {
+        Some("en") => true,
+        Some("ko") => false,
+        _ => !system_korean(),
+    };
+    ENGLISH.store(en, Ordering::Relaxed);
+}
+
+/// Windows 표시 언어가 한국어인지 확인한다(기본 LANGID 0x12).
+fn system_korean() -> bool {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetUserDefaultUILanguage() -> u16;
+    }
+    (unsafe { GetUserDefaultUILanguage() } & 0x3ff) == 0x12
+}
+
+/// Picks Korean or English text for the current language.
+pub fn t(ko: &'static str, en: &'static str) -> &'static str {
+    if english() { en } else { ko }
+}
+
+#[macro_export]
+macro_rules! tr {
+    ($ko:literal, $en:literal $(, $arg:expr)* $(,)?) => {
+        if $crate::english() {
+            format!($en $(, $arg)*)
+        } else {
+            format!($ko $(, $arg)*)
+        }
+    };
+}
 pub fn home() -> PathBuf {
     std::env::var_os("IMAGEWORKER_HOME")
         .map(PathBuf::from)
@@ -429,8 +471,12 @@ impl Catalog {
     pub fn scan(root: &Path) -> Result<Self> {
         ensure!(
             root.is_dir(),
-            "모델 폴더를 찾을 수 없습니다 {}",
+            "{}",
+            tr!(
+                "모델 폴더를 찾을 수 없습니다 {}",
+                "Model folder not found {}",
             root.display()
+            )
         );
         let root = std::path::absolute(root)?;
         let mut cat = Self::default();
@@ -704,11 +750,23 @@ impl Catalog {
             llm_path: self
                 .moss_llm
                 .clone()
-                .with_context(|| format!("MOSS Image 텍스트 인코더 누락: {MOSS_LLM}"))?,
+                .with_context(|| {
+                    tr!(
+                        "MOSS Image 텍스트 인코더 누락: {}",
+                        "MOSS Image text encoder missing: {}",
+                        MOSS_LLM
+                    )
+                })?,
             tokenizer: self
                 .moss_tokenizer
                 .clone()
-                .with_context(|| format!("MOSS Image 토크나이저 누락: {MOSS_TOKENIZER}"))?,
+                .with_context(|| {
+                    tr!(
+                        "MOSS Image 토크나이저 누락: {}",
+                        "MOSS Image tokenizer missing: {}",
+                        MOSS_TOKENIZER
+                    )
+                })?,
             vram,
             prompt: prompt.trim().to_owned(),
             system: ENHANCE_SYSTEM_PROMPT.to_string(),
@@ -722,23 +780,36 @@ impl Catalog {
         })
     }
     pub fn find(&self, query: &str) -> Result<&Model> {
-        ensure!(!query.trim().is_empty(), "모델을 선택하세요");
+        ensure!(
+            !query.trim().is_empty(),
+            "{}",
+            tr!("모델을 선택하세요", "Select a model")
+        );
         let q = query.to_lowercase();
         let mut hits = self.models.iter().filter(|m| {
             m.id.to_lowercase().contains(&q) || format!("{:?}", m.family).to_lowercase() == q
         });
-        let m = hits.next().context("모델을 찾을 수 없습니다")?;
+        let m = hits
+            .next()
+            .context(tr!("모델을 찾을 수 없습니다", "Model not found"))?;
         if hits.next().is_some() {
             return self
                 .models
                 .iter()
                 .find(|m| m.id.eq_ignore_ascii_case(query))
-                .context("두 개 이상 일치합니다. models 목록의 id를 사용하세요");
+                .context(tr!(
+                    "두 개 이상 일치합니다. models 목록의 id를 사용하세요",
+                    "More than one match. Use an id from the models list"
+                ));
         }
         Ok(m)
     }
     pub fn upscaler(&self, query: &str) -> Result<&Upscaler> {
-        ensure!(!query.trim().is_empty(), "업스케일 모델을 선택하세요");
+        ensure!(
+            !query.trim().is_empty(),
+            "{}",
+            tr!("업스케일 모델을 선택하세요", "Select an upscale model")
+        );
         if let Some(found) = self.upscalers.get(query) {
             return Ok(found);
         }
@@ -748,11 +819,23 @@ impl Catalog {
             .iter()
             .filter(|(id, _)| id.to_lowercase().contains(&q))
             .collect();
-        ensure!(!hits.is_empty(), "업스케일 모델을 찾을 수 없습니다: {query}");
+        ensure!(
+            !hits.is_empty(),
+            "{}",
+            tr!(
+                "업스케일 모델을 찾을 수 없습니다: {}",
+                "Upscale model not found: {}",
+                query
+            )
+        );
         ensure!(
             hits.len() == 1,
-            "두 개 이상 일치합니다. upscalers 목록의 id를 사용하세요 {:?}",
-            hits.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>()
+            "{}",
+            tr!(
+                "두 개 이상 일치합니다. upscalers 목록의 id를 사용하세요 {:?}",
+                "More than one match. Use an id from the upscalers list {:?}",
+                hits.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>()
+            )
         );
         Ok(hits[0].1)
     }
@@ -787,21 +870,30 @@ impl UpscaleJob {
     pub fn validate(&self) -> Result<()> {
         ensure!(
             self.input.is_file(),
-            "파일을 찾을 수 없습니다 {}",
-            self.input.display()
+            "{}",
+            tr!("파일을 찾을 수 없습니다 {}", "File not found {}", self.input.display())
         );
         ensure!(
             self.upscale.path.is_file(),
-            "업스케일 모델을 찾을 수 없습니다 {}",
-            self.upscale.path.display()
+            "{}",
+            tr!(
+                "업스케일 모델을 찾을 수 없습니다 {}",
+                "Upscale model not found {}",
+                self.upscale.path.display()
+            )
         );
         ensure!(
             matches!(self.format.as_str(), "png" | "jpeg" | "webp"),
-            "이미지 형식 오류"
+            "{}",
+            tr!("이미지 형식 오류", "Invalid image format")
         );
         ensure!(
             (0.0..=8.0).contains(&self.upscale.scale),
-            "업스케일 배율은 0~8 사이여야 합니다"
+            "{}",
+            tr!(
+                "업스케일 배율은 0~8 사이여야 합니다",
+                "Upscale factor must be between 0 and 8"
+            )
         );
         let ext = self
             .output
@@ -811,17 +903,29 @@ impl UpscaleJob {
             .to_lowercase();
         ensure!(
             ext == self.format || (self.format == "jpeg" && ext == "jpg"),
-            "출력 확장자가 형식과 다릅니다"
+            "{}",
+            tr!(
+                "출력 확장자가 형식과 다릅니다",
+                "Output extension does not match format"
+            )
         );
         ensure!(
             !self.output.exists(),
-            "이미 존재하는 파일입니다 {}",
-            self.output.display()
+            "{}",
+            tr!(
+                "이미 존재하는 파일입니다 {}",
+                "File already exists {}",
+                self.output.display()
+            )
         );
         if self.upscale.diffusion {
             ensure!(
                 self.upscale.vae.is_some(),
-                "Kandinsky ImageSR에는 FLUX VAE(ae.safetensors)가 필요합니다"
+                "{}",
+                tr!(
+                    "Kandinsky ImageSR에는 FLUX VAE(ae.safetensors)가 필요합니다",
+                    "Kandinsky ImageSR requires a FLUX VAE (ae.safetensors)"
+                )
             );
         }
         Ok(())
@@ -846,32 +950,60 @@ impl Job {
     pub fn validate(&self) -> Result<()> {
         let s = &self.settings;
         let m = &self.model;
-        ensure!(m.missing.is_empty(), "누락된 파일 {:?}", m.missing);
-        ensure!(!self.prompt.trim().is_empty(), "프롬프트를 입력하세요");
+        ensure!(
+            m.missing.is_empty(),
+            "{}",
+            tr!("누락된 파일 {:?}", "Missing files {:?}", m.missing)
+        );
+        ensure!(
+            !self.prompt.trim().is_empty(),
+            "{}",
+            tr!("프롬프트를 입력하세요", "Enter a prompt")
+        );
         s.validate(m)?;
         let edit = self.mask.is_some() || self.region.is_some();
         ensure!(
             !edit || (!m.video() && self.input.is_some()),
-            "영역 편집은 입력 이미지가 필요합니다"
+            "{}",
+            tr!(
+                "영역 편집은 입력 이미지가 필요합니다",
+                "Region editing requires an input image"
+            )
         );
         ensure!(
             !(self.mask.is_some() && self.region.is_some()),
-            "마스크와 영역 중 하나만 지정하세요"
+            "{}",
+            tr!(
+                "마스크와 영역 중 하나만 지정하세요",
+                "Specify either a mask or a region"
+            )
         );
         if let Some([x, y, w, h]) = self.region {
             ensure!(
                 w > 0 && h > 0 && x.saturating_add(w) <= s.width && y.saturating_add(h) <= s.height,
-                "영역 범위를 확인하세요"
+                "{}",
+                tr!("영역 범위를 확인하세요", "Check the region bounds")
             )
         }
         if m.id.contains("inpaint") {
-            ensure!(edit, "inpaint 모델에 마스크가 필요합니다")
+            ensure!(
+                edit,
+                "{}",
+                tr!(
+                    "inpaint 모델에 마스크가 필요합니다",
+                    "Inpaint models require a mask"
+                )
+            )
         }
 
         if m.family == Wan22 {
             ensure!(
                 m.id.to_lowercase().contains("i2v") == self.input.is_some(),
-                "이미지 입력에는 Wan I2V, 텍스트 입력에는 T2V를 선택하세요"
+                "{}",
+                tr!(
+                    "이미지 입력에는 Wan I2V, 텍스트 입력에는 T2V를 선택하세요",
+                    "Use Wan I2V for image input and T2V for text input"
+                )
             )
         }
         let ext = self
@@ -882,21 +1014,44 @@ impl Job {
             .to_lowercase();
         ensure!(
             ext == s.format || (s.format == "jpeg" && ext == "jpg"),
-            "출력 확장자가 형식과 다릅니다"
+            "{}",
+            tr!(
+                "출력 확장자가 형식과 다릅니다",
+                "Output extension does not match format"
+            )
         );
         ensure!(
             !self.output.exists(),
-            "이미 존재하는 파일입니다 {}",
-            self.output.display()
+            "{}",
+            tr!(
+                "이미 존재하는 파일입니다 {}",
+                "File already exists {}",
+                self.output.display()
+            )
         );
         for path in self.input.iter().chain(self.mask.iter()) {
-            ensure!(path.is_file(), "파일을 찾을 수 없습니다 {}", path.display())
+            ensure!(
+                path.is_file(),
+                "{}",
+                tr!("파일을 찾을 수 없습니다 {}", "File not found {}", path.display())
+            )
         }
         if let Some(ups) = &self.upscale {
-            ensure!(!m.video(), "동영상 모델은 업스케일을 지원하지 않습니다");
+            ensure!(
+                !m.video(),
+                "{}",
+                tr!(
+                    "동영상 모델은 업스케일을 지원하지 않습니다",
+                    "Video models do not support upscaling"
+                )
+            );
             ensure!(
                 !ups.diffusion || ups.vae.is_some(),
-                "Kandinsky ImageSR에는 FLUX VAE(ae.safetensors)가 필요합니다"
+                "{}",
+                tr!(
+                    "Kandinsky ImageSR에는 FLUX VAE(ae.safetensors)가 필요합니다",
+                    "Kandinsky ImageSR requires a FLUX VAE (ae.safetensors)"
+                )
             );
         }
         Ok(())
@@ -919,7 +1074,11 @@ impl Request {
     pub fn job(self, cat: &Catalog, cfg: &Config) -> Result<Job> {
         ensure!(
             !(self.output.is_some() && self.output_dir.is_some()),
-            "output과 output_dir 중 하나만 지정하세요"
+            "{}",
+            tr!(
+                "output과 output_dir 중 하나만 지정하세요",
+                "Specify either output or output_dir"
+            )
         );
         let m = cat.find(&self.model)?;
         let mut v = serde_json::to_value(cfg.settings(m))?;
@@ -962,7 +1121,7 @@ impl Request {
             adapters.push((
                 cat.loras
                     .get(&l.name)
-                    .context(format!("LoRA 누락 {}", l.name))?
+                    .context(tr!("LoRA 누락 {}", "Missing LoRA {}", l.name))?
                     .clone(),
                 l.weight,
                 l.high,
@@ -972,11 +1131,22 @@ impl Request {
             None
         } else {
             let ups = cat.upscaler(&s.upscale)?;
-            ensure!(!m.video(), "동영상 모델은 업스케일할 수 없습니다");
+            ensure!(
+                !m.video(),
+                "{}",
+                tr!(
+                    "동영상 모델은 업스케일할 수 없습니다",
+                    "Video models cannot be upscaled"
+                )
+            );
             if ups.diffusion() {
                 ensure!(
                     matches!(s.upscale_scale, 0. | 1. | 2. | 4.),
-                    "Kandinsky ImageSR 배율은 0(기본 2), 1, 2, 4만 지원합니다"
+                    "{}",
+                    tr!(
+                        "Kandinsky ImageSR 배율은 0(기본 2), 1, 2, 4만 지원합니다",
+                        "Kandinsky ImageSR supports only scales 0 (default 2), 1, 2, and 4"
+                    )
                 );
             }
             Some(Upscale {
@@ -1012,14 +1182,22 @@ impl Settings {
         let s = self;
         ensure!(
             !s.hires_fix || m.family == Family::Sdxl,
-            "Hires fix는 SDXL에서만 사용할 수 있습니다"
+            "{}",
+            tr!(
+                "Hires fix는 SDXL에서만 사용할 수 있습니다",
+                "Hires fix is available only for SDXL"
+            )
         );
         ensure!(
             (64..=4096).contains(&s.width)
                 && (64..=4096).contains(&s.height)
                 && s.width.is_multiple_of(16)
                 && s.height.is_multiple_of(16),
-            "가로·세로는 64~4096 사이 16의 배수"
+            "{}",
+            tr!(
+                "가로·세로는 64~4096 사이 16의 배수",
+                "Width and height must be multiples of 16 between 64 and 4096"
+            )
         );
         ensure!(
             (1..=200).contains(&s.steps)
@@ -1028,7 +1206,11 @@ impl Settings {
                 && s.strength <= 1.
                 && (-32.0..=128.).contains(&s.vram)
                 && s.seed >= -1,
-            "steps / cfg / strength / vram / seed 범위 오류"
+            "{}",
+            tr!(
+                "steps / cfg / strength / vram / seed 범위 오류",
+                "steps / cfg / strength / vram / seed out of range"
+            )
         );
         if m.video() {
             ensure!(
@@ -1036,27 +1218,41 @@ impl Settings {
                     && (1..=60).contains(&s.fps)
                     && (2..=481).contains(&s.frames)
                     && s.width as u64 * s.height as u64 * s.frames as u64 <= 512_000_000,
-                "동영상 설정 범위 오류"
+                "{}",
+                tr!("동영상 설정 범위 오류", "Video settings out of range")
             );
         } else {
             ensure!(
                 matches!(s.format.as_str(), "png" | "jpeg" | "webp"),
-                "이미지 형식 오류"
+                "{}",
+                tr!("이미지 형식 오류", "Invalid image format")
             )
         }
         ensure!(
             !s.sampler.trim().is_empty() && !s.scheduler.trim().is_empty(),
-            "샘플러와 스케줄러를 지정하세요"
+            "{}",
+            tr!(
+                "샘플러와 스케줄러를 지정하세요",
+                "Specify a sampler and scheduler"
+            )
         );
         for l in &s.loras {
             ensure!(
                 (-4.0..=4.).contains(&l.weight) && (!l.high || m.family == Wan22),
-                "LoRA 강도 또는 high 설정 오류"
+                "{}",
+                tr!(
+                    "LoRA 강도 또는 high 설정 오류",
+                    "Invalid LoRA strength or high setting"
+                )
             );
         }
         ensure!(
             (0.0..=8.0).contains(&s.upscale_scale),
-            "업스케일 배율은 0~8 사이여야 합니다"
+            "{}",
+            tr!(
+                "업스케일 배율은 0~8 사이여야 합니다",
+                "Upscale factor must be between 0 and 8"
+            )
         );
         Ok(())
     }

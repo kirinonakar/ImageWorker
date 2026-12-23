@@ -3,8 +3,12 @@ use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Write},
     os::windows::process::CommandExt,
-    process::{Child, ChildStdout, Command, Stdio},
-    sync::mpsc,
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -12,16 +16,35 @@ pub const IDLE: Duration = Duration::from_secs(600);
 pub const DEFAULT_CUDA: &str =
     r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0\bin\x64";
 pub fn worker() -> Result<()> {
+    let cancel = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel();
+    let stop = cancel.clone();
     thread::spawn(move || {
         for line in std::io::stdin().lock().lines() {
             let Ok(line) = line else { break };
+            // 취소 요청은 작업 실행 중에 도착하므로 입력 스레드에서 바로 처리한다.
+            if let Ok(value) = serde_json::from_str::<Value>(&line)
+                && value.get("cancel").is_some()
+            {
+                stop.store(true, Ordering::SeqCst);
+                continue;
+            }
             if tx.send(line).is_err() {
                 break;
             }
         }
     });
     let mut engine = engine::Engine::new()?;
+    let handle = engine.cancel_handle();
+    let watch = cancel.clone();
+    thread::spawn(move || {
+        loop {
+            if watch.load(Ordering::SeqCst) {
+                handle.request();
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    });
     while let Ok(line) = rx.recv_timeout(IDLE) {
         let value: Value = serde_json::from_str(&line)?;
         if let Some(text_job) = value.get("text_generation") {
@@ -33,6 +56,7 @@ pub fn worker() -> Result<()> {
             };
             println!("@text {result}");
             std::io::stdout().flush()?;
+            cancel.store(false, Ordering::SeqCst);
             continue;
         }
         if let Some(job) = value.get("upscale_job") {
@@ -49,6 +73,7 @@ pub fn worker() -> Result<()> {
             };
             println!("@result {result}");
             std::io::stdout().flush()?;
+            cancel.store(false, Ordering::SeqCst);
             if result.get("error").is_some() {
                 break;
             }
@@ -56,7 +81,9 @@ pub fn worker() -> Result<()> {
         }
         let j: Job = serde_json::from_value(value)?;
         let start = Instant::now();
-        let result = match engine.run(&j) {
+        let outcome = engine.run(&j);
+        let stopped = cancel.swap(false, Ordering::SeqCst);
+        let result = match outcome {
             Ok(mut info) => {
                 info["path"] = json!(j.output);
                 info["seed"] = j.settings.seed.into();
@@ -64,11 +91,13 @@ pub fn worker() -> Result<()> {
                 info["pid"] = std::process::id().into();
                 info
             }
+            Err(e) if stopped => json!({"error": format!("{e:#}"), "cancelled": true}),
             Err(e) => json!({"error":format!("{e:#}")}),
         };
         println!("@result {result}");
         std::io::stdout().flush()?;
-        if result.get("error").is_some() {
+        // 취소는 워커를 유지해 다음 생성이 모델을 다시 읽지 않게 한다.
+        if result.get("error").is_some() && result.get("cancelled").is_none() {
             break;
         }
     }
@@ -76,6 +105,7 @@ pub fn worker() -> Result<()> {
 }
 struct Process {
     child: Child,
+    stdin: Arc<Mutex<ChildStdin>>,
     stdout: BufReader<ChildStdout>,
     last: Instant,
 }
@@ -83,6 +113,13 @@ impl Drop for Process {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+/// Signals the cancellation watcher when a job finishes.
+struct Finish<'a>(&'a AtomicBool);
+impl Drop for Finish<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
     }
 }
 #[derive(Default)]
@@ -124,53 +161,104 @@ impl Session {
         let mut child = Command::new(exe)
             .arg("worker")
             .env("PATH", std::env::join_paths(paths)?)
+            .env(
+                "IMAGEWORKER_LANG",
+                if crate::english() { "en" } else { "ko" },
+            )
             .creation_flags(0x08000000)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()?;
+        let stdin = child.stdin.take().unwrap();
         let stdout = BufReader::new(child.stdout.take().unwrap());
         self.process = Some(Process {
             child,
+            stdin: Arc::new(Mutex::new(stdin)),
             stdout,
             last: Instant::now(),
         });
         Ok(())
     }
-    pub fn run(&mut self, job: &Job, mut update: impl FnMut(&str) -> bool) -> Result<Value> {
+    pub fn run(
+        &mut self,
+        job: &Job,
+        cancel: &AtomicBool,
+        mut update: impl FnMut(&str) -> bool,
+    ) -> Result<Value> {
         job.validate()?;
         ensure!(
             !job.model.video() || media::ffmpeg_available(),
-            "FFmpeg가 PATH에 필요합니다. 영상 생성을 시작하기 전에 설치를 확인하세요"
+            "{}",
+            crate::tr!(
+                "FFmpeg가 PATH에 필요합니다. 영상 생성을 시작하기 전에 설치를 확인하세요",
+                "FFmpeg must be on PATH. Install it before starting video generation"
+            )
         );
         if !self.active() {
             self.spawn()?;
         }
         let mut p = self.process.take().unwrap();
-        let stdin = p.child.stdin.as_mut().unwrap();
-        serde_json::to_writer(&mut *stdin, job)?;
-        stdin.write_all(b"\n")?;
-        stdin.flush()?;
-        let mut line = String::new();
-        loop {
-            line.clear();
-            if p.stdout.read_line(&mut line)? == 0 {
-                let status = p.child.wait()?;
-                bail!("CUDA 작업 프로세스 종료 {status}. DLL과 CUDA 설치를 확인하세요")
-            }
-            if let Some((_, body)) = line.split_once("@result ") {
-                let result: Value = serde_json::from_str(body)?;
-                if let Some(error) = result.get("error") {
-                    bail!("{}", error.as_str().unwrap_or("generation failed"))
-                }
-                p.last = Instant::now();
-                self.process = Some(p);
-                return Ok(result);
-            }
-            if let Some((_, s)) = line.split_once("@progress ") {
-                ensure!(update(s.trim()), "취소됨")
-            }
+        {
+            let mut stdin = p.stdin.lock().unwrap_or_else(|e| e.into_inner());
+            serde_json::to_writer(&mut *stdin, job)?;
+            stdin.write_all(b"\n")?;
+            stdin.flush()?;
         }
+        // 진행 이벤트를 기다리지 않고 취소를 워커에 전달해 협조적으로 멈춘다.
+        let finished = AtomicBool::new(false);
+        let mut keep = false;
+        let outcome = thread::scope(|scope| -> Result<Value> {
+            let stdin = p.stdin.clone();
+            let finished = &finished;
+            scope.spawn(move || {
+                while !finished.load(Ordering::Relaxed) {
+                    if cancel.load(Ordering::Relaxed) {
+                        let mut out = stdin.lock().unwrap_or_else(|e| e.into_inner());
+                        let _ = out.write_all(b"{\"cancel\":true}\n");
+                        let _ = out.flush();
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+            });
+            let _done = Finish(finished);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if p.stdout.read_line(&mut line)? == 0 {
+                    let status = p.child.wait()?;
+                    bail!(
+                        "{}",
+                        crate::tr!(
+                            "CUDA 작업 프로세스 종료 {}. DLL과 CUDA 설치를 확인하세요",
+                            "CUDA worker process exited {}. Check the DLL and CUDA installation",
+                            status
+                        )
+                    )
+                }
+                if let Some((_, body)) = line.split_once("@result ") {
+                    let result: Value = serde_json::from_str(body)?;
+                    if let Some(error) = result.get("error") {
+                        if result.get("cancelled").and_then(Value::as_bool) == Some(true) {
+                            // 취소된 워커는 계속 재사용한다.
+                            keep = true;
+                            bail!("{}", crate::tr!("취소됨", "Cancelled"))
+                        }
+                        bail!("{}", error.as_str().unwrap_or("generation failed"))
+                    }
+                    return Ok(result);
+                }
+                if let Some((_, s)) = line.split_once("@progress ") {
+                    ensure!(update(s.trim()), "{}", crate::tr!("취소됨", "Cancelled"))
+                }
+            }
+        });
+        if outcome.is_ok() || keep {
+            p.last = Instant::now();
+            self.process = Some(p);
+        }
+        outcome
     }
     pub fn upscale(&mut self, job: &UpscaleJob, mut update: impl FnMut(&str) -> bool) -> Result<Value> {
         job.validate()?;
@@ -178,16 +266,25 @@ impl Session {
             self.spawn()?;
         }
         let mut p = self.process.take().unwrap();
-        let stdin = p.child.stdin.as_mut().unwrap();
-        serde_json::to_writer(&mut *stdin, &json!({ "upscale_job": job }))?;
-        stdin.write_all(b"\n")?;
-        stdin.flush()?;
+        {
+            let mut stdin = p.stdin.lock().unwrap_or_else(|e| e.into_inner());
+            serde_json::to_writer(&mut *stdin, &json!({ "upscale_job": job }))?;
+            stdin.write_all(b"\n")?;
+            stdin.flush()?;
+        }
         let mut line = String::new();
         loop {
             line.clear();
             if p.stdout.read_line(&mut line)? == 0 {
                 let status = p.child.wait()?;
-                bail!("CUDA 작업 프로세스 종료 {status}. DLL과 CUDA 설치를 확인하세요")
+                bail!(
+                    "{}",
+                    crate::tr!(
+                        "CUDA 작업 프로세스 종료 {}. DLL과 CUDA 설치를 확인하세요",
+                        "CUDA worker process exited {}. Check the DLL and CUDA installation",
+                        status
+                    )
+                )
             }
             if let Some((_, body)) = line.split_once("@result ") {
                 let result: Value = serde_json::from_str(body)?;
@@ -199,7 +296,11 @@ impl Session {
                 return Ok(result);
             }
             if let Some((_, s)) = line.split_once("@progress ") {
-                ensure!(update(s.trim()), "취소됨")
+                ensure!(
+                    update(s.trim()),
+                    "{}",
+                    crate::tr!("취소됨", "Cancelled")
+                )
             }
         }
     }
@@ -208,16 +309,25 @@ impl Session {
             self.spawn()?;
         }
         let mut p = self.process.take().unwrap();
-        let stdin = p.child.stdin.as_mut().unwrap();
-        serde_json::to_writer(&mut *stdin, &json!({ "text_generation": job }))?;
-        stdin.write_all(b"\n")?;
-        stdin.flush()?;
+        {
+            let mut stdin = p.stdin.lock().unwrap_or_else(|e| e.into_inner());
+            serde_json::to_writer(&mut *stdin, &json!({ "text_generation": job }))?;
+            stdin.write_all(b"\n")?;
+            stdin.flush()?;
+        }
         let mut line = String::new();
         loop {
             line.clear();
             if p.stdout.read_line(&mut line)? == 0 {
                 let status = p.child.wait()?;
-                bail!("CUDA 작업 프로세스 종료 {status}. DLL과 CUDA 설치를 확인하세요")
+                bail!(
+                    "{}",
+                    crate::tr!(
+                        "CUDA 작업 프로세스 종료 {}. DLL과 CUDA 설치를 확인하세요",
+                        "CUDA worker process exited {}. Check the DLL and CUDA installation",
+                        status
+                    )
+                )
             }
             if let Some((_, body)) = line.split_once("@text ") {
                 let result: Value = serde_json::from_str(body)?;

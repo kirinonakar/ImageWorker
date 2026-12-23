@@ -79,11 +79,15 @@ impl Inputs {
         } else if let Some([x, y, a, b]) = j.region {
             ensure!(
                 a > 0 && b > 0 && x.saturating_add(a) <= w && y.saturating_add(b) <= h,
-                "영역 범위를 확인하세요"
+                "{}",
+                crate::tr!("영역 범위를 확인하세요", "Check the region bounds")
             );
             if j.model.family == Family::Sdxl && !j.model.reference() && (a, b) != (w, h) {
                 return Ok(Self::sdxl_detail(
-                    rgb.context("영역 편집에는 원본 이미지가 필요합니다")?,
+                    rgb.context(crate::tr!(
+                        "영역 편집에는 원본 이미지가 필요합니다",
+                        "Region editing requires a source image"
+                    ))?,
                     [x, y, a, b],
                 ));
             }
@@ -92,7 +96,11 @@ impl Inputs {
             None
         };
         if let Some(m) = &mask {
-            ensure!(m.iter().any(|v| *v != 0), "빈 마스크입니다")
+            ensure!(
+                m.iter().any(|v| *v != 0),
+                "{}",
+                crate::tr!("빈 마스크입니다", "Mask is empty")
+            )
         }
         Ok(Self {
             rgb,
@@ -155,7 +163,11 @@ impl Inputs {
         if let (Some(src), Some(mask)) = (&self.rgb, &self.mask) {
             ensure!(
                 src.dimensions() == out.dimensions() && src.dimensions() == mask.dimensions(),
-                "출력과 마스크 크기가 다릅니다"
+                "{}",
+                crate::tr!(
+                    "출력과 마스크 크기가 다릅니다",
+                    "Output and mask sizes differ"
+                )
             );
             if let Some(region) = self.region {
                 blend_region(src, out, region);
@@ -494,7 +506,10 @@ fn ffmpeg_frame(path: &Path) -> Result<image::DynamicImage> {
             "pipe:1",
         ])
         .output()
-        .context("FFmpeg가 PATH에 필요합니다")?;
+        .context(crate::tr!(
+            "FFmpeg가 PATH에 필요합니다",
+            "FFmpeg must be on PATH"
+        ))?;
     ensure!(
         decoded.status.success(),
         "FFmpeg {}",
@@ -527,6 +542,18 @@ pub fn dimensions(path: &Path) -> Result<(u32, u32)> {
     Ok(size)
 }
 pub fn save_image(path: &Path, format: &str, pixels: impl Into<image::DynamicImage>) -> Result<()> {
+    write_image(path, format, pixels, false)
+}
+/// Saves the image, replacing an existing file at `path`.
+pub fn replace_image(path: &Path, format: &str, pixels: impl Into<image::DynamicImage>) -> Result<()> {
+    write_image(path, format, pixels, true)
+}
+fn write_image(
+    path: &Path,
+    format: &str,
+    pixels: impl Into<image::DynamicImage>,
+    replace: bool,
+) -> Result<()> {
     let pixels = pixels.into();
     let pixels = if format == "jpeg" && pixels.color().has_alpha() {
         pixels.into_rgb8().into()
@@ -544,7 +571,11 @@ pub fn save_image(path: &Path, format: &str, pixels: impl Into<image::DynamicIma
         }
         writer.flush()?;
     }
-    tmp.persist_noclobber(path)?;
+    if replace {
+        tmp.persist(path)?;
+    } else {
+        tmp.persist_noclobber(path)?;
+    }
     Ok(())
 }
 /// Lanczos로 목표 크기에 맞춰 리사이즈해 새 파일로 저장한다.
@@ -631,8 +662,14 @@ pub fn video_info(path: &Path) -> Result<VideoInfo> {
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .output()
-        .context("FFmpeg가 PATH에 필요합니다")?;
-    parse_video_info(&String::from_utf8_lossy(&out.stderr)).context("영상 정보를 읽지 못했습니다")
+        .context(crate::tr!(
+            "FFmpeg가 PATH에 필요합니다",
+            "FFmpeg must be on PATH"
+        ))?;
+    parse_video_info(&String::from_utf8_lossy(&out.stderr)).context(crate::tr!(
+        "영상 정보를 읽지 못했습니다",
+        "Could not read video info"
+    ))
 }
 
 /// 앱 안 재생용으로 영상 프레임을 RGB24로 스트리밍하는 FFmpeg 프로세스.
@@ -669,8 +706,14 @@ impl VideoStream {
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        let mut child = cmd.spawn().context("FFmpeg가 PATH에 필요합니다")?;
-        let stdout = child.stdout.take().context("FFmpeg 출력이 없습니다")?;
+        let mut child = cmd.spawn().context(crate::tr!(
+            "FFmpeg가 PATH에 필요합니다",
+            "FFmpeg must be on PATH"
+        ))?;
+        let stdout = child
+            .stdout
+            .take()
+            .context(crate::tr!("FFmpeg 출력이 없습니다", "No FFmpeg output"))?;
         Ok(Self {
             child,
             stdout,
@@ -752,7 +795,8 @@ pub fn save_video(
             && h > 0
             && !bytes.is_empty()
             && bytes.len().is_multiple_of(w as usize * h as usize * 3),
-        "비디오 크기 오류"
+        "{}",
+        crate::tr!("비디오 크기 오류", "Invalid video size")
     );
     let parent = path.parent().unwrap();
     let tmp = tempfile::Builder::new()
@@ -829,7 +873,10 @@ pub fn save_video(
         .stderr(Stdio::piped())
         .stdout(Stdio::null())
         .spawn()
-        .context("FFmpeg가 PATH에 필요합니다")?;
+        .context(crate::tr!(
+            "FFmpeg가 PATH에 필요합니다",
+            "FFmpeg must be on PATH"
+        ))?;
     let mut stdin = child.stdin.take().unwrap();
     let (written, result) = std::thread::scope(|scope| {
         let feed = scope.spawn(move || stdin.write_all(bytes));
