@@ -91,6 +91,21 @@ fn button(id: impl Into<ElementId>, text: impl Into<SharedString>, active: bool)
         .hover(move |s| s.bg(rgb(if active { 0x86c1ff } else { 0x3b475a })))
         .child(text.into())
 }
+/// 한 그룹으로 묶어 표시하는 분할 버튼의 조각. 바깥 그룹이 테두리와 모서리를 맡는다.
+fn segment(id: impl Into<ElementId>, text: impl Into<SharedString>, active: bool) -> Stateful<Div> {
+    row()
+        .id(id)
+        .justify_center()
+        .cursor_pointer()
+        .px(px(12.))
+        .h(px(32.))
+        .flex_none()
+        .text_size(px(13.))
+        .bg(rgb(if active { ACCENT } else { 0x293240 }))
+        .text_color(rgb(if active { 0x0b1c30 } else { TEXT }))
+        .hover(move |s| s.bg(rgb(if active { 0x86c1ff } else { 0x3b475a })))
+        .child(text.into())
+}
 /// 설정 하위 메뉴 항목. 왼쪽 정렬이고 호버 시 배경만 바뀐다.
 fn menu_item(id: impl Into<ElementId>, text: impl Into<SharedString>, active: bool) -> Stateful<Div> {
     row()
@@ -4336,24 +4351,39 @@ impl Render for Studio {
                     ),
                 )
             })
-            .when(self.input.is_some(), |r| {
-                r.child(
-                    button("src", t("원본", "Source"), self.source)
-                        .on_click(cx.listener(|s, _, _, cx| {
-                            s.source = true;
-                            cx.notify()
-                        })),
-                )
-            })
-            .when(self.result.is_some(), |r| {
-                r.child(
-                    button("result", t("결과", "Result"), !self.source).on_click(
+            .when(self.input.is_some() || self.result.is_some(), |r| {
+                // 원본/결과는 하나의 분할 버튼 그룹으로 묶어 보여 준다.
+                let mut group = row()
+                    .gap(px(0.))
+                    .flex_none()
+                    .rounded(px(7.))
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(rgb(BORDER));
+                if self.input.is_some() {
+                    group = group.child(
+                        segment("src", t("원본", "Source"), self.source).on_click(
+                            cx.listener(|s, _, _, cx| {
+                                s.source = true;
+                                cx.notify()
+                            }),
+                        ),
+                    );
+                }
+                if self.result.is_some() {
+                    let tab = segment("result", t("결과", "Result"), !self.source).on_click(
                         cx.listener(|s, _, _, cx| {
                             s.source = false;
                             cx.notify()
                         }),
-                    ),
-                )
+                    );
+                    group = group.child(if self.input.is_some() {
+                        tab.border_l_1().border_color(rgb(BORDER))
+                    } else {
+                        tab
+                    });
+                }
+                r.child(group)
             })
             .when(!video && self.input.is_some() && self.result.is_some() && !self.video_result, |r| {
                 r.child(
@@ -4497,6 +4527,8 @@ impl Render for Studio {
             .children(self.history.iter().enumerate().map(|(i, (p, video))| {
                 let path = p.clone();
                 let video = *video;
+                // 편집 모드로 연 이미지(input) 썸네일만 강조한다.
+                let active = editing && self.input.as_ref() == Some(p);
                 div()
                     .id(("history", i))
                     .relative()
@@ -4506,6 +4538,7 @@ impl Render for Studio {
                     .overflow_hidden()
                     .border_1()
                     .border_color(rgb(BORDER))
+                    .when(active, |d| d.border_3().border_color(rgb(ACCENT)))
                     .hover(|d| d.border_color(rgb(ACCENT)))
                     .child({
                         let style = |e: Img| e.size_full().object_fit(ObjectFit::Cover);
