@@ -536,7 +536,7 @@ impl Engine {
             preset_lora: None,
         };
         let mut settings = model.defaults();
-        settings.vram = if vram == 0. { -1.5 } else { vram };
+        settings.vram = vram;
         self.context(&model, &settings, &[])?;
         let source = CString::new(kandinsky_upscale_script(dit, vae, &input, &output, factor))?;
         let a = &self.api;

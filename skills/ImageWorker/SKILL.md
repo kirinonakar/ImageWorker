@@ -50,7 +50,7 @@ For `-m/--model`, pass the full ID from the `models` list or a unique substring.
 | `--seed` | -1 (random) or higher. With `--count`, increases by 1 per image |
 | `--format` | Images `png`/`jpeg`/`webp`, video `mp4`/`webp`/`avif` |
 | `--frames`, `--fps` | Video only, frames 2–481, fps 1–60 |
-| `--vram` | -32–128 (GiB). Default -1.5 |
+| `--vram` | -32–128 (GiB). Default 0 (auto) |
 | `--sampler`, `--scheduler` | Cannot be empty. `auto` lets the engine choose |
 | `--tile` | VAE tiling |
 | `--sage` | Blackwell NVFP4 attention. Results may differ |

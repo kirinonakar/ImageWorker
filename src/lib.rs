@@ -380,7 +380,7 @@ impl Model {
             format: if self.video() { "mp4" } else { "png" }.into(),
             frames,
             fps,
-            vram: -1.5,
+            vram: 0.,
             tile: self.video(),
             sage: false,
             batched_cfg: false,
