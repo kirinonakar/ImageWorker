@@ -1718,7 +1718,7 @@ impl Studio {
         self.history.insert(0, path);
         self.history.truncate(12)
     }
-    fn input(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
+    fn input(&mut self, path: Option<PathBuf>, _cx: &mut Context<Self>) {
         match &path {
             Some(p) => self.status = size_status("", p),
             None => {
@@ -1736,7 +1736,6 @@ impl Studio {
             }
         }
         self.input = path;
-        self.match_input_size(cx);
         self.source = self.input.is_some();
         self.region = None;
         self.mask = None;
