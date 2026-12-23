@@ -8,6 +8,8 @@ use std::{
 };
 pub struct Inputs {
     pub rgb: Option<RgbImage>,
+    /// input 외에 함께 지정한 레퍼런스 이미지.
+    pub refs: Vec<RgbImage>,
     pub mask: Option<GrayImage>,
     region: Option<[u32; 4]>,
     detail: Option<Detail>,
@@ -61,15 +63,17 @@ impl Inputs {
 
     pub fn new(j: &Job) -> Result<Self> {
         let (w, h) = (j.settings.width, j.settings.height);
-        let rgb = if let Some(p) = &j.input {
-            Some(
-                load_image(p)?
-                    .resize_exact(w, h, FilterType::Lanczos3)
-                    .into_rgb8(),
-            )
-        } else {
-            None
+        let load = |p: &Path| -> Result<RgbImage> {
+            Ok(load_image(p)?
+                .resize_exact(w, h, FilterType::Lanczos3)
+                .into_rgb8())
         };
+        let rgb = j.input.as_deref().map(|p| load(p)).transpose()?;
+        let refs = j
+            .refs
+            .iter()
+            .map(|p| load(p))
+            .collect::<Result<Vec<_>>>()?;
         let mask = if let Some(p) = &j.mask {
             Some(
                 load_image(p)?
@@ -104,6 +108,7 @@ impl Inputs {
         }
         Ok(Self {
             rgb,
+            refs,
             mask,
             region: j.region,
             detail: None,
@@ -133,6 +138,7 @@ impl Inputs {
         let y1 = ((y - top + h) * sh).div_ceil(ch);
         Self {
             rgb: Some(rgb),
+            refs: Vec::new(),
             mask: Some(region_mask(sw, sh, [x0, y0, x1 - x0, y1 - y0])),
             region: Some(region),
             detail: Some(Detail {
@@ -975,6 +981,7 @@ mod region_tests {
 
         let inputs = Inputs {
             rgb: Some(src),
+            refs: vec![],
             mask: Some(GrayImage::from_fn(320, 240, |x, _| {
                 image::Luma([if x < 160 { 0 } else { 255 }])
             })),
@@ -1019,6 +1026,7 @@ mod region_tests {
         let src = RgbImage::from_pixel(64, 64, Rgb([20, 30, 40]));
         let inputs = Inputs {
             rgb: Some(src.clone()),
+            refs: vec![],
             mask: Some(GrayImage::from_pixel(64, 64, image::Luma([255]))),
             region: Some([16, 16, 32, 32]),
             detail: None,

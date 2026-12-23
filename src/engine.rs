@@ -241,11 +241,45 @@ impl Opts<'_> {
                 a.sd_tensor_free,
             );
             ensure!(!t.0.is_null(), "input tensor");
-            a.check(if key == "ref_images" {
-                (a.sd_opt_set_tensors)(self.1.0, k.as_ptr(), &t.0, 1)
-            } else {
-                (a.sd_opt_set_tensor)(self.1.0, k.as_ptr(), t.0)
-            })
+            a.check((a.sd_opt_set_tensor)(self.1.0, k.as_ptr(), t.0))
+        }
+    }
+    fn tensors(
+        &self,
+        key: &str,
+        channels: i64,
+        w: u32,
+        h: u32,
+        images: &[&image::RgbImage],
+    ) -> Result<()> {
+        ensure!(
+            !images.is_empty(),
+            "{}",
+            crate::tr!("레퍼런스 이미지가 없습니다", "No reference images")
+        );
+        let k = CString::new(key)?;
+        let a = self.0;
+        unsafe {
+            let mut tensors = Vec::with_capacity(images.len());
+            for image in images {
+                let bytes = image.as_raw();
+                let t = (a.sd_tensor_create)(
+                    1,
+                    3,
+                    [channels, w as i64, h as i64].as_ptr(),
+                    bytes.as_ptr(),
+                    bytes.len(),
+                );
+                ensure!(!t.is_null(), "input tensor");
+                tensors.push(Owned(t, a.sd_tensor_free));
+            }
+            let ptrs: Vec<_> = tensors.iter().map(|t| t.0).collect();
+            a.check((a.sd_opt_set_tensors)(
+                self.1.0,
+                k.as_ptr(),
+                ptrs.as_ptr(),
+                ptrs.len(),
+            ))
         }
     }
 }
@@ -360,7 +394,10 @@ impl Engine {
         }
         if let Some(rgb) = &inputs.rgb {
             if j.model.reference() {
-                opts.tensor("ref_images", 3, width, height, rgb)?
+                let mut refs = Vec::with_capacity(1 + inputs.refs.len());
+                refs.push(rgb);
+                refs.extend(inputs.refs.iter());
+                opts.tensors("ref_images", 3, width, height, &refs)?
             } else {
                 opts.tensor("init_image", 3, width, height, rgb)?;
                 if !video {

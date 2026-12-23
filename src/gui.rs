@@ -880,6 +880,8 @@ struct Studio {
     negative: Field,
     search: Field,
     input: Option<PathBuf>,
+    /// 현재 레퍼런스 모델에서 함께 선택한 추가 이미지. input이 첫 장이다.
+    refs: Vec<PathBuf>,
     mask: Option<PathBuf>,
     result: Option<PathBuf>,
     /// 결과를 만들 때 쓴 원본 입력. 브러시는 현재 입력이 아니라 이 파일을 되살린다.
@@ -1141,6 +1143,7 @@ impl Studio {
                     .max_height(px(44.))
             }),
             input: None,
+            refs: Vec::new(),
             mask: None,
             result: None,
             result_input: None,
@@ -1643,6 +1646,19 @@ impl Studio {
     fn is_video(&self) -> bool {
         self.cat.models.get(self.current).is_some_and(Model::video)
     }
+    /// 현재 모델이 레퍼런스 이미지를 받는지.
+    fn reference(&self) -> bool {
+        self.cat.models.get(self.current).is_some_and(Model::reference)
+    }
+    /// 여러 레퍼런스가 선택되어 원본 화면에 모두 표시 중인지.
+    fn showing_references(&self) -> bool {
+        self.source && self.reference() && !self.refs.is_empty()
+    }
+    /// 히스토리에서 선택된 입력인지. 레퍼런스 모델은 추가 레퍼런스도 포함한다.
+    fn selected_input(&self, path: &std::path::Path) -> bool {
+        self.input.as_deref() == Some(path)
+            || (self.reference() && self.refs.iter().any(|p| p == path))
+    }
     /// 숫자 필드 값을 읽는다.
     fn field_number(&self, k: &str, cx: &App) -> Option<f32> {
         self.fields
@@ -1797,11 +1813,17 @@ impl Studio {
             ]
         });
         let prompt = self.prompt.read(cx).text();
+        let refs = if model.reference() {
+            self.refs.clone()
+        } else {
+            Vec::new()
+        };
         let req = Request {
             model: model.id.clone(),
             prompt,
             negative: self.negative.read(cx).text(),
             input: self.input.clone(),
+            refs,
             mask: self.mask.clone(),
             region,
             settings: serde_json::from_value(json!(s))?,
@@ -2269,16 +2291,38 @@ impl Studio {
         let Some(path) = self.input.clone() else {
             return;
         };
-        let model_size = match self.cat.models.get(self.current) {
-            Some(m) if !m.video() => m.input_size(&path),
-            _ => return,
+        let Some(model) = self.cat.models.get(self.current) else {
+            return;
         };
-        let (w, h) = match model_size {
+        let video = model.video();
+        let (w, h) = match model.input_size(&path) {
             Some(size) => size,
             None => match media::dimensions(&path) {
                 Ok((w, h)) => {
-                    let scale = (4096. / (w.max(h) as f32)).min(1.);
-                    (snap32(w as f32 * scale), snap32(h as f32 * scale))
+                    let mut scale = (4096. / (w.max(h) as f32)).min(1.);
+                    // 동영상은 프레임 수까지 곱한 픽셀 예산(512M) 안으로 줄인다.
+                    let frames = if video {
+                        self.field_number("frames", cx).unwrap_or(1.).max(1.)
+                    } else {
+                        1.
+                    };
+                    let area = (512_000_000. / frames) / (w as f32 * h as f32);
+                    if video {
+                        scale = scale.min(area.sqrt());
+                    }
+                    let (mut mw, mut mh) = (snap32(w as f32 * scale), snap32(h as f32 * scale));
+                    if video {
+                        let frames = frames as u64;
+                        while (mw as u64) * (mh as u64) * frames > 512_000_000
+                            && mw > 64
+                            && mh > 64
+                        {
+                            scale *= 0.95;
+                            mw = snap32(w as f32 * scale);
+                            mh = snap32(h as f32 * scale);
+                        }
+                    }
+                    (mw, mh)
                 }
                 Err(e) => {
                     self.fail(e.into());
@@ -2518,6 +2562,7 @@ impl Studio {
         }
     }
     fn input(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
+        self.refs.clear();
         match &path {
             Some(p) => self.status = size_status("", p),
             None => {
@@ -3031,7 +3076,7 @@ impl Studio {
                     })),
             )
             .child(self.size_controls(cx))
-            .when(self.input.is_some() && !video, |d| {
+            .when(self.input.is_some(), |d| {
                 d.child(
                     button(
                         "match",
@@ -3541,6 +3586,12 @@ impl Studio {
         if !self.source && self.video_result {
             return panel.child(self.player_view(path, w, h, cx));
         }
+        if self.showing_references() {
+            let mut paths = Vec::with_capacity(1 + self.refs.len());
+            paths.push(path.clone());
+            paths.extend(self.refs.iter().cloned());
+            return panel.child(self.reference_gallery(&paths));
+        }
         // 브러시를 켜면 원본 화면에서도 오른쪽에 복원 마스크를 흑백으로 보여 준다.
         if self.brush.is_some() && !self.video_result {
             let width = (w - MASK_PANEL).max(120.);
@@ -3557,6 +3608,77 @@ impl Studio {
             panel = panel.child(self.viewer(path, w, h, cx));
         }
         panel
+    }
+    /// 선택한 레퍼런스 이미지를 한 화면에 모두 표시한다.
+    fn reference_gallery(&self, paths: &[PathBuf]) -> Div {
+        let cols = if paths.len() <= 1 {
+            1
+        } else if paths.len() <= 4 {
+            2
+        } else {
+            3
+        };
+        let mut rows = column().flex_1().min_h_0().w_full().gap(px(10.));
+        for chunk in paths.chunks(cols) {
+            let mut line = row().flex_1().min_h_0().w_full().gap(px(10.));
+            for path in chunk {
+                let frame = self
+                    .source_frame
+                    .as_ref()
+                    .filter(|(p, _)| p == path)
+                    .map(|(_, frame)| frame.clone());
+                let size = media::dimensions(path)
+                    .map(|(w, h)| format!("{w} × {h}"))
+                    .unwrap_or_default();
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                line = line.child(
+                    column()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .overflow_hidden()
+                                .rounded(px(8.))
+                                .border_1()
+                                .border_color(rgb(BORDER))
+                                .bg(rgb(PANEL))
+                                .child(match frame {
+                                    Some(frame) => img(frame)
+                                        .size_full()
+                                        .object_fit(ObjectFit::Contain)
+                                        .into_any_element(),
+                                    None => img(path.clone())
+                                        .size_full()
+                                        .object_fit(ObjectFit::Contain)
+                                        .into_any_element(),
+                                }),
+                        )
+                        .child(label(format!("{name}   ·   {size}")).truncate()),
+                );
+            }
+            for _ in chunk.len()..cols {
+                line = line.child(div().flex_1().min_w_0());
+            }
+            rows = rows.child(line);
+        }
+        column()
+            .w_full()
+            .h_full()
+            .gap(px(8.))
+            .child(label(tr!(
+                "레퍼런스 {}장  ·  모두 생성에 사용됩니다",
+                "{} references  ·  All used for generation",
+                paths.len()
+            )))
+            .child(rows)
     }
     /// 브러시가 칠한 복원 마스크를 흑백 썸네일로 보여 준다. 흰색은 결과, 검정은 원본이다.
     /// 선택 영역이 있으면 그 부분만 잘라 보여 준다.
@@ -4103,7 +4225,7 @@ impl Studio {
     fn open(&mut self, mask: bool, cx: &mut Context<Self>) {
         self.pick(Pick::Image(mask), cx)
     }
-    fn set_image(&mut self, path: PathBuf, mask: bool, cx: &mut Context<Self>) -> Result<()> {
+    fn validate_image(path: &std::path::Path) -> Result<()> {
         let ext = path
             .extension()
             .and_then(|x| x.to_str())
@@ -4114,6 +4236,10 @@ impl Studio {
             "{}",
             tr!("이미지 파일이 아닙니다 {}", "Not an image file {}", path.display())
         );
+        Ok(())
+    }
+    fn set_image(&mut self, path: PathBuf, mask: bool, cx: &mut Context<Self>) -> Result<()> {
+        Self::validate_image(&path)?;
         if mask {
             self.status = size_status(t("마스크  ·  ", "Mask  ·  "), &path);
             self.mask = Some(path);
@@ -4125,29 +4251,107 @@ impl Studio {
         }
         Ok(())
     }
+    /// 여러 레퍼런스 이미지를 한 번에 선택했을 때 첫 장을 입력으로 두고 나머지를 보관한다.
+    fn set_references(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) -> Result<()> {
+        ensure!(
+            !paths.is_empty(),
+            t("이미지를 선택하세요", "Select an image")
+        );
+        for path in &paths {
+            Self::validate_image(path)?;
+        }
+        for path in paths.iter().rev() {
+            self.remember(path.clone(), false);
+        }
+        let mut paths = paths.into_iter();
+        let first = paths.next().unwrap();
+        self.input(Some(first), cx);
+        self.refs.extend(paths);
+        self.show_reference_status();
+        Ok(())
+    }
+    /// 여러 레퍼런스 선택 상태를 상태 표시줄에 반영한다.
+    fn show_reference_status(&mut self) {
+        let names = self
+            .input
+            .iter()
+            .chain(self.refs.iter())
+            .filter_map(|p| p.file_name())
+            .map(|n| n.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.status = tr!(
+            "레퍼런스 {}장  ·  {}",
+            "{} references  ·  {}",
+            self.refs.len() + 1,
+            names
+        );
+    }
+    /// Ctrl+클릭으로 레퍼런스 이미지 선택을 추가하거나 해제한다.
+    fn toggle_reference(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.selected_input(&path) {
+            // 한 장만 남은 상태에서는 선택을 유지한다.
+            if self.refs.is_empty() {
+                self.source = true;
+                return;
+            }
+            if self.input.as_ref() == Some(&path) {
+                let mut remaining = std::mem::take(&mut self.refs);
+                let first = remaining.remove(0);
+                self.input(Some(first), cx);
+                self.refs = remaining;
+            } else {
+                self.refs.retain(|p| p != &path);
+            }
+        } else if self.input.is_none() {
+            self.input(Some(path), cx);
+            return;
+        } else {
+            self.refs.push(path);
+        }
+        self.source = true;
+        self.region = None;
+        self.mask = None;
+        self.brush = None;
+        self.start = None;
+        self.reset_view();
+        if self.refs.is_empty() {
+            if let Some(p) = &self.input {
+                self.status = size_status("", p);
+            }
+        } else {
+            self.show_reference_status();
+        }
+    }
     // Native dialogs run on their own thread; blocking here re-enters the app loop and crashes.
     fn pick(&mut self, kind: Pick, cx: &mut Context<Self>) {
         let image = matches!(kind, Pick::Image(_));
+        let multiple = matches!(kind, Pick::Image(false)) && self.reference();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: image,
             directories: !image,
-            multiple: false,
+            multiple,
             prompt: None,
         });
         cx.spawn(async move |this, cx| {
-            let picked = match rx.await {
-                Ok(Ok(Some(mut paths))) => paths.pop(),
-                Ok(Ok(None)) => None,
+            let mut picked = match rx.await {
+                Ok(Ok(Some(paths))) if !paths.is_empty() => paths,
+                Ok(Ok(_)) => return,
                 Ok(Err(e)) => {
                     let _ = this.update(cx, |s, _| s.fail(e));
                     return;
                 }
-                Err(_) => None,
-            };
-            let Some(path) = picked else {
-                return;
+                Err(_) => return,
             };
             let _ = this.update(cx, |s, cx| {
+                if matches!(kind, Pick::Image(false)) && picked.len() > 1 && s.reference() {
+                    if let Err(e) = s.set_references(picked, cx) {
+                        s.fail(e)
+                    }
+                    cx.notify();
+                    return;
+                }
+                let path = picked.pop().unwrap();
                 match kind {
                     Pick::Image(mask) => {
                         if let Err(e) = s.set_image(path, mask, cx) {
@@ -4363,8 +4567,9 @@ impl Render for Studio {
                             let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
                         }))),
             );
-        let zoomable =
-            (self.input.is_some() || self.result.is_some()) && (self.source || !self.video_result);
+        let zoomable = (self.input.is_some() || self.result.is_some())
+            && (self.source || !self.video_result)
+            && !self.showing_references();
         // 동영상 재생 화면도 닫기 버튼으로 닫을 수 있게 한다.
         let video_open = !self.source && self.video_result && self.result.is_some();
         let toolbar = row()
@@ -4543,6 +4748,12 @@ impl Render for Studio {
             t("SDXL · 주변을 참고해 선택 영역만 다시 그립니다", "SDXL · Redraw selection using surrounding context").into()
         } else if self.region.is_some() {
             t("선택한 영역만 편집합니다", "Editing the selected region only").into()
+        } else if self.reference() && !self.refs.is_empty() {
+            tr!(
+                "레퍼런스 {}장  ·  선택한 이미지를 모두 사용합니다",
+                "{} references  ·  All selected images are used",
+                self.refs.len() + 1
+            )
         } else if let Some(p) = &self.input {
             format!(
                 "{}    {}",
@@ -4565,8 +4776,8 @@ impl Render for Studio {
             .children(self.history.iter().enumerate().map(|(i, (p, video))| {
                 let path = p.clone();
                 let video = *video;
-                // 편집 모드로 연 이미지(input) 썸네일만 강조한다.
-                let active = editing && self.input.as_ref() == Some(p);
+                // 선택한 입력과 레퍼런스 이미지 썸네일을 모두 강조한다.
+                let active = self.selected_input(p);
                 div()
                     .id(("history", i))
                     .relative()
@@ -4605,16 +4816,21 @@ impl Render for Studio {
                                 .child("▶"),
                         )
                     })
-                    .on_click(cx.listener(move |s, _, _, cx| {
+                    .on_click(cx.listener(move |s, e: &ClickEvent, _, cx| {
                         if video {
                             s.show_video(path.clone());
+                        } else if e.modifiers().control && s.reference() {
+                            s.toggle_reference(path.clone(), cx);
                         } else {
                             s.input(Some(path.clone()), cx);
                         }
                         cx.notify()
                     }))
             }))
-            .child(label(t("클릭해서 편집", "Click to edit")));
+            .child(label(t(
+                "클릭해서 편집 (Ctrl+클릭으로 여러 이미지 선택)",
+                "Click to edit (Ctrl-click to select multiple images)",
+            )));
         let footer = column()
             .flex_none()
             .p(px(14.))
@@ -4816,18 +5032,32 @@ impl Render for Studio {
             .bg(rgb(BG))
             .text_color(rgb(TEXT))
             .on_drop(cx.listener(|s, paths: &ExternalPaths, _, cx| {
-                if let Some(path) = paths.paths().iter().find(|p| {
-                    p.extension().and_then(|x| x.to_str()).is_some_and(|x| {
-                        matches!(
-                            x.to_ascii_lowercase().as_str(),
-                            "jpg" | "jpeg" | "png" | "webp" | "avif"
-                        )
+                let images: Vec<PathBuf> = paths
+                    .paths()
+                    .iter()
+                    .filter(|p| {
+                        p.extension().and_then(|x| x.to_str()).is_some_and(|x| {
+                            matches!(
+                                x.to_ascii_lowercase().as_str(),
+                                "jpg" | "jpeg" | "png" | "webp" | "avif"
+                            )
+                        })
                     })
-                }) {
-                    s.remember(path.clone(), false);
-                    s.input(Some(path.to_owned()), cx);
-                    cx.notify()
+                    .cloned()
+                    .collect();
+                if images.is_empty() {
+                    return;
                 }
+                if images.len() > 1 && s.reference() {
+                    if let Err(e) = s.set_references(images, cx) {
+                        s.fail(e)
+                    }
+                } else {
+                    let path = images.into_iter().next().unwrap();
+                    s.remember(path.clone(), false);
+                    s.input(Some(path), cx);
+                }
+                cx.notify()
             }))
             .capture_key_down(cx.listener(|s, event: &KeyDownEvent, _, cx| {
                 if event.keystroke.key == "enter" && event.keystroke.modifiers.control && !s.busy {

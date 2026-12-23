@@ -282,6 +282,7 @@ fn main() -> Result<()> {
                 prompt,
                 negative,
                 input,
+                refs: Vec::new(),
                 mask,
                 region,
                 output,

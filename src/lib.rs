@@ -991,6 +991,9 @@ pub struct Job {
     pub prompt: String,
     pub negative: String,
     pub input: Option<PathBuf>,
+    /// 추가 레퍼런스 이미지. `input`이 첫 번째다.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refs: Vec<PathBuf>,
     pub mask: Option<PathBuf>,
     pub region: Option<[u32; 4]>,
     pub output: PathBuf,
@@ -1105,6 +1108,22 @@ impl Job {
             tr!("프롬프트를 입력하세요", "Enter a prompt")
         );
         s.validate(m)?;
+        ensure!(
+            self.refs.is_empty() || m.reference(),
+            "{}",
+            tr!(
+                "레퍼런스 이미지는 레퍼런스 모델에서만 지정할 수 있습니다",
+                "Reference images require a reference model"
+            )
+        );
+        ensure!(
+            self.refs.is_empty() || self.input.is_some(),
+            "{}",
+            tr!(
+                "첫 번째 레퍼런스 이미지는 input으로 지정하세요",
+                "Specify the first reference image as input"
+            )
+        );
         let edit = self.mask.is_some() || self.region.is_some();
         ensure!(
             !edit || (!m.video() && self.input.is_some()),
@@ -1173,7 +1192,7 @@ impl Job {
                 self.output.display()
             )
         );
-        for path in self.input.iter().chain(self.mask.iter()) {
+        for path in self.input.iter().chain(&self.refs).chain(self.mask.iter()) {
             ensure!(
                 path.is_file(),
                 "{}",
@@ -1208,6 +1227,7 @@ pub struct Request {
     pub prompt: String,
     pub negative: String,
     pub input: Option<PathBuf>,
+    pub refs: Vec<PathBuf>,
     pub mask: Option<PathBuf>,
     pub region: Option<[u32; 4]>,
     pub output: Option<PathBuf>,
@@ -1310,6 +1330,7 @@ impl Request {
                 self.negative
             },
             input: self.input,
+            refs: self.refs,
             mask: self.mask,
             region: self.region,
             output: std::path::absolute(output)?,
