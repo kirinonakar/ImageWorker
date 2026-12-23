@@ -36,19 +36,46 @@ struct Progress {
 }
 extern "C" fn progress(p: *const Progress, _: Ptr) {
     let p = unsafe { &*p };
-    if !p.stage.is_null() {
-        let stage = unsafe { CStr::from_ptr(p.stage) }.to_string_lossy();
-        if stage == "sampling"
-            || p.total == 0
-            || p.done == 0
-            || p.done == p.total
-            || (stage == "loading" && p.done % (p.total / 50).max(1) == 0)
-        {
-            let _ = std::io::Write::write_fmt(
-                &mut std::io::stdout(),
-                format_args!("@progress {stage} {} {}\n", p.done, p.total),
-            );
+    if p.stage.is_null() {
+        return;
+    }
+    let stage = unsafe { CStr::from_ptr(p.stage) }.to_string_lossy();
+    if stage == "sampling" && let Some((done, total)) = UPSCALE_TILES.with(|c| c.get()) {
+        // The diffusion upscale script samples one step per tile, so replace
+        // those passes with a single tile counter the status bar can show.
+        if p.total > 0 && p.done == p.total {
+            let done = (done + 1).min(total);
+            UPSCALE_TILES.with(|c| c.set(Some((done, total))));
+            if done == total || done % (total / 50).max(1) == 0 {
+                report("tiling", done, total);
+            }
         }
+        return;
+    }
+    if stage == "sampling"
+        || p.total == 0
+        || p.done == 0
+        || p.done == p.total
+        || (matches!(stage.as_ref(), "loading" | "tiling") && p.done % (p.total / 50).max(1) == 0)
+    {
+        report(&stage, p.done, p.total);
+    }
+}
+fn report(stage: &str, done: i64, total: i64) {
+    let _ = std::io::Write::write_fmt(
+        &mut std::io::stdout(),
+        format_args!("@progress {stage} {done} {total}\n"),
+    );
+}
+thread_local! {
+    /// Finished tiles and total tiles of the running diffusion upscale script.
+    static UPSCALE_TILES: std::cell::Cell<Option<(i64, i64)>> = const { std::cell::Cell::new(None) };
+}
+/// Clears the tile counter when the diffusion upscale run ends or fails.
+struct TileGuard;
+impl Drop for TileGuard {
+    fn drop(&mut self) {
+        UPSCALE_TILES.with(|c| c.set(None));
     }
 }
 extern "C" fn log(level: i32, message: Str, _: Ptr) {
@@ -485,6 +512,14 @@ impl Engine {
     ) -> Result<image::RgbImage> {
         let (w, h) = image.dimensions();
         let (tw, th) = scaled_dimensions(w, h, factor as f32)?;
+        // Mirror the script tiling (side = ceil(1024 / factor), stride = 3/4 of
+        // it, input padded up to one tile) so the status bar can count tiles.
+        let side = 1024u32.div_ceil(factor.max(1));
+        let stride = (3 * side / 4).max(1);
+        let cols = 1 + (w.max(side) - side).div_ceil(stride);
+        let rows = 1 + (h.max(side) - side).div_ceil(stride);
+        UPSCALE_TILES.with(|c| c.set(Some((0, i64::from(cols * rows)))));
+        let _tiles = TileGuard;
         let dir = tempfile::tempdir()?;
         let input = dir.path().join("input.png");
         let output = dir.path().join("output.png");

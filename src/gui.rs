@@ -1033,42 +1033,42 @@ impl Studio {
             Event::Progress(s) => {
                 let mut words = s.split_whitespace();
                 let stage = words.next().unwrap_or_default();
-                let phase = match stage {
-                    "sampling" => t("샘플링", "Sampling"),
-                    "loading" => t("모델 불러오는 중", "Loading model"),
-                    "vae_encode" => t("이미지 인코딩", "Encoding image"),
-                    "vae_decode" => t("이미지 디코딩", "Decoding image"),
-                    "executing" => t("실행 중", "Running"),
-                    _ => t("준비 중", "Preparing"),
+                let phase = if self.diffusion_upscale && stage != "loading" {
+                    // The DGL tile pipeline alternates vae_encode/vae_decode per tile;
+                    // keep one steady label while the diffusion upscaler runs.
+                    t("업스케일 중", "Upscaling")
+                } else {
+                    match stage {
+                        "sampling" => t("샘플링", "Sampling"),
+                        "loading" => t("모델 불러오는 중", "Loading model"),
+                        "tiling" => t("타일 처리", "Tiling"),
+                        "vae_encode" => t("이미지 인코딩", "Encoding image"),
+                        "vae_decode" => t("이미지 디코딩", "Decoding image"),
+                        "executing" => t("실행 중", "Running"),
+                        _ => t("준비 중", "Preparing"),
+                    }
                 };
                 let done = words.next().and_then(|w| w.parse::<u32>().ok());
                 let total = words.next().and_then(|w| w.parse::<u32>().ok());
-                if self.diffusion_upscale && stage != "loading" {
-                    // The DGL tile pipeline alternates vae_encode/vae_decode per tile;
-                    // keep one steady label while the diffusion upscaler runs.
-                    self.status = t("업스케일 중", "Upscaling").into();
-                    self.progress = None;
+                let mut text = if stage == "loading" && !self.loading.is_empty() {
+                    format!("{phase}   ·   {}", self.loading)
                 } else {
-                    let mut text = if stage == "loading" && !self.loading.is_empty() {
-                        format!("{phase}   ·   {}", self.loading)
-                    } else {
-                        phase.to_owned()
-                    };
-                    if let (Some(current), Some(total)) = (done, total)
-                        && total > 0
-                    {
-                        text.push_str(&format!("   {current} / {total}"));
+                    phase.to_owned()
+                };
+                if let (Some(current), Some(total)) = (done, total)
+                    && total > 0
+                {
+                    text.push_str(&format!("   {current} / {total}"));
+                }
+                self.status = text;
+                match (done, total) {
+                    (Some(done), Some(total)) if total > 0 => {
+                        self.progress = Some((phase, done, total));
                     }
-                    self.status = text;
-                    match (done, total) {
-                        (Some(done), Some(total)) if total > 0 => {
-                            self.progress = Some((phase, done, total));
-                        }
-                        _ if self.progress.is_some_and(|(p, ..)| p != phase) => {
-                            self.progress = None
-                        }
-                        _ => {}
+                    _ if self.progress.is_some_and(|(p, ..)| p != phase) => {
+                        self.progress = None
                     }
+                    _ => {}
                 }
             }
             Event::Done(result, input, last) => {
