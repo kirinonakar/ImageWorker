@@ -998,7 +998,7 @@ impl Studio {
                     Command::Reset => session.clear(),
                     Command::Cuda(cuda) => session.set_cuda(cuda),
                     Command::Enhance(job) => {
-                        let result = session.generate_text(&job);
+                        let result = session.generate_text(&job, &stop);
                         let _ = send.send_blocking(Event::Enhanced(result));
                     }
                     Command::Upscale(job, from_result) => {
@@ -1223,7 +1223,10 @@ impl Studio {
                     Ok(text) if !text.trim().is_empty() => {
                         let text = text.trim().to_string();
                         self.prompt.update(cx, |field, cx| field.set_text(text, cx));
-                        if generate {
+                        if generate && self.cancel.load(Ordering::Relaxed) {
+                            // 확장 중에 누른 Stop은 이어질 생성도 시작하지 않는다.
+                            self.status = t("취소됨", "Cancelled").into();
+                        } else if generate {
                             if let Err(e) = self.start(cx) {
                                 self.fail(e)
                             }

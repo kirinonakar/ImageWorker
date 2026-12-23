@@ -29,6 +29,8 @@ pub fn worker() -> Result<()> {
                 stop.store(true, Ordering::SeqCst);
                 continue;
             }
+            // 이전 작업에 대한 늦은 취소 요청이 새 작업으로 이어지지 않게 지운다.
+            stop.store(false, Ordering::SeqCst);
             if tx.send(line).is_err() {
                 break;
             }
@@ -50,13 +52,15 @@ pub fn worker() -> Result<()> {
         if let Some(text_job) = value.get("text_generation") {
             let job: TextJob = serde_json::from_value(text_job.clone())?;
             let start = Instant::now();
-            let result = match engine.generate_text(&job) {
+            let outcome = engine.generate_text(&job);
+            let stopped = cancel.swap(false, Ordering::SeqCst);
+            let result = match outcome {
                 Ok(text) => json!({"text": text, "seconds": start.elapsed().as_secs_f64()}),
+                Err(e) if stopped => json!({"error": format!("{e:#}"), "cancelled": true}),
                 Err(e) => json!({"error": format!("{e:#}")}),
             };
             println!("@text {result}");
             std::io::stdout().flush()?;
-            cancel.store(false, Ordering::SeqCst);
             continue;
         }
         if let Some(job) = value.get("upscale_job") {
@@ -120,6 +124,18 @@ struct Finish<'a>(&'a AtomicBool);
 impl Drop for Finish<'_> {
     fn drop(&mut self) {
         self.0.store(true, Ordering::Relaxed);
+    }
+}
+/// Forwards a cancel request to the worker while `finished` is unset.
+fn forward_cancel(stdin: Arc<Mutex<ChildStdin>>, cancel: &AtomicBool, finished: &AtomicBool) {
+    while !finished.load(Ordering::Relaxed) {
+        if cancel.load(Ordering::Relaxed) {
+            let mut out = stdin.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = out.write_all(b"{\"cancel\":true}\n");
+            let _ = out.flush();
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
     }
 }
 #[derive(Default)]
@@ -211,19 +227,10 @@ impl Session {
         let outcome = thread::scope(|scope| -> Result<Value> {
             let stdin = p.stdin.clone();
             let finished = &finished;
-            scope.spawn(move || {
-                while !finished.load(Ordering::Relaxed) {
-                    if cancel.load(Ordering::Relaxed) {
-                        let mut out = stdin.lock().unwrap_or_else(|e| e.into_inner());
-                        let _ = out.write_all(b"{\"cancel\":true}\n");
-                        let _ = out.flush();
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(10));
-                }
-            });
+            scope.spawn(move || forward_cancel(stdin, cancel, finished));
             let _done = Finish(finished);
             let mut line = String::new();
+            let mut upscaling = false;
             loop {
                 line.clear();
                 if p.stdout.read_line(&mut line)? == 0 {
@@ -250,7 +257,15 @@ impl Session {
                     return Ok(result);
                 }
                 if let Some((_, s)) = line.split_once("@progress ") {
-                    ensure!(update(s.trim()), "{}", crate::tr!("취소됨", "Cancelled"))
+                    let s = s.trim();
+                    if s.split_whitespace().next() == Some("upscale") {
+                        upscaling = true;
+                    }
+                    // 업스케일 단계는 협조 취소가 없으므로 예전처럼 워커를 종료한다.
+                    if upscaling && cancel.load(Ordering::Relaxed) {
+                        bail!("{}", crate::tr!("취소됨", "Cancelled"))
+                    }
+                    ensure!(update(s), "{}", crate::tr!("취소됨", "Cancelled"))
                 }
             }
         });
@@ -304,7 +319,7 @@ impl Session {
             }
         }
     }
-    pub fn generate_text(&mut self, job: &TextJob) -> Result<String> {
+    pub fn generate_text(&mut self, job: &TextJob, cancel: &AtomicBool) -> Result<String> {
         if !self.active() {
             self.spawn()?;
         }
@@ -315,29 +330,46 @@ impl Session {
             stdin.write_all(b"\n")?;
             stdin.flush()?;
         }
-        let mut line = String::new();
-        loop {
-            line.clear();
-            if p.stdout.read_line(&mut line)? == 0 {
-                let status = p.child.wait()?;
-                bail!(
-                    "{}",
-                    crate::tr!(
-                        "CUDA 작업 프로세스 종료 {}. DLL과 CUDA 설치를 확인하세요",
-                        "CUDA worker process exited {}. Check the DLL and CUDA installation",
-                        status
+        // 진행 이벤트가 없어도 취소를 워커에 전달한다.
+        let finished = AtomicBool::new(false);
+        let mut keep = false;
+        let outcome = thread::scope(|scope| -> Result<String> {
+            let stdin = p.stdin.clone();
+            let finished = &finished;
+            scope.spawn(move || forward_cancel(stdin, cancel, finished));
+            let _done = Finish(finished);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if p.stdout.read_line(&mut line)? == 0 {
+                    let status = p.child.wait()?;
+                    bail!(
+                        "{}",
+                        crate::tr!(
+                            "CUDA 작업 프로세스 종료 {}. DLL과 CUDA 설치를 확인하세요",
+                            "CUDA worker process exited {}. Check the DLL and CUDA installation",
+                            status
+                        )
                     )
-                )
-            }
-            if let Some((_, body)) = line.split_once("@text ") {
-                let result: Value = serde_json::from_str(body)?;
-                if let Some(error) = result.get("error") {
-                    bail!("{}", error.as_str().unwrap_or("prompt enhance failed"))
                 }
-                p.last = Instant::now();
-                self.process = Some(p);
-                return Ok(result["text"].as_str().unwrap_or_default().to_string());
+                if let Some((_, body)) = line.split_once("@text ") {
+                    let result: Value = serde_json::from_str(body)?;
+                    if let Some(error) = result.get("error") {
+                        if result.get("cancelled").and_then(Value::as_bool) == Some(true) {
+                            // 취소된 워커는 계속 재사용한다.
+                            keep = true;
+                            bail!("{}", crate::tr!("취소됨", "Cancelled"))
+                        }
+                        bail!("{}", error.as_str().unwrap_or("prompt enhance failed"))
+                    }
+                    return Ok(result["text"].as_str().unwrap_or_default().to_string());
+                }
             }
+        });
+        if outcome.is_ok() || keep {
+            p.last = Instant::now();
+            self.process = Some(p);
         }
+        outcome
     }
 }

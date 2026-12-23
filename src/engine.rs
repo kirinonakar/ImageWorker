@@ -464,6 +464,9 @@ impl Engine {
             }
             let pixels: image::DynamicImage = match &j.upscale {
                 Some(ups) => {
+                    // Upscaling has no cooperative cancellation, so mark the stage
+                    // for the caller to stop the worker as before.
+                    report("upscale", 0, 0);
                     let (rgb, _) = self
                         .upscale_image(ups, pixels.to_rgb8(), s.vram)
                         .with_context(|| {
