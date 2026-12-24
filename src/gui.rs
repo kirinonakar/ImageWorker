@@ -3329,21 +3329,23 @@ impl Studio {
                 )
             })
             .child(
-                row().justify_between().child(label(t("출력 형식", "Output format"))).children(
-                    (if video {
-                        ["mp4", "webp", "avif"]
-                    } else {
-                        ["png", "jpeg", "webp"]
-                    })
-                    .into_iter()
-                    .map(|f| {
-                        button(f, f.to_uppercase(), self.settings.format == f).on_click(
-                            cx.listener(move |s, _, _, cx| {
-                                s.settings.format = f.into();
-                                cx.notify()
-                            }),
-                        )
-                    }),
+                row().justify_between().child(label(t("출력 형식", "Output format"))).child(
+                    row().gap(px(4.)).children(
+                        (if video {
+                            ["mp4", "webp", "avif"]
+                        } else {
+                            ["png", "jpeg", "webp"]
+                        })
+                        .into_iter()
+                        .map(|f| {
+                            button(f, f.to_uppercase(), self.settings.format == f).on_click(
+                                cx.listener(move |s, _, _, cx| {
+                                    s.settings.format = f.into();
+                                    cx.notify()
+                                }),
+                            )
+                        }),
+                    ),
                 ),
             )
             .child(div().h(px(1.)).bg(rgb(BORDER)))
@@ -5395,6 +5397,7 @@ impl Render for Studio {
                             .child(
                                 row()
                                     .justify_between()
+                                    .gap_0()
                                     .items_center()
                                     .child(
                                         label(self.status.clone())
