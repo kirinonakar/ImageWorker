@@ -3304,7 +3304,9 @@ impl Studio {
                 )
             })
             .when(
-                model.is_some_and(|m| matches!(m.family, Family::Sdxl | Family::Sd15)),
+                model.is_some_and(|m| {
+                    matches!(m.family, Family::Sdxl | Family::Sd15 | Family::Anima)
+                }),
                 |c| {
                     c.child(
                         row().justify_between().child(label("Hires fix")).child(

@@ -527,9 +527,18 @@ impl Model {
             EnhanceMode::Generate
         }
     }
+    fn anima_turbo(&self) -> bool {
+        self.family == Anima && self.id.to_lowercase().contains("turbo")
+    }
+    pub(crate) fn hires_fix_params(&self) -> (i32, f64) {
+        if self.anima_turbo() { (8, 1.) } else { (20, 5.) }
+    }
+    pub(crate) fn hires_fix_denoise(&self) -> f64 {
+        if self.family == Anima { 0.7 } else { 0.6 }
+    }
     pub fn defaults(&self) -> Settings {
         // 이름에 turbo가 붙은 Anima 모델은 터보 LoRA가 합쳐진 배포판이라 8스텝·CFG 1을 쓴다.
-        let turbo = self.family == Anima && self.id.to_lowercase().contains("turbo");
+        let turbo = self.anima_turbo();
         let (steps, cfg) = match self.family {
             Sdxl => (30, 7.),
             Sd15 => (25, 7.),
@@ -1361,11 +1370,11 @@ impl Settings {
     pub fn validate(&self, m: &Model) -> Result<()> {
         let s = self;
         ensure!(
-            !s.hires_fix || matches!(m.family, Family::Sdxl | Family::Sd15),
+            !s.hires_fix || matches!(m.family, Family::Sdxl | Family::Sd15 | Family::Anima),
             "{}",
             tr!(
-                "Hires fix는 SDXL/SD 1.5에서만 사용할 수 있습니다",
-                "Hires fix is available only for SDXL and SD 1.5"
+                "Hires fix는 SDXL/SD 1.5/Anima에서만 사용할 수 있습니다",
+                "Hires fix is available only for SDXL, SD 1.5, and Anima"
             )
         );
         ensure!(
@@ -1576,9 +1585,9 @@ mod tests {
         }
         let cat = Catalog::scan(root)?;
         assert_eq!(cat.models.len(), 2);
-        for (id, steps, cfg) in [
-            ("diffusion_models/anima-base-v1.0.safetensors", 30, 4.),
-            ("diffusion_models/anima-turbo-v1.2b.safetensors", 8, 1.),
+        for (id, steps, cfg, hires_steps, hires_cfg) in [
+            ("diffusion_models/anima-base-v1.0.safetensors", 30, 4., 20, 5.),
+            ("diffusion_models/anima-turbo-v1.2b.safetensors", 8, 1., 8, 1.),
         ] {
             let m = cat.find(id)?;
             assert_eq!(m.family, Family::Anima);
@@ -1589,6 +1598,8 @@ mod tests {
             assert!(m.files["vae_path"].ends_with("qwen_image_vae.safetensors"));
             let s = m.defaults();
             assert_eq!((s.steps, s.cfg), (steps, cfg));
+            assert_eq!(m.hires_fix_params(), (hires_steps, hires_cfg));
+            assert_eq!(m.hires_fix_denoise(), 0.7);
             assert_eq!(
                 (s.sampler.as_str(), s.scheduler.as_str()),
                 ("euler", "simple")

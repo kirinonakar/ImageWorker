@@ -374,9 +374,10 @@ impl Engine {
             opts.set("hires.upscaler", "latent_nearest_exact")?;
             opts.set("hires.target_width", media::hires_size(width))?;
             opts.set("hires.target_height", media::hires_size(height))?;
-            opts.set("hires.steps", 20)?;
-            opts.set("hires.cfg_scale", 5.0_f64)?;
-            opts.set("hires.denoising_strength", 0.6_f64)?;
+            let (steps, cfg) = j.model.hires_fix_params();
+            opts.set("hires.steps", steps)?;
+            opts.set("hires.cfg_scale", cfg)?;
+            opts.set("hires.denoising_strength", j.model.hires_fix_denoise())?;
         }
         opts.set("sample.steps", s.steps)?;
         opts.set("sample.guidance.txt_cfg", s.cfg)?;

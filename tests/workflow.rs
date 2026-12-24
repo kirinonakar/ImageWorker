@@ -137,12 +137,21 @@ fn reference_model_keeps_reference_resolution_separate_from_output() -> Result<(
 }
 
 #[test]
-fn hires_fix_is_opt_in_for_sdxl_and_sd15() -> Result<()> {
+fn hires_fix_is_opt_in_for_sdxl_sd15_and_anima() -> Result<()> {
     let dir = tempfile::tempdir()?;
     catalog(dir.path())?;
     let sd15 = dir.path().join("checkpoints/SD15/sd15.safetensors");
     fs::create_dir_all(sd15.parent().unwrap())?;
     fs::write(&sd15, [])?;
+    for file in [
+        "diffusion_models/anima-base-v1.0.safetensors",
+        "text_encoders/qwen_3_06b_base.safetensors",
+        "vae/qwen_image_vae.safetensors",
+    ] {
+        let path = dir.path().join(file);
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(path, [])?;
+    }
     let cat = Catalog::scan(dir.path())?;
     let model = cat.find("/a.")?;
     let mut settings = model.defaults();
@@ -158,7 +167,15 @@ fn hires_fix_is_opt_in_for_sdxl_and_sd15() -> Result<()> {
     assert_eq!(sd15_model.family, Family::Sd15);
     assert!(!sd15_model.defaults().hires_fix);
     assert!(settings.validate(sd15_model).is_ok());
-    for id in [model.id.as_str(), sd15_model.id.as_str()] {
+    let anima = cat.find("anima")?;
+    assert_eq!(anima.family, Family::Anima);
+    assert!(!anima.defaults().hires_fix);
+    assert!(settings.validate(anima).is_ok());
+    for id in [
+        model.id.as_str(),
+        sd15_model.id.as_str(),
+        anima.id.as_str(),
+    ] {
         let req = json!({
             "model":id, "prompt":"generate",
             "output":dir.path().join("result.png"),
