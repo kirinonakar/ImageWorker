@@ -152,7 +152,7 @@ fn size_status(prefix: &str, path: &std::path::Path) -> String {
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
     match media::dimensions(path) {
-        Ok((w, h)) => format!("{prefix}{name}   ·   {w} × {h}"),
+        Ok((w, h)) => format!("{prefix}{name}   ·   {w} × {h} ({}MP)", mp_text(w, h)),
         Err(e) => format!("{prefix}{name}   ·   {e}"),
     }
 }
@@ -2575,7 +2575,7 @@ impl Studio {
             });
         }
     }
-    fn input(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
+    fn input(&mut self, path: Option<PathBuf>, _cx: &mut Context<Self>) {
         self.refs.clear();
         match &path {
             Some(p) => self.status = size_status("", p),
@@ -2612,7 +2612,6 @@ impl Studio {
             });
         }
         self.reset_view();
-        self.sync_resize(cx);
     }
     fn pair(&self, a: (&str, &str), b: (&str, &str)) -> Div {
         let item = |(k, label_text): (&str, &str)| {
