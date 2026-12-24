@@ -392,6 +392,9 @@ pub struct Config {
     /// CUDA runtime folder prepended to the worker PATH; empty keeps the default.
     #[serde(default, skip_serializing_if = "empty_path")]
     pub cuda: PathBuf,
+    /// Last megapixel size entered in the editor toolbar resize field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resize_mp: Option<f32>,
 }
 fn empty_path(path: &PathBuf) -> bool {
     path.as_os_str().is_empty()
@@ -407,6 +410,7 @@ impl Default for Config {
             upscale: String::new(),
             lang: None,
             cuda: PathBuf::new(),
+            resize_mp: None,
         }
     }
 }

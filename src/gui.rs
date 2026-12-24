@@ -1085,6 +1085,21 @@ impl Studio {
         cx.observe(&search, |_, _, cx| cx.notify()).detach();
         let mp = field("1", cx);
         let resize_mp = field("2", cx);
+        cx.observe(&resize_mp, |s, ev, cx| {
+            let Some(mp) = parse_mp(&ev.read(cx).text()) else {
+                return;
+            };
+            if s.cfg.resize_mp.is_some_and(|v| (v - mp).abs() < 0.005) {
+                return;
+            }
+            let mut updated = s.cfg.clone();
+            updated.resize_mp = Some(mp);
+            match updated.save() {
+                Ok(()) => s.cfg = updated,
+                Err(e) => s.fail(e),
+            }
+        })
+        .detach();
         let ratio = field("", cx);
         cx.observe(&mp, |s, e, cx| {
             let text = e.read(cx).text().trim().to_string();
@@ -1361,6 +1376,10 @@ impl Studio {
                 self.cfg = cfg;
                 let _ = self.commands.send(Command::Cuda(self.cfg.cuda.clone()));
                 apply_language(self.cfg.lang.as_deref());
+                if let Some(mp) = self.cfg.resize_mp.filter(|v| v.is_finite() && *v > 0.) {
+                    self.resize_mp
+                        .update(cx, |f, cx| f.set_text(fmt_num(mp), cx));
+                }
                 self.cat = cat;
                 self.select(self.current, cx);
                 self.status = tr!(
@@ -1456,9 +1475,6 @@ impl Studio {
                             });
                         }
                         self.remember(path, video);
-                        if !video {
-                            self.sync_resize(cx);
-                        }
                     }
                     Err(e) => self.fail(e),
                 }
@@ -1496,7 +1512,6 @@ impl Studio {
                         self.reset_view();
                         self.brush = None;
                         self.remember(path, false);
-                        self.sync_resize(cx);
                     }
                     Err(e) => self.fail(e),
                 }
@@ -1540,7 +1555,6 @@ impl Studio {
                             self.brush = None;
                             self.remember(path, false);
                         }
-                        self.sync_resize(cx);
                     }
                     Err(e) => self.fail(e),
                 }
@@ -1986,24 +2000,6 @@ impl Studio {
                 name,
             }) => self.dispatch_upscale(job, from_result, name),
             None => Ok(()),
-        }
-    }
-    /// 현재 보고 있는 이미지 크기를 리사이즈 입력 칸에 채운다.
-    fn sync_resize(&mut self, cx: &mut Context<Self>) {
-        let path = if self.source {
-            self.input.clone()
-        } else {
-            self.result.clone().or_else(|| self.input.clone())
-        };
-        let Some(path) = path else {
-            return;
-        };
-        let Ok((w, h)) = media::dimensions(&path) else {
-            return;
-        };
-        let text = mp_text(w, h);
-        if self.resize_mp.read(cx).text().trim() != text.as_str() {
-            self.resize_mp.update(cx, |f, cx| f.set_text(text, cx));
         }
     }
     /// 편집 툴바에서 현재 이미지를 입력한 MP 크기로 Lanczos 리사이즈한다.
