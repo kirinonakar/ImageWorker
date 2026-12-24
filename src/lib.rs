@@ -555,7 +555,7 @@ impl Model {
             Anima => (30, 4.),
         };
         let (width, height, frames, fps) = match self.family {
-            MiniMaxH3 => (864, 480, 56, 24),
+            MiniMaxH3 => (1056, 608, 56, 24),
             Wan22 => (832, 480, 81, 16),
             // R13 uses the 1216 × 832 latent preset with invert enabled.
             Sdxl => (832, 1216, 1, 24),
@@ -608,8 +608,8 @@ impl Model {
                 settings.steps = 8;
                 settings.sampler = "er_sde".into();
             } else {
-                settings.width = 1344;
-                settings.height = 768;
+                settings.width = 1056;
+                settings.height = 608;
                 settings.frames = 124;
                 settings.steps = 6;
                 settings.sampler = "lcm".into();
@@ -1541,7 +1541,7 @@ mod tests {
         for (id, sampler, steps, size) in [
             (PH3, "er_sde", 8, (3360, 2496)),
             (PIKA_FL, "lcm", 6, (1056, 608)),
-            (PIKA_REF, "lcm", 6, (1344, 768)),
+            (PIKA_REF, "lcm", 6, (1056, 608)),
         ] {
             let job = Request {
                 model: id.into(),

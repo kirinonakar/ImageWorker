@@ -38,19 +38,19 @@ An image and video generation app for Windows x64, built with Rust + GPUI. Infer
 | FLUX.3 Image Klein | 16 / 1 | Qwen3-VL 4B + FLUX.2 VAE |
 | Krea 2 Turbo | 8 / 1 | Qwen3-VL 4B + Wan 2.1 VAE |
 | `p_h3_image` | 8 / 1 | FL2VA + P-H3 Image LoRA, er_sde, 3360×2496 |
-| `pika_h3_flex_fl2va` | 6 / 1 | FL2VA + Pika Flex LoRA, lcm, 0.6 MP relative to the first frame |
-| `pika_h3_flex_ref2va` | 6 / 1 | REF2VA + Pika Flex LoRA, lcm, 1344×768 |
+| `pika_h3_flex_fl2va` | 6 / 1 | FL2VA + Pika Flex LoRA, lcm, 1056×608 (0.6 MP relative to the first frame) |
+| `pika_h3_flex_ref2va` | 6 / 1 | REF2VA + Pika Flex LoRA, lcm, 1056×608 |
 | MiniMax-H3 Image | 6 / 1 | P-H3 encoder + MiniMax-H3 Image VAE |
 | MiniMax-H3 FL2VA / REF2VA | 20 / 1 | P-H3 encoder + video/audio VAE |
 | Wan 2.2 A14B | 20 / 3.5 | High/Low T2V or I2V pair + UMT5 XXL + Wan 2.1 VAE |
 
-The three workflow models appear as separate entries when their LoRA files are present. The default LoRA strength is 1, and using the default step count with the `auto` scheduler applies the workflow's manual sigma schedule. Both Pika models render 24 fps, 124 frames. FL2VA uses 1344×768 when no input is provided. P-H3's separate prompt upsampler is not included.
+The three workflow models appear as separate entries when their LoRA files are present. The default LoRA strength is 1, and using the default step count with the `auto` scheduler applies the workflow's manual sigma schedule. Both Pika models render 24 fps, 124 frames. Both default to 1056×608 (about 0.6 MP) when no input is provided; FL2VA scales that budget to the first frame when one is given. P-H3's separate prompt upsampler is not included.
 
 Both Pika presets use `p-h3-image_text_encoder_int8_convrot.safetensors` with its built-in H3 connector. The bundled engine cannot load the block scales in the original Qwen3-VL 32B NVFP4-AWQ encoder. Prompt interpretation can differ from ComfyUI.
 
 SDXL defaults to 832×1216, Euler Ancestral (`euler_a`), Normal (`normal`) and CLIP skip 2. Saved dimensions and presets take precedence. SD 1.5 uses 512×512. Most other image models use 1024×1024. SDXL, Z-Image, FLUX.1, and similar models use a base image and denoise strength. Dedicated inpaint models require a mask. Ideogram, MOSS, Qwen, FLUX.3, Krea, and MiniMax-H3 Image pass the input as a reference image; denoise strength is unused in that case, and drawing a rectangle adds an instruction to match its position, lighting, perspective, and texture. Strict region masking is applied during the final compositing step. Edit capability and required LoRAs differ by model.
 
-Video encoding requires FFmpeg on `PATH`. FFmpeg also decodes AVIF input images; PNG, JPEG, and WebP are read in-process. MP4 uses H.264 with AAC when available; animated WebP and AVIF are silent. MiniMax-H3 defaults to 864×480, 56 frames, 24 fps, and Wan to 832×480, 81 frames, 16 fps. The actual frame count may vary to match the lengths a model supports. For Wan, T2V runs without input and I2V opens a first frame; for MiniMax, FL2VA uses text or a first frame and REF2VA is for reference images.
+Video encoding requires FFmpeg on `PATH`. FFmpeg also decodes AVIF input images; PNG, JPEG, and WebP are read in-process. MP4 uses H.264 with AAC when available; animated WebP and AVIF are silent. MiniMax-H3 defaults to 1056×608, 56 frames, 24 fps, and Wan to 832×480, 81 frames, 16 fps. The actual frame count may vary to match the lengths a model supports. For Wan, T2V runs without input and I2V opens a first frame; for MiniMax, FL2VA uses text or a first frame and REF2VA is for reference images.
 
 ## Memory and Speed
 
