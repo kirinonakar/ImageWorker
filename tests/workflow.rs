@@ -131,7 +131,8 @@ fn reference_model_keeps_reference_resolution_separate_from_output() -> Result<(
         image::RgbImage::from_pixel(256, 256, image::Rgb([220; 3])).into(),
     )?
     .to_rgb8();
-    assert_eq!(out.dimensions(), (256, 256));
+    // 영역 편집 결과는 원본 해상도에 합성되므로 원본 크기를 유지한다.
+    assert_eq!(out.dimensions(), (96, 64));
     assert_eq!(out[(4, 4)].0, [20, 30, 40]);
     Ok(())
 }

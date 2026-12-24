@@ -13,6 +13,8 @@ pub struct Inputs {
     pub mask: Option<GrayImage>,
     region: Option<[u32; 4]>,
     detail: Option<Detail>,
+    /// 선택 영역 편집 결과를 합성할 원본 해상도 입력. 캔버스와 크기가 다를 때만 둔다.
+    original: Option<RgbImage>,
 }
 
 struct Detail {
@@ -56,6 +58,16 @@ impl Inputs {
     ) -> Result<image::DynamicImage> {
         let (w, h) = (hires_size(width), hires_size(height));
         self.region = self.region.map(hires_rect);
+        // 원본 해상도 캔버스도 함께 키워 최종 합성 크기를 맞춘다.
+        self.original = self.original.take().map(|original| {
+            let (ow, oh) = original.dimensions();
+            image::imageops::resize(
+                &original,
+                hires_size(ow),
+                hires_size(oh),
+                FilterType::Lanczos3,
+            )
+        });
         if let Some(detail) = &mut self.detail {
             // The second pass refined only the crop. Composite it directly
             // onto the larger canvas to preserve the newly sampled detail.
@@ -82,19 +94,26 @@ impl Inputs {
         let (w, h) = (j.settings.width, j.settings.height);
         // 레퍼런스(에디트) 모델은 레퍼런스 이미지 해상도를 출력 크기와 따로 관리한다.
         let reference = j.model.reference();
-        let load = |p: &Path| -> Result<RgbImage> {
-            let image = load_image(p)?;
-            Ok(if reference {
+        let editing = (j.mask.is_some() || j.region.is_some()) && !j.model.video();
+        let fit = |image: image::DynamicImage| -> RgbImage {
+            if reference {
                 fit_reference(image).into_rgb8()
             } else {
                 image.resize_exact(w, h, FilterType::Lanczos3).into_rgb8()
-            })
+            }
         };
-        let rgb = j.input.as_deref().map(|p| load(p)).transpose()?;
+        let input = j.input.as_deref().map(load_image).transpose()?;
+        // 선택 영역 편집은 결과를 원본 해상도에 합성하므로 원본 픽셀을 따로 보관한다.
+        let original = input
+            .as_ref()
+            .filter(|_| editing)
+            .map(|image| image.to_rgb8())
+            .filter(|image| image.dimensions() != (w, h));
+        let rgb = input.map(fit);
         let refs = j
             .refs
             .iter()
-            .map(|p| load(p))
+            .map(|p| load_image(p).map(fit))
             .collect::<Result<Vec<_>>>()?;
         let mask = if let Some(p) = &j.mask {
             Some(
@@ -109,13 +128,15 @@ impl Inputs {
                 crate::tr!("영역 범위를 확인하세요", "Check the region bounds")
             );
             if j.model.crop_edit() && (a, b) != (w, h) {
-                return Ok(Self::sdxl_detail(
+                let mut detail = Self::sdxl_detail(
                     rgb.context(crate::tr!(
                         "영역 편집에는 원본 이미지가 필요합니다",
                         "Region editing requires a source image"
                     ))?,
                     [x, y, a, b],
-                ));
+                );
+                detail.original = original;
+                return Ok(detail);
             }
             Some(region_mask(w, h, [x, y, a, b]))
         } else {
@@ -134,6 +155,7 @@ impl Inputs {
             mask,
             region: j.region,
             detail: None,
+            original,
         })
     }
 
@@ -167,6 +189,7 @@ impl Inputs {
                 canvas,
                 crop: [left, top, cw, ch],
             }),
+            original: None,
         }
     }
 
@@ -178,14 +201,19 @@ impl Inputs {
             // A two-pixel ramp on each side consumes at least half of a
             // single-latent-cell edit. Preserve its full footprint instead.
             let [x, y, rw, rh] = region;
-            if rw.min(rh) <= 8 {
+            let tiny = rw.min(rh) <= 8;
+            if tiny {
                 let selected = image::imageops::crop_imm(&patch, x - left, y - top, rw, rh);
                 image::imageops::replace(out, &*selected, x.into(), y.into());
-                return Ok(());
+            } else {
+                image::imageops::replace(out, &patch, left.into(), top.into());
             }
-            image::imageops::replace(out, &patch, left.into(), top.into());
-            blend_region(&detail.canvas, out, region);
-            restore_subtle_background(&detail.canvas, out, region);
+            if let Some(original) = &self.original {
+                *out = restore_native(original, &*out, region, true);
+            } else if !tiny {
+                blend_region(&detail.canvas, out, region);
+                restore_subtle_background(&detail.canvas, out, region);
+            }
             return Ok(());
         }
         if let (Some(src), Some(mask)) = (&self.rgb, &self.mask) {
@@ -203,7 +231,15 @@ impl Inputs {
             });
             let src = resized.as_ref().unwrap_or(src);
             if let Some(region) = self.region {
-                blend_region(src, out, region);
+                if let Some(original) = &self.original {
+                    *out = restore_native(original, &*out, region, false);
+                } else {
+                    blend_region(src, out, region);
+                }
+                return Ok(());
+            }
+            if let Some(original) = &self.original {
+                *out = blend_native_mask(original, &*out, mask);
                 return Ok(());
             }
             for ((dst, orig), alpha) in out.pixels_mut().zip(src.pixels()).zip(mask.iter()) {
@@ -215,6 +251,62 @@ impl Inputs {
         }
         Ok(())
     }
+}
+
+/// 선택 영역 편집 결과를 원본 해상도에 합성한다. 영역 밖은 원본 픽셀을 그대로 쓴다.
+/// 스냅된 캔버스에서 합성한 결과를 비율에 맞춰 다시 매핑하므로 원본 크기가 유지된다.
+fn restore_native(
+    original: &RgbImage,
+    edited: &RgbImage,
+    region: [u32; 4],
+    detail: bool,
+) -> RgbImage {
+    let (nw, nh) = original.dimensions();
+    let (ew, eh) = edited.dimensions();
+    let mut out = if (nw, nh) == (ew, eh) {
+        edited.clone()
+    } else {
+        image::imageops::resize(edited, nw, nh, FilterType::Lanczos3)
+    };
+    let map = |v: u32, from: u32, to: u32| -> u32 {
+        ((u64::from(v) * u64::from(to) + u64::from(from) / 2) / u64::from(from)) as u32
+    };
+    let [x, y, w, h] = region;
+    let left = map(x, ew, nw).min(nw - 1);
+    let top = map(y, eh, nh).min(nh - 1);
+    let right = map(x + w, ew, nw).clamp(left + 1, nw);
+    let bottom = map(y + h, eh, nh).clamp(top + 1, nh);
+    let rect = [left, top, right - left, bottom - top];
+    if detail && w.min(h) <= 8 {
+        let mut result = original.clone();
+        let patch = image::imageops::crop_imm(&out, rect[0], rect[1], rect[2], rect[3]);
+        image::imageops::replace(&mut result, &*patch, rect[0].into(), rect[1].into());
+        return result;
+    }
+    blend_region(original, &mut out, rect);
+    if detail {
+        restore_subtle_background(original, &mut out, rect);
+    }
+    out
+}
+
+/// 마스크 편집을 원본 해상도에서 합성한다. 마스크도 같은 비율로 맞춘다.
+fn blend_native_mask(original: &RgbImage, edited: &RgbImage, mask: &GrayImage) -> RgbImage {
+    let (nw, nh) = original.dimensions();
+    let edited = image::imageops::resize(edited, nw, nh, FilterType::Lanczos3);
+    let alpha = image::imageops::resize(mask, nw, nh, FilterType::Nearest);
+    let mut out = original.clone();
+    for ((dst, (made, src)), a) in out
+        .pixels_mut()
+        .zip(edited.pixels().zip(original.pixels()))
+        .zip(alpha.iter())
+    {
+        let a = u32::from(*a);
+        for i in 0..3 {
+            dst[i] = ((made[i] as u32 * a + src[i] as u32 * (255 - a) + 127) / 255) as u8;
+        }
+    }
+    out
 }
 
 // VAE round trips can shift even a flat wall by several RGB levels across
@@ -1012,6 +1104,7 @@ mod region_tests {
             })),
             region: None,
             detail: None,
+            original: None,
         };
         let out = inputs.finish_hires(generated.into(), 320, 240)?.into_rgb8();
         assert_eq!(out.dimensions(), (480, 360));
@@ -1055,6 +1148,7 @@ mod region_tests {
             mask: Some(GrayImage::from_pixel(64, 64, image::Luma([255]))),
             region: Some([16, 16, 32, 32]),
             detail: None,
+            original: None,
         };
         let out = flatten_image(&inputs, RgbImage::from_pixel(128, 128, Rgb([220; 3])).into())?
             .to_rgb8();
@@ -1086,6 +1180,7 @@ mod region_tests {
             mask: Some(GrayImage::from_pixel(256, 256, image::Luma([255]))),
             region: Some([64, 64, 128, 128]),
             detail: None,
+            original: None,
         };
         let out = flatten_image(&inputs, RgbImage::from_pixel(256, 256, Rgb([220; 3])).into())?
             .to_rgb8();
@@ -1155,6 +1250,66 @@ mod region_tests {
         restore_fold_rect(&mut clipped, &cov, w, h, [6, 6, 5, 5], 0.5);
         assert!((clipped[(7 * w + 7) as usize] as i32 - 128).abs() <= 1);
         assert_eq!(clipped[(6 * w + 5) as usize], 0);
+    }
+
+    #[test]
+    fn region_edit_keeps_the_source_size_and_outside_pixels() -> Result<()> {
+        let src = RgbImage::from_fn(300, 200, |x, y| Rgb([x as u8, y as u8, 7]));
+        let canvas = image::imageops::resize(&src, 320, 224, FilterType::Lanczos3);
+        let inputs = Inputs {
+            rgb: Some(canvas),
+            refs: vec![],
+            mask: Some(region_mask(320, 224, [96, 64, 96, 64])),
+            region: Some([96, 64, 96, 64]),
+            detail: None,
+            original: Some(src.clone()),
+        };
+        let out = flatten_image(&inputs, RgbImage::from_pixel(320, 224, Rgb([200; 3])).into())?
+            .to_rgb8();
+        assert_eq!(out.dimensions(), (300, 200));
+        assert_eq!(out[(8, 8)], src[(8, 8)]);
+        assert_eq!(out[(150, 100)].0, [200; 3]);
+        Ok(())
+    }
+
+    #[test]
+    fn sdxl_detail_edit_keeps_the_source_size() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("source.png");
+        let src = RgbImage::from_fn(300, 200, |x, y| Rgb([x as u8, y as u8, 9]));
+        src.save(&path)?;
+        let model = Model {
+            id: "sdxl".into(),
+            family: Family::Sdxl,
+            files: Default::default(),
+            missing: vec![],
+            preset_lora: None,
+        };
+        let mut settings = model.defaults();
+        settings.width = 320;
+        settings.height = 224;
+        let job = Job {
+            model,
+            settings,
+            prompt: "edit".into(),
+            negative: String::new(),
+            input: Some(path),
+            refs: vec![],
+            mask: None,
+            region: Some([110, 70, 60, 48]),
+            output: dir.path().join("out.png"),
+            adapters: vec![],
+            upscale: None,
+        };
+        job.validate()?;
+        let inputs = Inputs::new(&job)?;
+        let (w, h) = inputs.mask.as_ref().unwrap().dimensions();
+        let out = flatten_image(&inputs, RgbImage::from_pixel(w, h, Rgb([190; 3])).into())?
+            .to_rgb8();
+        assert_eq!(out.dimensions(), (300, 200));
+        assert_eq!(out[(10, 10)], src[(10, 10)]);
+        assert!(out[(140, 94)][0] > 150);
+        Ok(())
     }
 }
 
