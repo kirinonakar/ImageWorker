@@ -137,9 +137,13 @@ fn reference_model_keeps_reference_resolution_separate_from_output() -> Result<(
 }
 
 #[test]
-fn hires_fix_is_opt_in_for_sdxl_only() -> Result<()> {
+fn hires_fix_is_opt_in_for_sdxl_and_sd15() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let cat = catalog(dir.path())?;
+    catalog(dir.path())?;
+    let sd15 = dir.path().join("checkpoints/SD15/sd15.safetensors");
+    fs::create_dir_all(sd15.parent().unwrap())?;
+    fs::write(&sd15, [])?;
+    let cat = Catalog::scan(dir.path())?;
     let model = cat.find("/a.")?;
     let mut settings = model.defaults();
     assert_eq!((settings.width, settings.height), (832, 1216));
@@ -150,13 +154,19 @@ fn hires_fix_is_opt_in_for_sdxl_only() -> Result<()> {
     assert!(!settings.hires_fix);
     settings.hires_fix = true;
     assert!(settings.validate(cat.find("z_image")?).is_err());
-    let req = json!({
-        "model":model.id, "prompt":"generate",
-        "output":dir.path().join("result.png"),
-        "settings":{"width":320,"height":240,"hires_fix":true}
-    });
-    let job = serde_json::from_value::<Request>(req)?.job(&cat, &Config::default())?;
-    assert!(job.settings.hires_fix);
+    let sd15_model = cat.find("sd15")?;
+    assert_eq!(sd15_model.family, Family::Sd15);
+    assert!(!sd15_model.defaults().hires_fix);
+    assert!(settings.validate(sd15_model).is_ok());
+    for id in [model.id.as_str(), sd15_model.id.as_str()] {
+        let req = json!({
+            "model":id, "prompt":"generate",
+            "output":dir.path().join("result.png"),
+            "settings":{"width":320,"height":240,"hires_fix":true}
+        });
+        let job = serde_json::from_value::<Request>(req)?.job(&cat, &Config::default())?;
+        assert!(job.settings.hires_fix);
+    }
     Ok(())
 }
 

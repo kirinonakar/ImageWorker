@@ -1350,11 +1350,11 @@ impl Settings {
     pub fn validate(&self, m: &Model) -> Result<()> {
         let s = self;
         ensure!(
-            !s.hires_fix || m.family == Family::Sdxl,
+            !s.hires_fix || matches!(m.family, Family::Sdxl | Family::Sd15),
             "{}",
             tr!(
-                "Hires fix는 SDXL에서만 사용할 수 있습니다",
-                "Hires fix is available only for SDXL"
+                "Hires fix는 SDXL/SD 1.5에서만 사용할 수 있습니다",
+                "Hires fix is available only for SDXL and SD 1.5"
             )
         );
         ensure!(

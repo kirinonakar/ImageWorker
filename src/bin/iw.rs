@@ -84,7 +84,7 @@ enum Cmd {
         /// Combine positive and negative guidance (uses more VRAM)
         #[arg(long)]
         batched_cfg: bool,
-        /// SDXL second diffusion pass at 1.5x resolution
+        /// SDXL/SD 1.5 second diffusion pass at 1.5x resolution
         #[arg(long)]
         hires_fix: bool,
         #[arg(long, help = "relative filename[:weight], repeatable")]
