@@ -33,6 +33,7 @@ An image and video generation app for Windows x64, built with Rust + GPUI. Infer
 | MOSS-Image SFT | 20 / 3 | Qwen3.5 9B + FLUX.2 VAE + Qwen3.5 tokenizer |
 | Qwen-Image 2.1 | 20 / 6 | Qwen3-VL 8B + dedicated 2.1 VAE |
 | Z-Image Turbo | 8 / 1 | Qwen3 4B + ae |
+| Anima | 30 / 4 (8 / 1 if `turbo` in the name) | Qwen3 0.6B + Qwen-Image VAE, euler / simple |
 | FLUX.1 dev | 20 / 1 | CLIP L + T5 XXL + ae |
 | FLUX.3 Image Klein | 16 / 1 | Qwen3-VL 4B + FLUX.2 VAE |
 | Krea 2 Turbo | 8 / 1 | Qwen3-VL 4B + Wan 2.1 VAE |

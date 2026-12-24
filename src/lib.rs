@@ -464,6 +464,7 @@ pub enum Family {
     MiniMaxH3,
     MiniMaxH3Image,
     Wan22,
+    Anima,
 }
 use Family::*;
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -527,6 +528,8 @@ impl Model {
         }
     }
     pub fn defaults(&self) -> Settings {
+        // 이름에 turbo가 붙은 Anima 모델은 터보 LoRA가 합쳐진 배포판이라 8스텝·CFG 1을 쓴다.
+        let turbo = self.family == Anima && self.id.to_lowercase().contains("turbo");
         let (steps, cfg) = match self.family {
             Sdxl => (30, 7.),
             Sd15 => (25, 7.),
@@ -539,6 +542,8 @@ impl Model {
             MiniMaxH3 => (20, 1.),
             MiniMaxH3Image => (6, 1.),
             Wan22 => (20, 3.5),
+            Anima if turbo => (8, 1.),
+            Anima => (30, 4.),
         };
         let (width, height, frames, fps) = match self.family {
             MiniMaxH3 => (864, 480, 56, 24),
@@ -558,12 +563,14 @@ impl Model {
             sampler: match self.family {
                 Sdxl => "euler_a",
                 Sd15 => "dpm++2m",
+                Anima => "euler",
                 _ => "auto",
             }
             .into(),
             scheduler: match self.family {
                 Sdxl => "normal",
                 Sd15 => "karras",
+                Anima => "simple",
                 _ => "auto",
             }
             .into(),
@@ -714,6 +721,8 @@ impl Catalog {
                 QwenImage21
             } else if n.contains("z_image_turbo") {
                 ZImageTurbo
+            } else if n.contains("anima") {
+                Anima
             } else if n.contains("flux1") {
                 Flux1
             } else if n.contains("flux3") && n.contains("klein") {
@@ -789,6 +798,7 @@ impl Catalog {
                         part("t5xxl_path", "umt5_xxl");
                         ("", "wan_2.1_vae")
                     }
+                    Anima => ("qwen_3_06b", "qwen_image_vae"),
                 };
                 if !llm.is_empty() {
                     part("llm_path", llm)
@@ -1545,6 +1555,43 @@ mod tests {
             assert_eq!(m.sigmas(&s).unwrap().len(), steps as usize + 1);
             s.steps += 1;
             assert!(m.sigmas(&s).is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn anima_models() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        for file in [
+            "diffusion_models/anima-base-v1.0",
+            "diffusion_models/anima-turbo-v1.2b",
+            "text_encoders/qwen_3_06b_base",
+            "vae/qwen_image_vae",
+        ] {
+            let path = root.join(format!("{file}.safetensors"));
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, [])?;
+        }
+        let cat = Catalog::scan(root)?;
+        assert_eq!(cat.models.len(), 2);
+        for (id, steps, cfg) in [
+            ("diffusion_models/anima-base-v1.0.safetensors", 30, 4.),
+            ("diffusion_models/anima-turbo-v1.2b.safetensors", 8, 1.),
+        ] {
+            let m = cat.find(id)?;
+            assert_eq!(m.family, Family::Anima);
+            assert!(m.missing.is_empty());
+            assert!(
+                m.files["llm_path"].ends_with("qwen_3_06b_base.safetensors")
+            );
+            assert!(m.files["vae_path"].ends_with("qwen_image_vae.safetensors"));
+            let s = m.defaults();
+            assert_eq!((s.steps, s.cfg), (steps, cfg));
+            assert_eq!(
+                (s.sampler.as_str(), s.scheduler.as_str()),
+                ("euler", "simple")
+            );
         }
         Ok(())
     }
