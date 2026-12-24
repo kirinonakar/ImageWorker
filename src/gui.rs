@@ -5526,9 +5526,10 @@ impl Render for Studio {
                 cx.notify()
             }))
             .capture_key_down(cx.listener(|s, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "enter" && event.keystroke.modifiers.control && !s.busy {
+                if event.keystroke.key == "enter" && event.keystroke.modifiers.control {
                     cx.stop_propagation();
-                    if let Err(e) = s.run(cx) {
+                    let result = if s.busy { s.enqueue(cx) } else { s.run(cx) };
+                    if let Err(e) = result {
                         s.fail(e)
                     }
                     cx.notify();
