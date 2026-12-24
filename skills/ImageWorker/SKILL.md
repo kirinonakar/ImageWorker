@@ -30,7 +30,7 @@ description: Use the ImageWorker iw.exe CLI to list models and run image generat
 |---|---|
 | `-m, --model <id>` | Model ID or unique substring (required) |
 | `-p, --prompt <text>` | Prompt (required; whitespace-only errors) |
-| `--negative <text>` | Empty means `low quality, worst quality, normal quality, extra limbs, mutated, blurry` |
+| `--negative <text>` | Empty means `worst quality, low quality, score_1, score_2, score_3, blurry, jpeg artifacts, extra limbs, mutated` |
 | `-i, --input <path>` | Input image (edit / I2V / reference) |
 | `--mask <path>` | White changes, black keeps, gray blends proportionally |
 | `--region x,y,w,h` | Edit rectangle in output coordinates (within output bounds) |

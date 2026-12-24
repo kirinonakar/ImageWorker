@@ -15,7 +15,7 @@ pub mod sysmon;
 
 pub const ROOT: &str = r"D:\ComfyUI_windows_portable\ComfyUI\models";
 pub const DEFAULT_NEGATIVE: &str =
-    "low quality, worst quality, normal quality, extra limbs, mutated, blurry";
+    "worst quality, low quality, score_1, score_2, score_3, blurry, jpeg artifacts, extra limbs, mutated";
 static ENGLISH: AtomicBool = AtomicBool::new(false);
 
 /// Returns true when English messages are active.
