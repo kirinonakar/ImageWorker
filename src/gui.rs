@@ -1669,6 +1669,7 @@ impl Studio {
         let m = &self.cat.models[i];
         let changed = self.cfg.last != m.id;
         let keep_size = !m.video() && m.preset_lora.is_none();
+        let hires_fix_ok = m.hires_fix_supported();
         self.cfg.last = m.id.clone();
         self.status = if m.missing.is_empty() {
             m.id.clone()
@@ -1677,6 +1678,10 @@ impl Studio {
         };
         self.error = !m.missing.is_empty();
         self.load(self.cfg.settings(m), cx);
+        // 지원하지 않는 패밀리로 바꾸면 Hires fix를 끈다.
+        if !hires_fix_ok {
+            self.settings.hires_fix = false;
+        }
         if keep_size {
             self.apply_saved_size(cx);
         }
@@ -3450,9 +3455,7 @@ impl Studio {
                 )
             })
             .when(
-                model.is_some_and(|m| {
-                    matches!(m.family, Family::Sdxl | Family::Sd15 | Family::Anima)
-                }),
+                model.is_some_and(Model::hires_fix_supported),
                 |c| {
                     c.child(
                         row().justify_between().child(label("Hires fix")).child(

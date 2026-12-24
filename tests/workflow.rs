@@ -137,7 +137,7 @@ fn reference_model_keeps_reference_resolution_separate_from_output() -> Result<(
 }
 
 #[test]
-fn hires_fix_is_opt_in_for_sdxl_sd15_and_anima() -> Result<()> {
+fn hires_fix_is_opt_in_for_sdxl_and_sd15_but_not_anima() -> Result<()> {
     let dir = tempfile::tempdir()?;
     catalog(dir.path())?;
     let sd15 = dir.path().join("checkpoints/SD15/sd15.safetensors");
@@ -170,12 +170,8 @@ fn hires_fix_is_opt_in_for_sdxl_sd15_and_anima() -> Result<()> {
     let anima = cat.find("anima")?;
     assert_eq!(anima.family, Family::Anima);
     assert!(!anima.defaults().hires_fix);
-    assert!(settings.validate(anima).is_ok());
-    for id in [
-        model.id.as_str(),
-        sd15_model.id.as_str(),
-        anima.id.as_str(),
-    ] {
+    assert!(settings.validate(anima).is_err());
+    for id in [model.id.as_str(), sd15_model.id.as_str()] {
         let req = json!({
             "model":id, "prompt":"generate",
             "output":dir.path().join("result.png"),
