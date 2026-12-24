@@ -721,7 +721,8 @@ impl Catalog {
                 QwenImage21
             } else if n.contains("z_image_turbo") {
                 ZImageTurbo
-            } else if n.contains("anima") {
+            } else if n.contains("anima") && !n.contains("animat") {
+                // Wan Animate / AnimateDiff처럼 "animat"으로 이어지는 이름은 Anima가 아니다.
                 Anima
             } else if n.contains("flux1") {
                 Flux1
@@ -1593,6 +1594,27 @@ mod tests {
                 ("euler", "simple")
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn wan_animate_is_not_anima() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        for file in [
+            "diffusion_models/wan2.2_animate_14b",
+            "diffusion_models/anima-base-v1.0",
+            "text_encoders/qwen_3_06b",
+            "vae/qwen_image_vae",
+        ] {
+            let path = root.join(format!("{file}.safetensors"));
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, [])?;
+        }
+        let cat = Catalog::scan(root)?;
+        assert_eq!(cat.models.len(), 1);
+        assert_eq!(cat.models[0].id, "diffusion_models/anima-base-v1.0.safetensors");
+        assert_eq!(cat.models[0].family, Family::Anima);
         Ok(())
     }
 
