@@ -1001,6 +1001,14 @@ struct Studio {
     brush_slider: Option<u8>,
     /// 브러시 커서 원을 그릴 위치(이미지 영역 0~1).
     brush_hover: Option<(f32, f32)>,
+    /// 오버레이의 왼쪽 위 위치(미리보기 기준 px). 옮기기 전에는 기본 위치를 쓴다.
+    brush_pos: Option<(f32, f32)>,
+    mask_pos: Option<(f32, f32)>,
+    /// 드래그 중인 오버레이(0=브러시 막대, 1=마스크), 시작 커서, 시작 위치.
+    overlay_drag: Option<(u8, Point<Pixels>, (f32, f32))>,
+    /// 오버레이의 실제 크기. 미리보기 밖으로 나가지 않게 제한할 때 쓴다.
+    brush_panel_size: Rc<Cell<(f32, f32)>>,
+    mask_panel_size: Rc<Cell<(f32, f32)>>,
     /// 선택 영역 프레임 표시 여부.
     frame_show: bool,
     zoom: f32,
@@ -1269,6 +1277,11 @@ impl Studio {
             brush_opacity_track: Default::default(),
             brush_slider: None,
             brush_hover: None,
+            brush_pos: None,
+            mask_pos: None,
+            overlay_drag: None,
+            brush_panel_size: Default::default(),
+            mask_panel_size: Default::default(),
             frame_show: true,
             zoom: 1.,
             center: (0.5, 0.5),
@@ -2240,6 +2253,101 @@ impl Studio {
             self.region = Some([a.min(x), b.min(y), (a - x).abs(), (b - y).abs()]);
         }
     }
+    /// 측정한 오버레이 크기. 아직 측정 전이면 0이다.
+    fn panel_size(&self, which: u8) -> (f32, f32) {
+        let size = if which == 0 {
+            self.brush_panel_size.get()
+        } else {
+            self.mask_panel_size.get()
+        };
+        if size.0 > 0. && size.1 > 0. {
+            size
+        } else {
+            (0., 0.)
+        }
+    }
+    /// 오버레이 왼쪽 위 위치를 미리보기 안으로 제한한다.
+    fn clamp_panel(&self, which: u8, pos: (f32, f32), area: (f32, f32)) -> (f32, f32) {
+        let (pw, ph) = self.panel_size(which);
+        let max_x = (area.0 - pw).max(0.);
+        let max_y = (area.1 - ph).max(0.);
+        (pos.0.clamp(0., max_x), pos.1.clamp(0., max_y))
+    }
+    /// 저장된 위치가 없으면 브러시는 왼쪽 위, 마스크는 오른쪽 위에 둔다.
+    fn panel_position(&self, which: u8, area: (f32, f32)) -> (f32, f32) {
+        let raw = if which == 0 {
+            self.brush_pos.unwrap_or((8., 8.))
+        } else {
+            let width = self.panel_size(1).0;
+            let width = if width > 0. { width } else { MASK_PANEL };
+            self.mask_pos
+                .unwrap_or(((area.0 - width - 10.).max(0.), 58.))
+        };
+        self.clamp_panel(which, raw, area)
+    }
+    /// 미리보기 오버레이 끌기를 시작한다.
+    fn begin_panel_drag(&mut self, which: u8, pos: Point<Pixels>) {
+        let area = self.area.get();
+        let from = self.panel_position(which, area);
+        if which == 0 {
+            self.brush_pos = Some(from);
+        } else {
+            self.mask_pos = Some(from);
+        }
+        self.overlay_drag = Some((which, pos, from));
+        self.brush_slider = None;
+        self.zoom_drag = false;
+        self.pan = None;
+        self.start = None;
+        self.scroll_drag = None;
+    }
+    /// 끄는 동안의 커서 이동량만큼 오버레이를 옮긴다.
+    fn drag_panel(&mut self, pos: Point<Pixels>) {
+        let Some((which, start, from)) = self.overlay_drag else {
+            return;
+        };
+        let moved = (
+            from.0 + f32::from(pos.x - start.x),
+            from.1 + f32::from(pos.y - start.y),
+        );
+        let next = self.clamp_panel(which, moved, self.area.get());
+        if which == 0 {
+            self.brush_pos = Some(next);
+        } else {
+            self.mask_pos = Some(next);
+        }
+    }
+    /// 오버레이 위에서도 진행 중인 슬라이더·패널 드래그를 이어 간다.
+    fn drag_overlay_pointer(
+        &mut self,
+        pos: Point<Pixels>,
+        pressed: Option<MouseButton>,
+    ) -> bool {
+        if let Some(which) = self.brush_slider {
+            self.brush_slide(which, pos);
+            true
+        } else if self.overlay_drag.is_some() {
+            if pressed == Some(MouseButton::Left) {
+                self.drag_panel(pos);
+            } else {
+                self.overlay_drag = None;
+            }
+            true
+        } else {
+            false
+        }
+    }
+    /// 오버레이 위에서 왼쪽 버튼을 떼면 진행 중인 드래그를 끝낸다.
+    fn end_overlay_pointer(&mut self) -> bool {
+        let mut changed = false;
+        if self.overlay_drag.take().is_some() {
+            changed = true;
+        }
+        if self.brush_slider.take().is_some() {
+            changed = true;
+        }
+        changed
+    }
     /// 브러시 반지름(이미지 픽셀). 이미지 짧은 변에 비례해 확대나 크기와 무관하게 같은 부위를 칠한다.
     fn brush_radius(&self) -> f32 {
         let (w, h) = self
@@ -2254,6 +2362,7 @@ impl Studio {
             self.brush = None;
             self.brush_slider = None;
             self.brush_hover = None;
+            self.overlay_drag = None;
             return Ok(());
         }
         ensure!(
@@ -3820,20 +3929,106 @@ impl Studio {
             paths.extend(self.refs.iter().cloned());
             return panel.child(self.reference_gallery(&paths, w, h));
         }
-        // 브러시를 켜면 원본 화면에서도 오른쪽에 복원 마스크를 흑백으로 보여 준다.
+        // 브러시를 켜도 이미지 영역 크기는 그대로 두고 조절 막대와 마스크를 위에 겹쳐 보여 준다.
+        // 두 오버레이는 손잡이를 끌어 미리보기 안에서 위치를 옮길 수 있다.
+        panel = panel.child(self.viewer(path, w, h, cx));
         if self.brush.is_some() && !self.video_result {
-            let width = (w - MASK_PANEL).max(120.);
-            let viewer = self.viewer(path, width, h, cx);
-            panel = panel.child(
-                row()
-                    .w_full()
-                    .h_full()
-                    .items_center()
-                    .child(viewer)
-                    .child(self.mask_panel()),
-            );
-        } else {
-            panel = panel.child(self.viewer(path, w, h, cx));
+            let brush_pos = self.panel_position(0, (w, h));
+            let mask_pos = self.panel_position(1, (w, h));
+            let brush_size = self.brush_panel_size.clone();
+            let mask_size = self.mask_panel_size.clone();
+            let mask_dragging = self.overlay_drag.is_some_and(|(which, ..)| which == 1);
+            panel = panel
+                .child(
+                    div()
+                        .id("mask-overlay")
+                        .absolute()
+                        .left(px(mask_pos.0))
+                        .top(px(mask_pos.1))
+                        .cursor(if mask_dragging {
+                            CursorStyle::ClosedHand
+                        } else {
+                            CursorStyle::OpenHand
+                        })
+                        .occlude()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|s, e: &MouseDownEvent, _, cx| {
+                                s.begin_panel_drag(1, e.position);
+                                cx.stop_propagation();
+                                cx.notify()
+                            }),
+                        )
+                        .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| {
+                            if s.drag_overlay_pointer(e.position, e.pressed_button) {
+                                cx.notify()
+                            }
+                        }))
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(|s, _, _, cx| {
+                                if s.end_overlay_pointer() {
+                                    cx.notify()
+                                }
+                            }),
+                        )
+                        .child(
+                            canvas(
+                                move |b, _, _| {
+                                    mask_size.set((
+                                        f32::from(b.size.width),
+                                        f32::from(b.size.height),
+                                    ))
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .inset_0()
+                            .size_full(),
+                        )
+                        .child(self.mask_panel()),
+                )
+                .child(
+                    div()
+                        .id("brush-overlay")
+                        .absolute()
+                        .left(px(brush_pos.0))
+                        .top(px(brush_pos.1))
+                        .p(px(6.))
+                        .rounded(px(9.))
+                        .bg(rgb(PANEL))
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .occlude()
+                        .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| {
+                            if s.drag_overlay_pointer(e.position, e.pressed_button) {
+                                cx.notify()
+                            }
+                        }))
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(|s, _, _, cx| {
+                                if s.end_overlay_pointer() {
+                                    cx.notify()
+                                }
+                            }),
+                        )
+                        .child(
+                            canvas(
+                                move |b, _, _| {
+                                    brush_size.set((
+                                        f32::from(b.size.width),
+                                        f32::from(b.size.height),
+                                    ))
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .inset_0()
+                            .size_full(),
+                        )
+                        .child(self.brush_bar(cx)),
+                );
         }
         panel
     }
@@ -4344,10 +4539,35 @@ impl Studio {
         let radius = self.brush_radius().round() as u32;
         let opacity = self.brush_opacity.clamp(0., 1.);
         let strokes = self.brush.as_ref().map_or(0, |b| b.strokes.len());
+        let dragging = self.overlay_drag.is_some_and(|(which, ..)| which == 0);
         row()
             .flex_none()
             .gap(px(10.))
-            .child(label(t("브러시", "Brush")).text_color(rgb(ACCENT)))
+            .child(
+                row()
+                    .id("brush-drag")
+                    .flex_none()
+                    .gap(px(4.))
+                    .cursor(if dragging {
+                        CursorStyle::ClosedHand
+                    } else {
+                        CursorStyle::OpenHand
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|s, e: &MouseDownEvent, _, cx| {
+                            s.begin_panel_drag(0, e.position);
+                            cx.stop_propagation();
+                            cx.notify()
+                        }),
+                    )
+                    .child(
+                        label("≡")
+                            .font_family(ICON_FONT)
+                            .text_color(rgb(ACCENT)),
+                    )
+                    .child(label(t("브러시", "Brush")).text_color(rgb(ACCENT))),
+            )
             .child(label(t("크기", "Size")))
             .child(brush_slider(
                 "brush-size",
@@ -5269,7 +5489,6 @@ impl Render for Studio {
         } else {
             None
         };
-        let brush_bar = self.brush.as_ref().map(|_| self.brush_bar(cx));
         column()
             .gap_0()
             .size_full()
@@ -5316,7 +5535,7 @@ impl Render for Studio {
                 }
             }))
             .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| {
-                if s.brush.is_some() && !s.source {
+                if s.brush.is_some() && !s.source && s.overlay_drag.is_none() {
                     let hover = s
                         .bounds
                         .get()
@@ -5335,6 +5554,13 @@ impl Render for Studio {
                     cx.notify()
                 } else if let Some((axis, start, center)) = s.scroll_drag {
                     s.drag_scrollbar(axis, start, center, e.position);
+                    cx.notify()
+                } else if s.overlay_drag.is_some() {
+                    if e.pressed_button == Some(MouseButton::Left) {
+                        s.drag_panel(e.position);
+                    } else {
+                        s.overlay_drag = None;
+                    }
                     cx.notify()
                 } else if let Some((start, center)) = s.pan {
                     let b = s.bounds.get();
@@ -5366,6 +5592,9 @@ impl Render for Studio {
                 cx.listener(|s, e: &MouseUpEvent, _, cx| {
                     if s.zoom_drag {
                         s.zoom_drag = false;
+                        cx.notify()
+                    }
+                    if s.overlay_drag.take().is_some() {
                         cx.notify()
                     }
                     if s.scroll_drag.take().is_some() {
@@ -5411,7 +5640,6 @@ impl Render for Studio {
                             .flex_1()
                             .min_w_0()
                             .child(toolbar)
-                            .when_some(brush_bar, |c, bar| c.child(bar))
                             .child(label(note).truncate())
                             .child(self.preview(window, cx))
                             .when(!self.history.is_empty(), |c| c.child(history))
