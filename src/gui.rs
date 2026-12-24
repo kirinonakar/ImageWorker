@@ -58,6 +58,27 @@ fn fit_button(
         .w(px(width))
         .child(div().min_w(px(0.)).truncate().child(text.into()))
 }
+/// 잘린 이름 위에 마우스를 올리면 전체 이름을 보여 주는 툴팁.
+struct Tip(SharedString);
+impl Render for Tip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(9.))
+            .py(px(6.))
+            .rounded(px(6.))
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .text_color(rgb(TEXT))
+            .text_size(px(12.))
+            .font_family(FONT)
+            .child(self.0.clone())
+    }
+}
+fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let text = text.into();
+    move |_, cx| cx.new(|_| Tip(text.clone())).into()
+}
 fn button_style(id: impl Into<ElementId>, active: bool) -> Stateful<Div> {
     row()
         .id(id)
@@ -3068,6 +3089,7 @@ impl Studio {
                     .p(px(10.))
                     .bg(rgb(0x2b3544))
                     .hover(|d| d.bg(rgb(0x364457)))
+                    .when_some(model, |d, m| d.tooltip(tip(m.id.clone())))
                     .child(
                         div().flex_1().truncate().child(
                             model
@@ -4698,8 +4720,13 @@ impl Render for Studio {
             })
             .when(self.input.is_some() && !video, |r| {
                 let scale_field = self.fields.get("upscale_scale").cloned();
-                let model = if self.settings.upscale.is_empty() {
+                let full = if self.settings.upscale.is_empty() {
                     String::from(t("업스케일 모델", "Upscale model"))
+                } else {
+                    self.settings.upscale.clone()
+                };
+                let model = if self.settings.upscale.is_empty() {
+                    full.clone()
                 } else {
                     self.settings
                         .upscale
@@ -4710,7 +4737,9 @@ impl Render for Studio {
                         .to_string()
                 };
                 r.child(
-                    fit_button("upscale-model", model, false, 100.).on_click(cx.listener(
+                    fit_button("upscale-model", model, false, 100.)
+                        .tooltip(tip(full))
+                        .on_click(cx.listener(
                         |s, _, _, cx| {
                             s.page = Page::Upscalers;
                             s.search.update(cx, |field, cx| field.clear(cx));
