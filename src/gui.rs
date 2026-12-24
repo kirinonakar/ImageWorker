@@ -2729,7 +2729,13 @@ impl Studio {
                         .text_size(px(13.))
                         .child(current.clone()),
                 )
-                .child(if open { "⌃" } else { "⌄" })
+                .child(
+                    div()
+                        .flex_none()
+                        .font_family(ICON_FONT)
+                        .text_size(px(11.))
+                        .child(if open { "▴" } else { "▾" }),
+                )
                 .on_click(cx.listener(move |s, _, _, cx| {
                     s.open_choice = if s.open_choice == Some(key) {
                         None
@@ -2981,7 +2987,13 @@ impl Studio {
                                     ))),
                             ),
                     )
-                    .child("⌄")
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_family(ICON_FONT)
+                            .text_size(px(11.))
+                            .child(if self.ratio_open { "▴" } else { "▾" }),
+                    )
                     .on_click(cx.listener(|s, _, _, cx| {
                         s.ratio_open ^= true;
                         cx.notify()
@@ -3243,7 +3255,13 @@ impl Studio {
                                 .unwrap_or_else(|| t("모델 없음", "No model").into()),
                         ),
                     )
-                    .child("⌄")
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_family(ICON_FONT)
+                            .text_size(px(11.))
+                            .child("▾"),
+                    )
                     .on_click(cx.listener(|s, _, _, cx| {
                         s.page = Page::Models;
                         s.search.update(cx, |field, cx| field.clear(cx));
