@@ -2707,49 +2707,55 @@ impl Studio {
             .map(|f| f.read(cx).text().trim().to_string())
             .unwrap_or_default();
         let open = self.open_choice == Some(key);
-        let mut cell = column()
+        let cell = column()
             .gap(px(3.))
             .flex_1()
             .min_w_0()
-            .child(label(title.to_string()))
-            .child(
-                row()
-                    .id(format!("{key}-choice"))
-                    .cursor_pointer()
-                    .justify_between()
-                    .rounded(px(8.))
-                    .px(px(9.))
-                    .h(px(34.))
-                    .bg(rgb(0x2b3544))
-                    .hover(|d| d.bg(rgb(0x364457)))
-                    .child(
-                        div()
-                            .min_w(px(0.))
-                            .truncate()
-                            .text_size(px(13.))
-                            .child(current.clone()),
-                    )
-                    .child(if open { "⌃" } else { "⌄" })
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        s.open_choice = if s.open_choice == Some(key) {
-                            None
-                        } else {
-                            Some(key)
-                        };
-                        cx.notify()
-                    })),
-            );
+            .child(label(title.to_string()));
+        let mut anchor = div().relative().child(
+            row()
+                .id(format!("{key}-choice"))
+                .cursor_pointer()
+                .justify_between()
+                .rounded(px(8.))
+                .px(px(9.))
+                .h(px(34.))
+                .bg(rgb(0x2b3544))
+                .hover(|d| d.bg(rgb(0x364457)))
+                .child(
+                    div()
+                        .min_w(px(0.))
+                        .truncate()
+                        .text_size(px(13.))
+                        .child(current.clone()),
+                )
+                .child(if open { "⌃" } else { "⌄" })
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    s.open_choice = if s.open_choice == Some(key) {
+                        None
+                    } else {
+                        Some(key)
+                    };
+                    cx.notify()
+                })),
+        );
         if open {
             // 목록이 길어 사이드바가 무한정 길어지지 않도록 높이를 제한하고 안에서 스크롤한다.
+            // 아래 내용을 밀지 않도록 트리거 바로 아래에 겹쳐서 펼친다.
             // 휠을 먹은 뒤 전파를 막아 바깥 사이드바가 같이 움직이지 않게 한다.
             let mut list = column()
                 .id(format!("{key}-options"))
+                .absolute()
+                .top(px(34.))
+                .left(px(0.))
+                .right(px(0.))
                 .gap(px(4.))
                 .p(px(4.))
-                .flex_none()
                 .max_h(px(224.))
                 .overflow_y_scroll()
                 .rounded(px(8.))
+                .border_1()
+                .border_color(rgb(BORDER))
                 .bg(rgb(0x1b212b))
                 .on_scroll(cx.listener(|_, _, _, cx| cx.stop_propagation()));
             for (i, option) in options.iter().enumerate() {
@@ -2776,9 +2782,10 @@ impl Studio {
                         })),
                 );
             }
-            cell = cell.child(list);
+            // 뒤따르는 사이드바 항목들에 가리지 않도록 최상단에 그린다.
+            anchor = anchor.child(deferred(list));
         }
-        cell
+        cell.child(anchor)
     }
     /// 길이·프레임·FPS처럼 한 줄에 나란히 놓는 입력 칸.
     fn video_cell(&self, title: &str, input: Field) -> Div {
