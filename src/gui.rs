@@ -1354,6 +1354,8 @@ impl Studio {
             Event::Status(s) => self.stats = s,
             Event::Enhanced(result) => {
                 self.busy = false;
+                self.progress = None;
+                self.started = None;
                 let generate = std::mem::take(&mut self.enhance_generate);
                 match result {
                     Ok(text) if !text.trim().is_empty() => {
