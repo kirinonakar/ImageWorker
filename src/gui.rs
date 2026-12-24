@@ -2963,47 +2963,61 @@ impl Studio {
                             cx.notify()
                         })),
                     ),
-            )
-            .child(
-                row()
-                    .id("ratio")
-                    .cursor_pointer()
-                    .justify_between()
-                    .rounded(px(8.))
-                    .p(px(9.))
-                    .bg(rgb(0x2b3544))
-                    .hover(|d| d.bg(rgb(0x364457)))
-                    .child(
-                        row()
-                            .gap(px(9.))
-                            .child(shape_box(self.aspect.0, self.aspect.1, 22.))
-                            .child(
-                                column()
-                                    .gap(px(1.))
-                                    .child(div().text_size(px(13.)).child(current))
-                                    .child(label(format!(
-                                        "{w} × {h}  ·  {:.2} MP",
-                                        w as f32 * h as f32 / MEGAPIXEL
-                                    ))),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .font_family(ICON_FONT)
-                            .text_size(px(11.))
-                            .child(if self.ratio_open { "▴" } else { "▾" }),
-                    )
-                    .on_click(cx.listener(|s, _, _, cx| {
-                        s.ratio_open ^= true;
-                        cx.notify()
-                    })),
             );
+        let mut anchor = div().relative().child(
+            row()
+                .id("ratio")
+                .cursor_pointer()
+                .justify_between()
+                .rounded(px(8.))
+                .p(px(9.))
+                .bg(rgb(0x2b3544))
+                .hover(|d| d.bg(rgb(0x364457)))
+                .child(
+                    row()
+                        .gap(px(9.))
+                        .child(shape_box(self.aspect.0, self.aspect.1, 22.))
+                        .child(
+                            column()
+                                .gap(px(1.))
+                                .child(div().text_size(px(13.)).child(current))
+                                .child(label(format!(
+                                    "{w} × {h}  ·  {:.2} MP",
+                                    w as f32 * h as f32 / MEGAPIXEL
+                                ))),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .font_family(ICON_FONT)
+                        .text_size(px(11.))
+                        .child(if self.ratio_open { "▴" } else { "▾" }),
+                )
+                .on_click(cx.listener(|s, _, _, cx| {
+                    s.ratio_open ^= true;
+                    cx.notify()
+                })),
+        );
         if self.ratio_open {
+            // 아래 내용을 밀지 않도록 트리거 바로 아래에 겹쳐서 펼친다.
+            // 휠을 먹은 뒤 전파를 막아 바깥 사이드바가 같이 움직이지 않게 한다.
             let mut list = column()
                 .id("ratios")
+                .absolute()
+                .top(relative(1.))
+                .left(px(0.))
+                .right(px(0.))
                 .gap(px(4.))
-                .flex_none();
+                .p(px(4.))
+                // 가로 모드는 7개(312px)가 다 보이도록 여유를 둔다.
+                .max_h(px(320.))
+                .overflow_y_scroll()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(rgb(BORDER))
+                .bg(rgb(0x1b212b))
+                .on_scroll(cx.listener(|_, _, _, cx| cx.stop_propagation()));
             for (i, (name, rw, rh)) in RATIOS.into_iter().enumerate() {
                 // Square ratios stay visible in both modes.
                 if self.landscape && rw < rh || !self.landscape && rw > rh {
@@ -3039,8 +3053,10 @@ impl Studio {
                         })),
                 );
             }
-            block = block.child(list);
+            // 뒤따르는 사이드바 항목들에 가리지 않도록 최상단에 그린다.
+            anchor = anchor.child(deferred(list));
         }
+        block = block.child(anchor);
         block.child(
             column()
                 .gap(px(3.))
