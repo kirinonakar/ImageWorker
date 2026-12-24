@@ -1239,8 +1239,8 @@ impl Studio {
             }),
             negative: cx.new(|cx| {
                 BlockEditor::new(DEFAULT_NEGATIVE.to_string(), font(FONT), cx)
-                    .min_height(px(44.))
-                    .max_height(px(44.))
+                    .min_height(px(34.))
+                    .max_height(px(34.))
             }),
             input: None,
             refs: Vec::new(),
