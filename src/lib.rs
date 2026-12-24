@@ -493,6 +493,12 @@ impl Model {
         let snap = |x: u32| ((x as f64 * scale / 32.).round_ties_even() as u32).clamp(2, 128) * 32;
         Some((snap(w), snap(h)))
     }
+    /// 이미지를 열면 그 비율에 맞춰 출력 비율만 바꾸는 비디오 모델인지. 해상도(총 픽셀)는 유지한다.
+    pub fn auto_aspect(&self) -> bool {
+        let id = self.id.to_lowercase();
+        (self.family == Wan22 && id.contains("i2v"))
+            || (self.family == MiniMaxH3 && id.contains("fl2va"))
+    }
 
     fn sigmas(&self, s: &Settings) -> Option<&'static [f32]> {
         let values: &[f32] = match self.id.as_str() {

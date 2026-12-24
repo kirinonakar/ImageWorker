@@ -2471,10 +2471,42 @@ impl Studio {
         Ok(())
     }
     fn apply_input_size(&mut self, cx: &mut Context<Self>) {
-        if let Some(m) = self.cat.models.get(self.current)
-            && !self.cfg.presets.contains_key(&m.id)
-            && let Some((w, h)) = self.input.as_deref().and_then(|p| m.input_size(p))
+        let Some(m) = self.cat.models.get(self.current) else {
+            return;
+        };
+        if self.cfg.presets.contains_key(&m.id) {
+            return;
+        }
+        let Some(path) = self.input.clone() else {
+            return;
+        };
+        let size = m.input_size(&path);
+        let aspect = m.auto_aspect();
+        if let Some((w, h)) = size {
+            self.set_size(w, h, cx);
+        } else if aspect {
+            self.match_input_aspect(&path, cx);
+        }
+    }
+    /// 이미지 비율에 맞춰 크기를 바꾸되 현재 해상도(총 픽셀)는 유지한다.
+    fn match_input_aspect(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
+        if !self
+            .cat
+            .models
+            .get(self.current)
+            .is_some_and(Model::auto_aspect)
         {
+            return;
+        }
+        let Ok((iw, ih)) = media::dimensions(path) else {
+            return;
+        };
+        let Ok(s) = self.read(cx) else {
+            return;
+        };
+        let mp = s.width as f32 * s.height as f32 / MEGAPIXEL;
+        let (w, h) = size_from(mp, iw as f32, ih as f32);
+        if (w, h) != (s.width, s.height) {
             self.set_size(w, h, cx);
         }
     }
@@ -2753,7 +2785,7 @@ impl Studio {
             });
         }
     }
-    fn input(&mut self, path: Option<PathBuf>, _cx: &mut Context<Self>) {
+    fn input(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
         self.refs.clear();
         match &path {
             Some(p) => self.status = size_status("", p),
@@ -2790,6 +2822,9 @@ impl Studio {
             });
         }
         self.reset_view();
+        if let Some(p) = self.input.clone() {
+            self.match_input_aspect(&p, cx);
+        }
     }
     fn pair(&self, a: (&str, &str), b: (&str, &str)) -> Div {
         let item = |(k, label_text): (&str, &str)| {
