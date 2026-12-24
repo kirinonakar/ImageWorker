@@ -371,6 +371,9 @@ pub struct Upscale {
 pub struct SizeChoice {
     pub mp: f32,
     pub ratio: [f32; 2],
+    /// 가로 비율 목록을 보여 줄지 여부.
+    #[serde(default)]
+    pub landscape: bool,
 }
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct Config {

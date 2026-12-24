@@ -2852,6 +2852,7 @@ impl Studio {
         let size = SizeChoice {
             mp,
             ratio: [self.aspect.0, self.aspect.1],
+            landscape: self.landscape,
         };
         if self.cfg.size == Some(size) {
             return;
@@ -2869,6 +2870,7 @@ impl Studio {
         if !(mp.is_finite() && mp > 0. && rw.is_finite() && rh.is_finite() && rw > 0. && rh > 0.) {
             return;
         }
+        self.landscape = saved.landscape;
         let preset = RATIOS
             .iter()
             .find(|(_, w, h)| (*w as f32 / *h as f32 - rw / rh).abs() < 0.005);
