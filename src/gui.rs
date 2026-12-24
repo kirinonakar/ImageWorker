@@ -123,17 +123,18 @@ fn menu_item(id: impl Into<ElementId>, text: impl Into<SharedString>, active: bo
         .hover(move |s| s.bg(rgb(if active { 0x86c1ff } else { 0x293240 })))
         .child(text.into())
 }
-const RATIOS: [(&str, u32, u32); 12] = [
+const RATIOS: [(&str, u32, u32); 13] = [
     ("1:1", 1, 1),
     ("5:4", 5, 4),
     ("4:3", 4, 3),
     ("3:2", 3, 2),
+    ("16:10", 16, 10),
     ("16:9", 16, 9),
     ("21:9", 21, 9),
-    ("2:1", 2, 1),
     ("4:5", 4, 5),
     ("3:4", 3, 4),
     ("2:3", 2, 3),
+    ("10:16", 10, 16),
     ("9:16", 9, 16),
     ("9:21", 9, 21),
 ];
@@ -2948,18 +2949,20 @@ impl Studio {
                         )
                         .on_click(cx.listener(|s, _, _, cx| {
                             s.landscape ^= true;
-                            let switch = if s.landscape {
-                                s.aspect.1 > s.aspect.0
+                            // 현재 비율을 뒤집는다(4:3 → 3:4).
+                            s.aspect = (s.aspect.1, s.aspect.0);
+                            let preset = RATIOS.iter().any(|(_, w, h)| {
+                                (*w as f32 / *h as f32 - s.aspect.0 / s.aspect.1).abs() < 0.005
+                            });
+                            let custom = if preset {
+                                String::new()
                             } else {
-                                s.aspect.0 > s.aspect.1
+                                format!("{}:{}", fmt_num(s.aspect.0), fmt_num(s.aspect.1))
                             };
-                            if switch {
-                                s.aspect = if s.landscape { (16., 9.) } else { (9., 16.) };
-                                s.ratio_synced.clear();
-                                s.ratio.update(cx, |f, cx| f.set_text("", cx));
-                                let mp = s.mp.read(cx).text().trim().parse::<f32>().unwrap_or(1.);
-                                s.sync_size(mp.max(0.05), cx);
-                            }
+                            s.ratio_synced = custom.clone();
+                            s.ratio.update(cx, |f, cx| f.set_text(custom, cx));
+                            let mp = s.mp.read(cx).text().trim().parse::<f32>().unwrap_or(1.);
+                            s.sync_size(mp.max(0.05), cx);
                             cx.notify()
                         })),
                     ),
