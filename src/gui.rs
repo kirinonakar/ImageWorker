@@ -5662,6 +5662,9 @@ impl Render for Studio {
                         s.start = None;
                         if s.region.is_some_and(|r| r[2] < 0.002 || r[3] < 0.002) {
                             s.region = None
+                        } else if s.region.is_some() {
+                            // 숨겨 둔 프레임도 다시 선택하면 보여 준다.
+                            s.frame_show = true
                         }
                         cx.notify()
                     }
