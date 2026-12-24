@@ -341,6 +341,12 @@ impl BlockEditor {
 
     fn mouse_move(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.selecting {
+            // 창 밖에서 버튼을 떼면 mouse_up이 오지 않을 수 있어 이동 이벤트로 확인한다.
+            if event.pressed_button != Some(MouseButton::Left) {
+                self.selecting = false;
+                cx.notify();
+                return;
+            }
             let index = self.index_at(event.position);
             self.select_to(index, window, cx);
         }
@@ -1002,7 +1008,9 @@ impl Element for EditorElement {
                 return;
             }
             input.update(cx, |editor, cx| {
-                if editor.drag.take().is_some() {
+                let dragging = editor.drag.take().is_some();
+                let selecting = std::mem::take(&mut editor.selecting);
+                if dragging || selecting {
                     cx.notify();
                 }
             });
