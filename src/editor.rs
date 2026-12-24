@@ -319,6 +319,11 @@ impl BlockEditor {
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.selecting = true;
         window.focus(&self.focus, cx);
+        if event.click_count >= 2 {
+            self.selecting = false;
+            self.select_all(window, cx);
+            return;
+        }
         let index = self.index_at(event.position);
         if event.modifiers.shift {
             self.select_to(index, window, cx);
