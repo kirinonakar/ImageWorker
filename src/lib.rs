@@ -514,6 +514,10 @@ impl Model {
     pub fn video(&self) -> bool {
         matches!(self.family, Wan22 | MiniMaxH3)
     }
+    /// 선택 영역만 다시 그릴 때 주변을 함께 잘라 확대한 뒤 원본에 합성하는지.
+    pub fn crop_edit(&self) -> bool {
+        matches!(self.family, Sdxl | Anima) && !self.reference()
+    }
     pub fn reference(&self) -> bool {
         matches!(
             self.family,

@@ -5244,10 +5244,21 @@ impl Render for Studio {
             .into()
         } else if let Some(m) = &self.mask {
             tr!("마스크  ·  {}", "Mask  ·  {}", m.display())
-        } else if self.region.is_some()
-            && self.cat.models.get(self.current).is_some_and(|m| m.family == Family::Sdxl && !m.reference())
+        } else if let Some(m) = self
+            .cat
+            .models
+            .get(self.current)
+            .filter(|m| self.region.is_some() && m.crop_edit())
         {
-            t("SDXL · 주변을 참고해 선택 영역만 다시 그립니다", "SDXL · Redraw selection using surrounding context").into()
+            tr!(
+                "{} · 주변을 참고해 선택 영역만 다시 그립니다",
+                "{} · Redraw selection using surrounding context",
+                match m.family {
+                    Family::Anima => "Anima",
+                    _ => "SDXL",
+                }
+            )
+            .into()
         } else if self.region.is_some() {
             t("선택한 영역만 편집합니다", "Editing the selected region only").into()
         } else if self.reference() && !self.refs.is_empty() {

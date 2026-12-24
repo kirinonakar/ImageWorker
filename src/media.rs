@@ -108,7 +108,7 @@ impl Inputs {
                 "{}",
                 crate::tr!("영역 범위를 확인하세요", "Check the region bounds")
             );
-            if j.model.family == Family::Sdxl && !j.model.reference() && (a, b) != (w, h) {
+            if j.model.crop_edit() && (a, b) != (w, h) {
                 return Ok(Self::sdxl_detail(
                     rgb.context(crate::tr!(
                         "영역 편집에는 원본 이미지가 필요합니다",
