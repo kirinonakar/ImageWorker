@@ -137,6 +137,53 @@ const RATIOS: [(&str, u32, u32); 12] = [
     ("9:16", 9, 16),
     ("9:21", 9, 21),
 ];
+/// 엔진(native/sd)이 받는 샘플러 이름. `auto`는 모델에 맞는 값을 엔진이 고른다.
+const SAMPLERS: [&str; 22] = [
+    "auto",
+    "euler",
+    "euler_a",
+    "heun",
+    "dpm2",
+    "dpm++2s_a",
+    "dpm++2m",
+    "dpm++2mv2",
+    "ipndm",
+    "ipndm_v",
+    "lcm",
+    "ddim_trailing",
+    "tcd",
+    "res_multistep",
+    "res_2s",
+    "er_sde",
+    "euler_cfg_pp",
+    "euler_a_cfg_pp",
+    "euler_ge",
+    "dpm++2m_sde",
+    "dpm++2m_sde_bt",
+    "lms",
+];
+/// 엔진이 받는 스케줄러 이름. `normal`은 `discrete`의 별칭이고 `auto`는 엔진 선택이다.
+const SCHEDULERS: [&str; 19] = [
+    "auto",
+    "normal",
+    "discrete",
+    "karras",
+    "exponential",
+    "ays",
+    "gits",
+    "sgm_uniform",
+    "simple",
+    "smoothstep",
+    "kl_optimal",
+    "lcm",
+    "bong_tangent",
+    "ltx2",
+    "logit_normal",
+    "flux2",
+    "flux",
+    "beta",
+    "llada_image",
+];
 const MEGAPIXEL: f32 = 1024. * 1024.;
 fn snap32(v: f32) -> u32 {
     (((v / 32.).round() as u32).max(2) * 32).clamp(64, 4096)
@@ -978,6 +1025,8 @@ struct Studio {
     aspect: (f32, f32),
     landscape: bool,
     ratio_open: bool,
+    /// 펼쳐 둔 선택지 항목(샘플러·스케줄러). 한 번에 하나만 연다.
+    open_choice: Option<&'static str>,
     mp_synced: String,
     ratio_synced: String,
     /// 동영상 길이(초) 필드. 프레임·FPS와 서로 맞춘다.
@@ -1238,6 +1287,7 @@ impl Studio {
             aspect: (1., 1.),
             landscape: false,
             ratio_open: false,
+            open_choice: None,
             mp_synced: String::new(),
             ratio_synced: String::new(),
             duration_synced: String::new(),
@@ -1668,6 +1718,7 @@ impl Studio {
         self.mp_synced = text.clone();
         self.mp.update(cx, |f, cx| f.set_text(text, cx));
         self.ratio_open = false;
+        self.open_choice = None;
         self.settings = s;
         if !self.cfg.upscale.is_empty() && self.cat.upscalers.contains_key(&self.cfg.upscale) {
             self.settings.upscale = self.cfg.upscale.clone();
@@ -2641,6 +2692,94 @@ impl Studio {
         };
         row().child(item(a)).child(item(b))
     }
+    /// 샘플러·스케줄러처럼 정해진 값만 쓰는 항목을 드롭다운으로 표시한다.
+    /// 값은 기존 입력 필드에 넣어 두어 `read`가 그대로 읽는다.
+    fn choice_cell(
+        &self,
+        key: &'static str,
+        title: &str,
+        options: &'static [&'static str],
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let current = self
+            .fields
+            .get(key)
+            .map(|f| f.read(cx).text().trim().to_string())
+            .unwrap_or_default();
+        let open = self.open_choice == Some(key);
+        let mut cell = column()
+            .gap(px(3.))
+            .flex_1()
+            .min_w_0()
+            .child(label(title.to_string()))
+            .child(
+                row()
+                    .id(format!("{key}-choice"))
+                    .cursor_pointer()
+                    .justify_between()
+                    .rounded(px(8.))
+                    .px(px(9.))
+                    .h(px(34.))
+                    .bg(rgb(0x2b3544))
+                    .hover(|d| d.bg(rgb(0x364457)))
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(px(13.))
+                            .child(current.clone()),
+                    )
+                    .child(if open { "⌃" } else { "⌄" })
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.open_choice = if s.open_choice == Some(key) {
+                            None
+                        } else {
+                            Some(key)
+                        };
+                        cx.notify()
+                    })),
+            );
+        if open {
+            // 목록이 길어 사이드바가 무한정 길어지지 않도록 높이를 제한하고 안에서 스크롤한다.
+            // 휠을 먹은 뒤 전파를 막아 바깥 사이드바가 같이 움직이지 않게 한다.
+            let mut list = column()
+                .id(format!("{key}-options"))
+                .gap(px(4.))
+                .p(px(4.))
+                .flex_none()
+                .max_h(px(224.))
+                .overflow_y_scroll()
+                .rounded(px(8.))
+                .bg(rgb(0x1b212b))
+                .on_scroll(cx.listener(|_, _, _, cx| cx.stop_propagation()));
+            for (i, option) in options.iter().enumerate() {
+                let option = *option;
+                let selected = current == option;
+                list = list.child(
+                    row()
+                        .id((key, i))
+                        .flex_none()
+                        .cursor_pointer()
+                        .rounded(px(7.))
+                        .px(px(8.))
+                        .h(px(28.))
+                        .text_size(px(12.))
+                        .bg(rgb(if selected { 0x1d3a57 } else { 0x232b36 }))
+                        .hover(|d| d.bg(rgb(0x354455)))
+                        .child(div().min_w(px(0.)).truncate().child(option))
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            if let Some(f) = s.fields.get(key) {
+                                f.update(cx, |f, cx| f.set_text(option, cx));
+                            }
+                            s.open_choice = None;
+                            cx.notify()
+                        })),
+                );
+            }
+            cell = cell.child(list);
+        }
+        cell
+    }
     /// 길이·프레임·FPS처럼 한 줄에 나란히 놓는 입력 칸.
     fn video_cell(&self, title: &str, input: Field) -> Div {
         column()
@@ -3135,10 +3274,17 @@ impl Studio {
                 },
             )
             .child(self.pair(("steps", t("스텝", "Steps")), ("cfg", "CFG")))
-            .child(self.pair(
-                ("sampler", t("샘플러", "Sampler")),
-                ("scheduler", t("스케줄러", "Scheduler")),
-            ))
+            .child(
+                row()
+                    .items_start()
+                    .child(self.choice_cell("sampler", t("샘플러", "Sampler"), &SAMPLERS, cx))
+                    .child(self.choice_cell(
+                        "scheduler",
+                        t("스케줄러", "Scheduler"),
+                        &SCHEDULERS,
+                        cx,
+                    )),
+            )
             .child(self.pair(
                 ("seed", t("시드  ·  -1 무작위", "Seed  ·  -1 random")),
                 ("strength", t("변경 강도", "Strength")),
