@@ -1,9 +1,10 @@
 use super::*;
-use gpui_renderer_wgpu::{CosmicTextSystem, WgpuHeadlessRenderer};
+use gpui_renderer_wgpu::WgpuHeadlessRenderer;
 #[core::prelude::v1::test]
 fn layout() -> Result<()> {
     let mut test = HeadlessAppContext::with_platform(
-        Arc::new(CosmicTextSystem::new(FONT)),
+        // Use the same DirectWrite glyph formats as the Windows app.
+        gpui_platform::current_platform(true).text_system(),
         Arc::new(()),
         || Ok(Some(Box::new(WgpuHeadlessRenderer::new()?))),
     );
@@ -72,8 +73,35 @@ fn layout() -> Result<()> {
         })?;
     }
     capture(&mut test, "selection")?;
-    handle.update(&mut test, |s, _, _| {
+    let job = handle.update(&mut test, |s, _, cx| -> Result<Job> {
         assert_eq!(s.region, Some([0.25, 0.25, 0.5, 0.5]));
-    })?;
+        // Use the same region-to-job path as Generate, without loading a model.
+        s.cat.models = vec![Model {
+            id: "test-sdxl".into(),
+            family: Family::Sdxl,
+            files: Default::default(),
+            missing: vec![],
+            preset_lora: None,
+        }];
+        s.current = 0;
+        s.cfg.output = temp.path().into();
+        Ok(s.jobs(cx)?.remove(0))
+    })??;
+    let (w, h) = (job.settings.width, job.settings.height);
+    assert_eq!(job.region, Some([w / 4, h / 4, w / 2, h / 2]));
+    let inputs = media::Inputs::new(&job)?;
+    let (w, h) = inputs.rgb.as_ref().unwrap().dimensions();
+    let made = image::RgbImage::from_pixel(w, h, image::Rgb([240; 3]));
+    let result = media::flatten_image(&inputs, made.into())?.into_rgb8();
+    let source = image::open(job.input.unwrap())?.into_rgb8();
+    assert_eq!(result.dimensions(), (512, 512));
+    for (x, y, p) in result.enumerate_pixels() {
+        if !(128..384).contains(&x) || !(128..384).contains(&y) {
+            assert_eq!(*p, source[(x, y)]);
+        }
+    }
+    assert_eq!(result[(128, 256)], source[(128, 256)]);
+    assert!((source[(141, 256)][2]..240).contains(&result[(141, 256)][2]));
+    assert_eq!(result[(256, 256)].0, [240; 3]);
     Ok(())
 }

@@ -214,15 +214,12 @@ fn settings_override_and_mask() -> Result<()> {
         assert_eq!(result.dimensions(), (64, 64));
         if ext != "jpg" {
             for (x, y, p) in result.enumerate_pixels() {
-                assert_eq!(
-                    p.0,
-                    if (5..13).contains(&x) && (6..15).contains(&y) {
-                        [204, 80, 90]
-                    } else {
-                        [20, 30, 40]
-                    }
-                )
+                if !(5..13).contains(&x) || !(6..15).contains(&y) {
+                    assert_eq!(p.0, [20, 30, 40]);
+                }
             }
+            assert_eq!(result[(9, 10)].0, [204, 80, 90]);
+            assert!((21..204).contains(&result[(5, 10)][0]));
         }
     }
     let mut bad = serde_json::from_value::<Request>(request)?;
