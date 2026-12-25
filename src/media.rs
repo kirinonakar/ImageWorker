@@ -1,5 +1,6 @@
 use crate::*;
 use image::{GrayImage, RgbImage, imageops::FilterType};
+mod seam;
 use std::{
     io::{BufWriter, Read, Write},
     os::windows::process::CommandExt,
@@ -409,6 +410,11 @@ fn composite_patch(
     let orig = image::imageops::crop_imm(src, x, y, w, h);
     let low_orig = image::imageops::resize(&*orig, gw, gh, FilterType::Triangle);
     let low_made = image::imageops::resize(patch, gw, gh, FilterType::Triangle);
+    let registration = seam::Registration::new(
+        &*orig,
+        patch,
+        [x > 0, x + w < src.width(), y > 0, y + h < src.height()],
+    );
     for (j, &(fy, by)) in wy.iter().enumerate() {
         let j = j as u32;
         let v = (j as f32 + 0.5) / h as f32;
@@ -417,23 +423,54 @@ fn composite_patch(
             if detail == 0. {
                 continue;
             }
-            let made = patch.get_pixel(i, j);
             let dst = result.get_pixel_mut(x + i, y + j);
             if tone == 1. {
-                *dst = made;
+                *dst = patch.get_pixel(i, j);
+                continue;
+            }
+            let (sx, sy) = registration.sample_at(i, j, w, h, bx, by);
+            let made = if sx == i as f32 && sy == j as f32 {
+                patch.get_pixel(i, j)
+            } else {
+                image::imageops::interpolate_bilinear(patch, sx, sy).unwrap()
+            };
+            if made == *dst {
                 continue;
             }
             // Interpolate the coarse tone at the native pixel centre.
             let u = (i as f32 + 0.5) / w as f32;
             let a = image::imageops::sample_bilinear(&low_orig, u, v).unwrap();
-            let b = image::imageops::sample_bilinear(&low_made, u, v).unwrap();
+            let b = image::imageops::sample_bilinear(
+                &low_made,
+                (sx + 0.5) / w as f32,
+                (sy + 0.5) / h as f32,
+            )
+            .unwrap();
+            let (grain, stroke) = if w.min(h) >= 24 {
+                let (p, q) = (sx.round() as u32, sy.round() as u32);
+                (
+                    seam::texture_delta(&*orig, patch, i, j, p, q, made),
+                    seam::stroke_hold(&*orig, patch, (i, j), (p, q), bx <= by),
+                )
+            } else {
+                ([0.; 3], 0.)
+            };
+            // Ramp the contrast of a continuing outline, not just its average
+            // colour. Do not broaden the crossfade across unrelated contours.
+            let contour = detail - stroke * (detail - tone);
+            // Don't restore the same high-pass signal twice on a matched stroke.
+            let grain_weight = detail * (1. - tone) * (1. - stroke);
             for c in 0..3 {
                 let orig = f32::from(dst[c]);
                 let change = f32::from(made[c]) - orig;
                 // Limit the correction to colour actually changed here. A dark
                 // object near a white wall must not leave a bright/dark halo.
                 let low = (f32::from(b[c]) - f32::from(a[c])).clamp(change.min(0.), change.max(0.));
-                dst[c] = (orig + detail * (change - low) + tone * low).round() as u8;
+                dst[c] = (orig
+                    + contour * (change - low)
+                    + tone * low
+                    + grain_weight * grain[c])
+                    .round() as u8;
             }
         }
     }
@@ -1211,6 +1248,96 @@ mod region_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn seam_reconnects_displaced_crossing_strokes_without_moving_the_edit() {
+        // Two strokes cross the left/right crop boundary. The decoder shifts them
+        // in opposite directions and paints a new object in the centre.
+        let stroke = |x: u32, y: u32| {
+            let y = y as i32;
+            let top = 44 + x as i32 / 12;
+            let bottom = 112 - x as i32 / 14;
+            if (y - top).abs() <= 1 || (y - bottom).abs() <= 1 {
+                40
+            } else {
+                205
+            }
+        };
+        let src = RgbImage::from_fn(176, 160, |x, y| Rgb([stroke(x, y); 3]));
+        let mut edited = RgbImage::from_fn(176, 160, |x, y| {
+            if (64..106).contains(&x) && (69..90).contains(&y) {
+                Rgb([180, 70, 80])
+            } else {
+                let v = stroke(x, if y < 80 { y.saturating_sub(3) } else { y + 4 });
+                Rgb([v; 3])
+            }
+        });
+        blend_region(&src, &mut edited, [20, 16, 136, 128]);
+        let err: u32 = (22..28)
+            .chain(148..154)
+            .flat_map(|x| (34..120).map(move |y| (x, y)))
+            .map(|p| u32::from(edited[p][0].abs_diff(src[p][0])))
+            .sum();
+        // Integral of the line error in native 2..7 px collars (zero is ideal).
+        eprintln!("crossing strokes: collar error {err}");
+        assert!(err < 1600, "lost or doubled a crossing stroke: {err}");
+        assert_eq!(edited[(84, 81)].0, [180, 70, 80]);
+        assert_eq!(edited[(84, 44 + 84 / 12 + 3)][0], 40); // preserve shifted centre
+        for (x, y, p) in edited.enumerate_pixels() {
+            if !(20..156).contains(&x) || !(16..144).contains(&y) {
+                assert_eq!(*p, src[(x, y)]);
+            }
+        }
+    }
+
+    #[test]
+    fn seam_retains_surface_grain_without_repainting_the_centre() {
+        // Decoder smooths the wall almost flat; it should not suddenly lose its
+        // original grain where it crosses the boundary. No structure to align.
+        let grain = |x: u32, y: u32| {
+            let n = x.wrapping_mul(1473811) ^ y.wrapping_mul(374761393);
+            ((n ^ (n >> 13)).wrapping_mul(1274126177) >> 27) as i16 - 16
+        };
+        let src = RgbImage::from_fn(192, 144, |x, y| Rgb([(128 + grain(x, y)) as u8; 3]));
+        let mut out = RgbImage::from_fn(192, 144, |x, y| Rgb([(134 + grain(y, x) / 4) as u8; 3]));
+        let centre = out[(100, 70)];
+        blend_region(&src, &mut out, [16, 16, 160, 112]);
+        let texture_error: u32 = (19..25)
+            .flat_map(|x| (45..95).map(move |y| (x, y)))
+            .map(|(x, y)| {
+                let contrast =
+                    |im: &RgbImage| i32::from(im[(x, y)][0]) - i32::from(im[(x, y + 1)][0]);
+                contrast(&out).abs_diff(contrast(&src))
+            })
+            .sum();
+        eprintln!("surface grain: collar gradient error {texture_error}");
+        assert!(
+            texture_error < 1200,
+            "abrupt change of fine texture: {texture_error}"
+        );
+        assert_eq!(out[(100, 70)], centre);
+    }
+
+    #[test]
+    fn seam_matches_crossing_stroke_contrast_at_a_canvas_edge() {
+        // Vertical line crossing the *top* seam. The selection touches the
+        // bottom of the image, which has no neighbour and needs no hand-off.
+        let src = RgbImage::from_fn(144, 144, |x, _| {
+            Rgb([if (68..71).contains(&x) { 125 } else { 190 }; 3])
+        });
+        let mut edited = RgbImage::from_fn(144, 144, |x, _| {
+            Rgb([if (68..71).contains(&x) { 38 } else { 190 }; 3])
+        });
+        blend_region(&src, &mut edited, [14, 16, 116, 128]);
+        let peak = (15..39)
+            .map(|y| edited[(69, y)][0].abs_diff(edited[(69, y + 1)][0]))
+            .max()
+            .unwrap();
+        eprintln!("coincident stroke: maximum change between adjacent scanlines {peak}");
+        assert!(peak <= 9, "visible step in outline darkness: {peak}");
+        assert_eq!(edited[(69, 16)], src[(69, 16)]);
+        assert_eq!(edited[(69, 143)], Rgb([38; 3]));
     }
 
     #[test]

@@ -4787,12 +4787,11 @@ impl Studio {
             names
         );
     }
-    /// Ctrl+클릭으로 레퍼런스 이미지 선택을 추가하거나 해제한다.
+    /// 레퍼런스 이미지 한 장을 선택에 추가하거나 선택에서 해제한다.
     fn toggle_reference(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if self.selected_input(&path) {
-            // 한 장만 남은 상태에서는 선택을 유지한다.
             if self.refs.is_empty() {
-                self.source = true;
+                self.input(None, cx);
                 return;
             }
             if self.input.as_ref() == Some(&path) {
@@ -5341,8 +5340,10 @@ impl Render for Studio {
                     .on_click(cx.listener(move |s, e: &ClickEvent, _, cx| {
                         if video {
                             s.show_video(path.clone());
-                        } else if e.modifiers().control && s.reference() {
+                        } else if s.reference() && (e.modifiers().control || s.selected_input(&path)) {
                             s.toggle_reference(path.clone(), cx);
+                        } else if s.selected_input(&path) {
+                            s.input(None, cx);
                         } else {
                             s.input(Some(path.clone()), cx);
                         }
@@ -5350,8 +5351,8 @@ impl Render for Studio {
                     }))
             }))
             .child(label(t(
-                "클릭해서 편집 (Ctrl+클릭으로 여러 이미지 선택)",
-                "Click to edit (Ctrl-click to select multiple images)",
+                "클릭: 선택/해제 · Ctrl+클릭: 여러 장 선택",
+                "Click to select/deselect · Ctrl-click for multiple images",
             )));
         let footer = column()
             .flex_none()

@@ -1,5 +1,82 @@
 use super::*;
 use gpui_renderer_wgpu::WgpuHeadlessRenderer;
+
+#[core::prelude::v1::test]
+fn history_thumbnail_reclick() -> Result<()> {
+    let mut app = HeadlessAppContext::new(gpui_platform::current_platform(true).text_system());
+    let handle = app.open_window(size(px(1240.), px(850.)), |_, cx| cx.new(|cx| {
+        let s = Studio::new(cx);
+        s.events.close(); // Ignore the user's model catalog; use deterministic fixtures.
+        s
+    }))?;
+    app.run_until_parked();
+    let tmp = tempfile::tempdir()?;
+    let paths = ["a.png", "b.png"].map(|name| tmp.path().join(name));
+    for path in &paths {
+        image::RgbImage::new(64, 64).save(path)?;
+    }
+    handle.update(&mut app, |s, _, cx| {
+        s.current = 0;
+        s.cat.models = vec![Model {
+            id: "test-ref".into(), family: Family::QwenImage21,
+            files: Default::default(), missing: vec![], preset_lora: None,
+        }];
+        s.history = paths.iter().map(|p| (p.clone(), false)).collect();
+        s.result = Some(paths[1].clone()); // Closing the last input must not reveal a stale result.
+        cx.notify()
+    })?;
+
+    // Hit the actual painted thumbnails. Their positions can change with the toolbar/preview.
+    let click = |app: &mut HeadlessAppContext, index: usize, control: bool, expected: &[usize]| -> Result<()> {
+        app.run_until_parked();
+        app.update_window(handle.into(), |_, w, cx| {
+            w.draw(cx).clear(cx);
+            let scale = w.scale_factor();
+            let mut tiles: Vec<_> = w.painted_quads().into_iter().filter(|q| {
+                q.bounds.size.width.0 == 46. * scale && q.bounds.size.height.0 == 46. * scale
+                    && q.border_widths.top.0 > 0.
+            }).map(|q| q.bounds.center()).collect();
+            tiles.sort_by(|a,b| a.x.0.total_cmp(&b.x.0));
+            tiles.dedup(); // GPUI can paint separate border quads for one tile.
+            assert_eq!(tiles.len(), paths.len(), "history thumbnails: {tiles:?}");
+            let p = tiles[index];
+            let position = point(px(p.x.0 / scale), px(p.y.0 / scale));
+            let modifiers = Modifiers { control, ..Default::default() };
+            for event in [
+                PlatformInput::MouseMove(MouseMoveEvent { position, modifiers, ..Default::default() }),
+                PlatformInput::MouseDown(MouseDownEvent { position, modifiers, button: MouseButton::Left, click_count: 1, ..Default::default() }),
+                PlatformInput::MouseUp(MouseUpEvent { position, modifiers, button: MouseButton::Left, click_count: 1 }),
+            ] {
+                w.dispatch_event(event, cx);
+            }
+        })?;
+        handle.update(app, |s, _, _| {
+            let selection: Vec<_> = s.input.iter().chain(&s.refs).collect();
+            assert_eq!(selection, expected.iter().map(|&n| &paths[n]).collect::<Vec<_>>());
+            assert_eq!(s.source, !expected.is_empty());
+            if expected.is_empty() {
+                assert!(s.result.is_none());
+            }
+            assert!(s.history.iter().map(|(p, _)| p).eq(paths.iter()));
+        })?;
+        Ok(())
+    };
+    click(&mut app, 0, false, &[0])?;
+    click(&mut app, 1, true, &[0, 1])?;
+    click(&mut app, 1, false, &[0])?; // remove an extra reference
+    click(&mut app, 1, true, &[0, 1])?;
+    click(&mut app, 0, false, &[1])?; // promote the remaining reference
+    click(&mut app, 1, false, &[])?;  // close the last image
+    click(&mut app, 0, false, &[0])?;
+    click(&mut app, 0, true, &[])?;   // also works without releasing Ctrl
+    handle.update(&mut app, |s, _, _| s.cat.models[0].family = Family::Sdxl)?;
+    click(&mut app, 0, false, &[0])?;
+    click(&mut app, 1, false, &[1])?; // unselected thumbnail replaces the input
+    click(&mut app, 1, false, &[])?;  // ordinary (non-reference) model
+    assert!(paths.iter().all(|p| p.is_file()));
+    Ok(())
+}
+
 /// Run from a disposable directory containing this test exe + the shipping
 /// iw.exe/DLL/tokenizer and settings.json pointing at existing local weights.
 /// Never open user images or write to the actual app's settings/history.
