@@ -1,6 +1,8 @@
 use crate::*;
-use image::{GrayImage, RgbImage, imageops::FilterType};
+use image::{GrayImage, ImageDecoder, RgbImage, imageops::FilterType, metadata::Orientation};
 mod seam;
+#[cfg(test)]
+mod orientation_tests;
 use std::{
     io::{BufWriter, Read, Write},
     os::windows::process::CommandExt,
@@ -740,28 +742,70 @@ pub(crate) fn enhance_pixels(job: &TextJob) -> Result<Vec<RgbImage>> {
     Ok(pictures)
 }
 
-/// Reads an input image. AVIF goes through FFmpeg; other formats use `image`.
+/// Reads an input in its displayed orientation, matching GPUI's still-image
+/// decoder. AVIF goes through FFmpeg (which already autorotates).
 pub fn load_image(path: &Path) -> Result<image::DynamicImage> {
     if is_avif(path) {
         return ffmpeg_frame(path);
     }
-    Ok(image::open(path)?)
+    let mut decoder = image::ImageReader::open(path)?.into_decoder()?;
+    // Retain the same allocation limit as ImageReader::decode.
+    let mut limits = image::Limits::default();
+    limits.reserve(decoder.total_bytes())?;
+    decoder.set_limits(limits)?;
+    let orientation = decoder.orientation()?;
+    let mut pixels = image::DynamicImage::from_decoder(decoder)?;
+    pixels.apply_orientation(orientation);
+    Ok(pixels)
 }
-/// Image dimensions without keeping pixels. AVIF needs a decode, so it is cached.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SizeStamp {
+    modified: SystemTime,
+    len: u64,
+}
+/// Dimensions in displayed coordinates (including EXIF transpose). No full
+/// pixel decode for ordinary files; AVIF still needs an FFmpeg frame.
 pub fn dimensions(path: &Path) -> Result<(u32, u32)> {
-    if !is_avif(path) {
-        return Ok(image::image_dimensions(path)?);
-    }
-    static CACHE: OnceLock<Mutex<Vec<(PathBuf, (u32, u32))>>> = OnceLock::new();
+    // GUI layout repeatedly queries the same images while moving the mouse.
+    // Do not reopen a JPEG and scan its EXIF headers on every paint.
+    let stamp = fs::metadata(path).ok().and_then(|meta| {
+        Some(SizeStamp {
+            modified: meta.modified().ok()?,
+            len: meta.len(),
+        })
+    });
+    type Entry = (PathBuf, SizeStamp, (u32, u32));
+    static CACHE: OnceLock<Mutex<Vec<Entry>>> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
-    if let Some((_, size)) = cache.lock().unwrap().iter().find(|(p, _)| p == path) {
+    if let Some(stamp) = stamp
+        && let Some((_, _, size)) = cache
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(p, s, _)| p == path && *s == stamp)
+    {
         return Ok(*size);
     }
-    let frame = ffmpeg_frame(path)?;
-    let size = (frame.width(), frame.height());
-    let mut cache = cache.lock().unwrap();
-    cache.insert(0, (path.to_owned(), size));
-    cache.truncate(8);
+    let size = if is_avif(path) {
+        let frame = ffmpeg_frame(path)?;
+        (frame.width(), frame.height())
+    } else {
+        let mut decoder = image::ImageReader::open(path)?.into_decoder()?;
+        let (w, h) = decoder.dimensions();
+        match decoder.orientation()? {
+            Orientation::Rotate90
+            | Orientation::Rotate270
+            | Orientation::Rotate90FlipH
+            | Orientation::Rotate270FlipH => (h, w),
+            _ => (w, h),
+        }
+    };
+    if let Some(stamp) = stamp {
+        let mut cache = cache.lock().unwrap();
+        cache.retain(|(p, _, _)| p != path);
+        cache.insert(0, (path.to_owned(), stamp, size));
+        cache.truncate(32);
+    }
     Ok(size)
 }
 pub fn save_image(path: &Path, format: &str, pixels: impl Into<image::DynamicImage>) -> Result<()> {

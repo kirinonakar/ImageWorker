@@ -1,6 +1,102 @@
 use super::*;
 use gpui_renderer_wgpu::WgpuHeadlessRenderer;
 
+#[path = "../tests/fixtures/orientation.rs"]
+mod orientation_fixture;
+
+#[core::prelude::v1::test]
+fn oriented_source_fits_window_and_brush_paints_displayed_corner() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let photo = tmp.path().join("portrait.jpg");
+    let quadrants = orientation_fixture::quadrants();
+    orientation_fixture::write(&photo, &quadrants, 6)?;
+    let original_file = std::fs::read(&photo)?;
+    let raw = image::open(&photo)?.into_rgb8();
+    assert_eq!(raw.dimensions(), (160, 96));
+    let mut app = HeadlessAppContext::new(gpui_platform::current_platform(true).text_system());
+    let handle = app.open_window(size(px(1420.), px(900.)), |_, cx| cx.new(|cx| {
+        let s = Studio::new(cx);
+        s.events.close();
+        s
+    }))?;
+    app.run_until_parked();
+    handle.update(&mut app, |s, _, cx| -> Result<()> {
+        s.cat.models = vec![Model {
+            id: "fixture".into(), family: Family::QwenImage21,
+            files: Default::default(), missing: vec![], preset_lora: None,
+        }];
+        s.cfg.output = tmp.path().join("out");
+        s.prompt.update(cx, |p, cx| p.set_text("fixture", cx));
+        s.set_image(photo.clone(), false, cx)?;
+        cx.notify();
+        Ok(())
+    })??;
+    let click = |app: &mut HeadlessAppContext, pos| -> Result<()> {
+        app.run_until_parked();
+        app.update_window(handle.into(), |_, w, cx| {
+            w.draw(cx).clear(cx);
+            for event in [
+                PlatformInput::MouseMove(MouseMoveEvent { position: pos, ..Default::default() }),
+                PlatformInput::MouseDown(MouseDownEvent { position: pos, button: MouseButton::Left, click_count: 1, ..Default::default() }),
+                PlatformInput::MouseUp(MouseUpEvent { position: pos, button: MouseButton::Left, click_count: 1, ..Default::default() }),
+            ] { w.dispatch_event(event, cx); }
+        })?;
+        Ok(())
+    };
+    app.run_until_parked();
+    let button = app.update_window(handle.into(), |_, w, cx| {
+        w.draw(cx).clear(cx);
+        let scale = w.scale_factor();
+        let quads = w.painted_quads();
+        let tab = quads.iter().find(|q| q.background == solid_background(rgb(ACCENT))
+            && q.bounds.size.height.0 == 32. * scale).expect("Source tab").bounds;
+        let right = tab.origin.x.0 + tab.size.width.0;
+        let center = quads.iter().filter(|q| q.background == solid_background(rgb(0x293240))
+            && (q.bounds.center().y.0 - tab.center().y.0).abs() < scale
+            && q.bounds.origin.x.0 >= right).min_by(|a,b| a.bounds.origin.x.0.total_cmp(&b.bounds.origin.x.0))
+            .expect("Brush button").bounds.center();
+        point(px(center.x.0 / scale), px(center.y.0 / scale))
+    })?;
+    let bounds = handle.update(&mut app, |s, _, _| {
+        let b = s.bounds.get();
+        let (aw, ah) = s.area.get();
+        let (bw, bh) = (f32::from(b.size.width), f32::from(b.size.height));
+        assert!(bw > 1. && bh > 1.);
+        assert!((bw / bh - 96. / 160.).abs() < 0.01, "portrait layout, not raw landscape");
+        assert!(bw <= aw + 1. && bh <= ah + 1.);
+        assert!((bw-aw).abs() < 1. || (bh-ah).abs() < 1., "fit uses the available space");
+        b
+    })?;
+    click(&mut app, button)?;
+    app.run_until_parked();
+    let target = handle.update(&mut app, |s, _, _| {
+        let brush = s.active_brush().unwrap();
+        assert_eq!(brush.images.dimensions(), (96, 160));
+        assert_eq!(brush.composite().into_rgb8()[(0, 0)], raw[(0, 95)]);
+        let frame = brush.frame.as_bytes(0).unwrap();
+        assert_eq!(&frame[..4], &[raw[(0, 95)][2], raw[(0, 95)][1], raw[(0, 95)][0], 255]);
+        let b = s.bounds.get();
+        assert_eq!(b, bounds);
+        point(b.origin.x + b.size.width * (10. / 96.), b.origin.y + b.size.height * (145. / 160.))
+    })?;
+    click(&mut app, target)?;
+    handle.update(&mut app, |s, _, cx| -> Result<()> {
+        assert_eq!(s.source_paint.as_ref().unwrap().strokes.len(), 1);
+        let path = s.jobs(cx)?.remove(0).input.unwrap();
+        let painted = image::open(&path)?.into_rgb8();
+        assert_eq!(painted.dimensions(), (96, 160));
+        assert_eq!(painted[(10, 145)].0, [0, 0, 0], "click paints the displayed lower-left corner");
+        assert_eq!(painted[(85, 145)], raw[(145, 10)], "untouched lower-right stays rotated");
+        assert_eq!(painted[(10, 10)], raw[(10, 85)], "untouched upper-left stays rotated");
+        assert_eq!(media::load_image(&path)?.into_rgb8(), painted, "painted snapshot is not rotated again");
+        s.save_brush()?;
+        assert_eq!(media::load_image(&s.history[0].0)?.into_rgb8(), painted);
+        Ok(())
+    })??;
+    assert_eq!(std::fs::read(&photo)?, original_file);
+    Ok(())
+}
+
 #[core::prelude::v1::test]
 fn stop_button_colors() -> Result<()> {
     let mut app = HeadlessAppContext::new(gpui_platform::current_platform(true).text_system());
