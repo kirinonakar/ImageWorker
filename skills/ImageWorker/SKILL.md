@@ -45,7 +45,7 @@ description: Use the ImageWorker iw.exe CLI to list models and run image generat
 | `--vram` | -32–128 GiB; 0 = auto |
 | `--sampler`, `--scheduler` | Non-empty; `auto` = engine choice |
 | `--tile` | VAE tiling |
-| `--sage` | Blackwell NVFP4 attention; results may differ |
+| `--sage` | Blackwell NVFP4 diffusion attention; reduced scratch on long sequences. Not always faster than Flash; results may differ. |
 | `--batched-cfg` | Merged CFG; more VRAM |
 | `--lora <name[:weight]>` | Repeatable; names from `loras`; weight -4–4 |
 | `--high-lora <name[:weight]>` | Wan 2.2 high-noise only |

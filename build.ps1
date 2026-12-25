@@ -19,7 +19,7 @@ if (!(Test-Path "$sd/.git")) {
 }
 if ((git -C $sd rev-parse HEAD) -ne $commit) {throw "Please use stable-diffusion.cpp $commit"}
 $patched=$false
-foreach ($name in 'stable-diffusion.patch','kandinsky.patch','hires-cfg.patch','video-offload.patch') {
+foreach ($name in 'stable-diffusion.patch','kandinsky.patch','hires-cfg.patch','video-offload.patch','sage-attention.patch') {
     $patch=Join-Path $PSScriptRoot $name
     if (!(Test-Path $patch)) { throw "Missing $name" }
     if ((Invoke-GitQuiet @('-C', $sd, 'apply', '--reverse', '--check', $patch)) -ne 0) {

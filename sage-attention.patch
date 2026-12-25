@@ -1,0 +1,279 @@
+diff --git a/src/core/cuda/sage_attention.cu b/src/core/cuda/sage_attention.cu
+index cafe35b..ac287ff 100644
+--- a/src/core/cuda/sage_attention.cu
++++ b/src/core/cuda/sage_attention.cu
+@@ -4,6 +4,8 @@
+ #if __CUDACC_VER_MAJOR__ >= 12
+ 
+ #include <algorithm>
++#include <array>
++#include <cstdio>
+ #include <climits>
+ #include <cstdlib>
+ #include <cstring>
+@@ -210,6 +212,28 @@ namespace sd_cuda {
+ 
+     static void sage_destroy(void*, void*) {}
+ 
++    // Optional operator-level diagnostic. Unlike the model option, this records
++    // actual CUDA submissions. Print a bounded number of distinct shapes and
++    // use stderr so CLI JSON and MCP stdio remain machine-readable.
++    static void trace_fp4(const sage::Problem& p) {
++        static const bool enabled = [] {
++            const char* env = std::getenv("IMAGEWORKER_SAGE_TRACE");
++            return env && std::strcmp(env, "1") == 0;
++        }();
++        if (!enabled)
++            return;
++        using Shape = std::array<int, 6>;
++        static thread_local std::array<Shape, 16> seen{};
++        static thread_local size_t count = 0;
++        const Shape shape{p.head_dim, p.lq, p.lk, p.hq, p.hk, p.batch};
++        if (count == seen.size() || std::find(seen.begin(), seen.begin() + count, shape) != seen.begin() + count)
++            return;
++        seen[count++] = shape;
++        const auto workspace = sage::Workspace(p, sage::Kernel::Fp4);
++        std::fprintf(stderr, "[Sage3 NVFP4] q=%d k=%d d=%d heads=%d/%d batch=%d scratch=%.1f MiB\n",
++                     p.lq, p.lk, p.head_dim, p.hq, p.hk, p.batch, double(workspace.size) / (1024.0 * 1024.0));
++    }
++
+     static ggml_status sage_execute(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, int count, void*, void* user_data) {
+         ggml_ext_gpu_context context;
+         if (!cuda_context(execution->backend, &context))
+@@ -223,6 +247,8 @@ namespace sd_cuda {
+         auto stream       = static_cast<cudaStream_t>(context.stream);
+         const bool rotate = kernel == sage::Kernel::Int8 && sage::int8_attention_rotation;
+         auto problem      = sage_problem(nodes[count - 1], params);
++        if (mode == GGML_SAGE_ATTN_3)
++            trace_fp4(problem);
+         if (count == 5 || count == 9) {
+             const sage::Workspace work(problem, kernel);
+             const sage::Buffers buffers(data, work);
+diff --git a/src/core/cuda/sage_fp4.cuh b/src/core/cuda/sage_fp4.cuh
+index add2351..ac2c1db 100644
+--- a/src/core/cuda/sage_fp4.cuh
++++ b/src/core/cuda/sage_fp4.cuh
+@@ -25,9 +25,25 @@ namespace sd_cuda::sage {
+     };
+ 
+     static __device__ __forceinline__ uint32_t pack_fp4(const float* x, float inv) {
++#ifdef SD_SAGE_NVFP4
++        // Pack all four FP4 pairs into one MMA register; same RN/saturation
++        // as __nv_fp4x4_e2m1, without intermediate half-word packing.
++        uint32_t out;
++        asm("{ .reg .b8 p0,p1,p2,p3; "
++            "cvt.rn.satfinite.e2m1x2.f32 p0,%2,%1; "
++            "cvt.rn.satfinite.e2m1x2.f32 p1,%4,%3; "
++            "cvt.rn.satfinite.e2m1x2.f32 p2,%6,%5; "
++            "cvt.rn.satfinite.e2m1x2.f32 p3,%8,%7; "
++            "mov.b32 %0,{p0,p1,p2,p3}; }"
++            : "=r"(out)
++            : "f"(x[0] * inv), "f"(x[1] * inv), "f"(x[2] * inv), "f"(x[3] * inv),
++              "f"(x[4] * inv), "f"(x[5] * inv), "f"(x[6] * inv), "f"(x[7] * inv));
++        return out;
++#else
+         const auto lo = __nv_fp4x4_e2m1(make_float4(x[0] * inv, x[1] * inv, x[2] * inv, x[3] * inv));
+         const auto hi = __nv_fp4x4_e2m1(make_float4(x[4] * inv, x[5] * inv, x[6] * inv, x[7] * inv));
+         return lo.__x | (uint32_t(hi.__x) << 16);
++#endif
+     }
+ 
+     // Involution within each group of 32 keys. Each lane's four QK accumulator
+@@ -88,7 +104,15 @@ namespace sd_cuda::sage {
+         const int group                               = OP == FP4Operand::Value ? first % 64 / 16 : col % 64 / 16;
+         const int index                               = (tile_id * 64 + r) * 4 + group;
+         reinterpret_cast<uint8_t*>(out.scales)[index] = scale.__x;
+-        reinterpret_cast<uint2*>(out.values)[index]   = make_uint2(pack_fp4(x, inv), pack_fp4(x + 8, inv));
++        if constexpr (OP == FP4Operand::Query) {
++            reinterpret_cast<uint2*>(out.values)[index] = make_uint2(pack_fp4(x, inv), pack_fp4(x + 8, inv));
++        } else {
++            // K and transposed V are always right-hand MMA operands. Place both
++            // B registers of each lane together for a single coalesced 64-bit load.
++            const int base = (index & ~3) * 2 + (group & 1) * 4 + group / 2;
++            out.values[base]     = pack_fp4(x, inv);
++            out.values[base + 2] = pack_fp4(x + 8, inv);
++        }
+     }
+ 
+     // Compute mean(Q) dot centered K before FP4 rounding. Reuse each key
+@@ -144,12 +168,12 @@ namespace sd_cuda::sage {
+     static __device__ __forceinline__ void fp4_mma(float* c, const FP4Fragment& a, FP4Matrix m, int row, int lane) {
+ #ifdef SD_SAGE_NVFP4
+         const int i   = row + lane / 4;
+-        const auto* b = m.values + i * 8 + lane % 4;
++        const uint2 b = reinterpret_cast<const uint2*>(m.values)[i * 4 + lane % 4];
+         asm volatile(
+             "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
+             "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {0,0}, {%11}, {0,0};"
+             : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+-            : "r"(a.a[0]), "r"(a.a[1]), "r"(a.a[2]), "r"(a.a[3]), "r"(b[0]), "r"(b[4]), "r"(a.scale), "r"(m.scales[i]));
++            : "r"(a.a[0]), "r"(a.a[1]), "r"(a.a[2]), "r"(a.a[3]), "r"(b.x), "r"(b.y), "r"(a.scale), "r"(m.scales[i]));
+ #else
+         asm volatile("trap;");
+ #endif
+@@ -183,14 +207,20 @@ namespace sd_cuda::sage {
+         return p;
+     }
+ 
++    // Each warp still computes the same 16 query rows. Splitting an
++    // eight-warp query block into two independently schedulable CTAs improves
++    // occupancy without changing the 128-query mean or key reduction order.
++    constexpr int fp4_cta_warps = 4;
++    constexpr int fp4_ctas_per_group = 8 / fp4_cta_warps;
++
+     template <int D>
+     static __global__ void fp4_attention(Problem p, int first, int groups, int nk, FP4Matrix q, FP4Matrix k, FP4Matrix v, const float* delta) {
+ #ifdef SD_SAGE_NVFP4
+         constexpr int tiles = D / 64;
+-        const int group     = first + blockIdx.x;
++        const int group     = first + blockIdx.x / fp4_ctas_per_group;
+         const int plane     = group / groups;
+         const int kv        = plane / (p.hq / p.hk);
+-        const int warp      = threadIdx.x / 32;
++        const int warp      = (blockIdx.x % fp4_ctas_per_group) * fp4_cta_warps + threadIdx.x / 32;
+         const int lane      = threadIdx.x % 32;
+         if (group % groups * 128 + warp * 16 >= p.lq)
+             return;
+@@ -212,7 +242,7 @@ namespace sd_cuda::sage {
+             for (int n = 0; n < 16; ++n) {
+                 const int key     = start + n * 8;
+                 const int t       = permute_key(key + (lane % 4) * 2);
+-                const float2 bias = *reinterpret_cast<const float2*>(delta + blockIdx.x * nk + t);
++                const float2 bias = *reinterpret_cast<const float2*>(delta + (blockIdx.x / fp4_ctas_per_group) * nk + t);
+                 scores[n][0] = scores[n][2] = bias.x;
+                 scores[n][1] = scores[n][3] = bias.y;
+ #pragma unroll
+@@ -229,8 +259,15 @@ namespace sd_cuda::sage {
+                 next[r]             = fmaxf(next[r], __shfl_xor_sync(0xffffffff, next[r], 1));
+                 next[r]             = fmaxf(next[r], __shfl_xor_sync(0xffffffff, next[r], 2));
+                 const float rescale = exp2f(maximum[r] - next[r]);
++                const bool changed = maximum[r] != next[r];
+                 maximum[r]          = next[r];
+                 sums[r] *= rescale;
++                if constexpr (D == 64) {
++                    // For D=64 the branch pays for itself. Keep the scalar
++                    // sum's original rounding even when its factor is one.
++                    if (!changed)
++                        continue;
++                }
+ #pragma unroll
+                 for (int d = 0; d < D / 8; ++d) {
+                     out[d][2 * r] *= rescale;
+@@ -252,7 +289,7 @@ namespace sd_cuda::sage {
+             sums[r] += __shfl_xor_sync(0xffffffff, sums[r], 2);
+             const int t = token + 8 * r;
+             if (t < p.lq) {
+-                const int base = ((plane / p.hq * p.lq + t) * p.hq + plane % p.hq) * p.head_dim;
++                const int base = ((plane / p.hq * p.lq + t) * (p.fp4_output_heads ? p.fp4_output_heads : p.hq) + plane % p.hq) * p.head_dim;
+ #pragma unroll
+                 for (int j = 0; j < D / 8; ++j) {
+                     const int d = j * 8 + lane % 4 * 2;
+@@ -269,7 +306,7 @@ namespace sd_cuda::sage {
+     }
+ 
+     template <int D>
+-    static bool run_fp4(cudaStream_t stream, const Problem& p, char* data, const Workspace& work) {
++    static bool run_fp4_planes(cudaStream_t stream, const Problem& p, char* data, const Workspace& work) {
+         const int nq     = pad_to(p.lq, 128);
+         const int nk     = pad_to(p.lk, 128);
+         const int groups = nq / 128;
+@@ -286,11 +323,42 @@ namespace sd_cuda::sage {
+         for (int first = 0; first < groups * qp; first += work.delta_rows) {
+             const int count = std::min(work.delta_rows, groups * qp - first);
+             fp4_delta<D><<<dim3(nk / 32, (count + 7) / 8), 256, 0, stream>>>(p, first, count, groups * (p.hq / p.hk), qm, km, delta);
+-            fp4_attention<D><<<count, 256, 0, stream>>>(p, first, groups, nk, q, k, v, delta);
++            fp4_attention<D><<<count * fp4_ctas_per_group, 32 * fp4_cta_warps, 0, stream>>>(p, first, groups, nk, q, k, v, delta);
+         }
+         return cudaPeekAtLastError() == cudaSuccess;
+     }
+ 
++    static Input fp4_offset(Input input, int batch, int head) {
++        const size_t offset = size_t(batch) * input.batch + size_t(head) * input.head;
++        input.data          = static_cast<const char*>(input.data) + offset * (input.f16 ? sizeof(half) : sizeof(float));
++        return input;
++    }
++
++    template <int D>
++    static bool run_fp4(cudaStream_t stream, const Problem& p, char* data, const Workspace& work) {
++        const int planes = fp4_kv_planes(p);
++        if (p.hk * p.batch <= planes)
++            return run_fp4_planes<D>(stream, p, data, work);
++        const int ratio = p.hq / p.hk;
++        for (int batch = 0; batch < p.batch; ++batch) {
++            for (int first = 0; first < p.hk; first += planes) {
++                Problem local = p;
++                local.hk    = std::min(planes, p.hk - first);
++                local.hq    = local.hk * ratio;
++                local.batch = 1;
++                local.q     = fp4_offset(p.q, batch, first * ratio);
++                local.k     = fp4_offset(p.k, batch, first);
++                local.v     = fp4_offset(p.v, batch, first);
++                // Advance to the first output head but keep the full token stride.
++                local.out   = p.out + (size_t(batch) * p.lq * p.hq + first * ratio) * p.head_dim;
++                local.fp4_output_heads = p.hq;
++                if (!run_fp4_planes<D>(stream, local, data, Workspace(local, Kernel::Fp4)))
++                    return false;
++            }
++        }
++        return true;
++    }
++
+ #undef SD_SAGE_NVFP4
+ }  // namespace sd_cuda::sage
+ 
+diff --git a/src/core/cuda/sage_kernels.cuh b/src/core/cuda/sage_kernels.cuh
+index 5f95536..3f651cf 100644
+--- a/src/core/cuda/sage_kernels.cuh
++++ b/src/core/cuda/sage_kernels.cuh
+@@ -57,6 +57,7 @@ namespace sd_cuda::sage {
+         const uint8_t* mask_class = nullptr;
+         float* out                = nullptr;
+         int head_dim              = 0;
++        int fp4_output_heads      = 0;  // Original output token stride when presenting a subset of heads.
+         int lq                    = 0;
+         int lk                    = 0;
+         int hq                    = 0;
+@@ -83,6 +84,18 @@ namespace sd_cuda::sage {
+         return padded_head_dim(head_dim) == 256 ? 64 : 128;
+     }
+ 
++    // Pack and consume independent KV head groups instead of materializing all
++    // quantized Q/K/V heads up front on very long sequences. Keep correction
++    // streaming unchanged. One GQA group is the minimum unit of ownership.
++    inline int fp4_kv_planes(const Problem& p) {
++        constexpr size_t packed_budget = 96U * 1024 * 1024;
++        const size_t d               = padded_head_dim(p.head_dim);
++        // Sixteen FP4 values plus one FP8 scale occupy nine bytes.
++        const size_t tokens_per_kv   = size_t(pad_to(p.lq, 128)) * (p.hq / p.hk) + 2 * size_t(pad_to(p.lk, 128));
++        const size_t bytes_per_group = tokens_per_kv * (d / 16 * 9);
++        return int(std::min(size_t(p.hk) * p.batch, std::max(size_t(1), packed_budget / bytes_per_group)));
++    }
++
+     struct Workspace {
+         size_t q          = 0;
+         size_t k          = 0;
+@@ -106,8 +119,9 @@ namespace sd_cuda::sage {
+             const size_t q_planes  = size_t(p.hq) * p.batch;
+             const size_t kv_planes = size_t(p.hk) * p.batch;
+             if (kernel == Kernel::Fp4) {
+-                const size_t nq = pad_to(p.lq, 128) * q_planes;
+-                const size_t nk = pad_to(p.lk, 128) * kv_planes;
++                const size_t kp = fp4_kv_planes(p);
++                const size_t nq = size_t(pad_to(p.lq, 128)) * kp * (p.hq / p.hk);
++                const size_t nk = size_t(pad_to(p.lk, 128)) * kp;
+                 q               = reserve(D * nq / 2);
+                 k               = reserve(D * nk / 2);
+                 v               = reserve(D * nk / 2);
+@@ -115,9 +129,9 @@ namespace sd_cuda::sage {
+                 k_scale         = reserve(D * nk / 16);
+                 v_scale         = reserve(D * nk / 16);
+                 q_mean          = reserve(D * (nq / 128) * sizeof(float));
+-                k_mean          = reserve(D * kv_planes * sizeof(float));
+-                stats           = reserve(D * 3 * stat_chunks(p) * kv_planes * sizeof(float));
+-                counters        = reserve(kv_planes * sizeof(uint32_t));
++                k_mean          = reserve(D * kp * sizeof(float));
++                stats           = reserve(D * 3 * stat_chunks(p) * kp * sizeof(float));
++                counters        = reserve(kp * sizeof(uint32_t));
+                 // Stream the query-block corrections in batches to bound quadratic scratch space.
+                 constexpr int max_delta_elements = 64 * 1024 * 1024 / sizeof(float);
+                 const int stride                 = pad_to(p.lk, 128);

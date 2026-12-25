@@ -9,6 +9,7 @@ param(
     [int] $Frames = 124,
     [int] $Steps = 6,
     [int] $Seed = 42,
+    [switch] $Sage,
     [switch] $Warm
 )
 
@@ -26,6 +27,7 @@ $argv = @('--root', $rootPath, 'generate', '-m', 'pika_h3_flex_ref2va',
     '--width', '1344', '--height', '768', '--frames', "$Frames", '--steps', "$Steps",
     '--seed', "$Seed", '--vram', $Vram.ToString($invariant), '--tile', '--count', "$count",
     '--output-dir', $folder)
+if ($Sage) { $argv += '--sage' }
 $log = [IO.StreamWriter]::new((Join-Path $folder 'timing.log'))
 $clock = [Diagnostics.Stopwatch]::StartNew()
 $stepsAt = @{}
@@ -75,10 +77,9 @@ foreach ($r in $rows) {
     $r | Add-Member -NotePropertyName sha256 -NotePropertyValue (Get-FileHash -Algorithm SHA256 -LiteralPath $r.path).Hash
 }
 $summary = [pscustomobject]@{
-    exe = $exePath; model_root = $rootPath; reference = $image; vram = $Vram
+    exe = $exePath; model_root = $rootPath; reference = $image; vram = $Vram; sage = [bool] $Sage
     wall_seconds = [math]::Round($clock.Elapsed.TotalSeconds,3); results = $rows
 }
 $summary | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $folder 'summary.json') -Encoding utf8
 $rows | Format-Table warm,seed,seconds,seconds_per_step_after_first,frames,fps,audio
 Write-Host "Report and output: $folder"
-
