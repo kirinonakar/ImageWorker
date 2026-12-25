@@ -1,0 +1,336 @@
+diff --git a/src/core/max_vram.cpp b/src/core/max_vram.cpp
+index ba82869..d88dc26 100644
+--- a/src/core/max_vram.cpp
++++ b/src/core/max_vram.cpp
+@@ -57,8 +57,17 @@ namespace sd {
+         return keys;
+     }
+ 
++    size_t MaxVramAssignment::local_budget(size_t free_bytes) {
++        // Leave room for untracked CUDA workspaces and the display. On small devices
++        // preserve seven eighths; on large devices don't strand more than 2 GiB.
++        const size_t reserve = std::min<size_t>(free_bytes / 8, 2ULL * 1024 * 1024 * 1024);
++        // A known exhausted device must not turn back into the unlimited zero sentinel.
++        return std::max<size_t>(1, free_bytes - reserve);
++    }
++
+     void MaxVramAssignment::reset(float fallback_gib) {
+         default_gib = fallback_gib;
++        automatic = false;
+         backend_gib.clear();
+         resolved_backend_bytes.clear();
+     }
+@@ -69,6 +78,12 @@ namespace sd {
+             return true;
+         }
+ 
++        if (in == "auto") {
++            reset(0.f);
++            automatic = true;
++            return true;
++        }
++        automatic = false;
+         for (const std::string& raw_part : split_string(in, ',')) {
+             const std::string part = trim(raw_part);
+             if (part.empty()) {
+@@ -157,8 +172,16 @@ namespace sd {
+             }
+         }
+ 
+-        const float resolved_gib          = resolve_max_vram_gib(budget_gib, backend);
+-        const size_t bytes                = max_vram_gib_to_bytes(resolved_gib);
++        size_t bytes = max_vram_gib_to_bytes(resolve_max_vram_gib(budget_gib, backend));
++        if (automatic && backend && !sd_backend_is_cpu(backend)) {
++            size_t free = 0, total = 0;
++            ggml_backend_dev_memory(ggml_backend_get_device(backend), &free, &total);
++            if (total && free <= total) {
++                bytes = local_budget(free);
++                LOG_INFO("auto VRAM on %s: %.2f GiB free, %.2f GiB managed budget",
++                         ggml_backend_name(backend), free / MAX_VRAM_BYTES_PER_GIB, bytes / MAX_VRAM_BYTES_PER_GIB);
++            }
++        }
+         resolved_backend_bytes[cache_key] = bytes;
+         return bytes;
+     }
+diff --git a/src/core/max_vram.h b/src/core/max_vram.h
+index 4028492..d3ee5f1 100644
+--- a/src/core/max_vram.h
++++ b/src/core/max_vram.h
+@@ -12,6 +12,9 @@ namespace sd {
+     // Negative values reserve that much free VRAM and use the rest.
+     struct MaxVramAssignment {
+         float default_gib = 0.f;
++        // "auto": a finite share of available local VRAM, not the unlimited numeric zero.
++        bool automatic = false;
++        static size_t local_budget(size_t free_bytes);
+         std::unordered_map<std::string, float> backend_gib;
+         std::unordered_map<std::string, size_t> resolved_backend_bytes;
+ 
+diff --git a/src/model_loader.cpp b/src/model_loader.cpp
+index 057f676..eed0092 100644
+--- a/src/model_loader.cpp
++++ b/src/model_loader.cpp
+@@ -1258,6 +1258,12 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+         }
+ 
+         bool is_zip = fdata.is_zip;
++        // The name map interleaves large INT8 weights with scales from distant file
++        // regions. Feed regular-file workers in storage order so OS read-ahead can
++        // follow each layer/batch; zip entries have a different offset coordinate.
++        if (!is_zip && tensors_to_process.size() > 1)
++            std::stable_sort(tensors_to_process.begin(), tensors_to_process.end(),
++                             [](const TensorStorage* a, const TensorStorage* b) { return a->offset < b->offset; });
+ 
+         std::shared_ptr<MmapWrapper> mmapped = fdata.mmapped;
+ 
+@@ -1295,6 +1301,14 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+                 std::vector<uint8_t> read_buffer;
+                 std::vector<uint8_t> convert_buffer;
+                 std::vector<uint8_t> zip_entry_buffer;
++                // Reads and conversions already take explicit byte counts. Retain
++                // each worker's high-water size (the vector kept its capacity
++                // anyway), rather than zeroing its large tail after every scale.
++                auto scratch = [](std::vector<uint8_t>& buffer, size_t bytes) -> char* {
++                    if (bytes > buffer.size())
++                        buffer.resize(bytes);
++                    return reinterpret_cast<char*>(buffer.data());
++                };
+ 
+                 while (true) {
+                     int64_t t0, t1;
+@@ -1395,26 +1409,22 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+                         if (tensor_storage.type == dst_tensor->type) {
+                             GGML_ASSERT(ggml_nbytes(dst_tensor) == tensor_storage.nbytes());
+                             if (tensor_storage.is_f64 || tensor_storage.is_i64) {
+-                                read_buffer.resize(tensor_storage.nbytes_to_read());
+-                                read_buf = (char*)read_buffer.data();
++                                read_buf = scratch(read_buffer, tensor_storage.nbytes_to_read());
+                             } else {
+                                 read_buf = (char*)dst_tensor->data;
+                             }
+                             target_buf = (char*)dst_tensor->data;
+                         } else {
+-                            read_buffer.resize(std::max(tensor_storage.nbytes(), tensor_storage.nbytes_to_read()));
+-                            read_buf    = (char*)read_buffer.data();
++                            read_buf = scratch(read_buffer, std::max(tensor_storage.nbytes(), tensor_storage.nbytes_to_read()));
+                             target_buf  = read_buf;
+                             convert_buf = (char*)dst_tensor->data;
+                         }
+                     } else {
+-                        read_buffer.resize(std::max(tensor_storage.nbytes(), tensor_storage.nbytes_to_read()));
+-                        read_buf   = (char*)read_buffer.data();
++                        read_buf = scratch(read_buffer, std::max(tensor_storage.nbytes(), tensor_storage.nbytes_to_read()));
+                         target_buf = read_buf;
+ 
+                         if (tensor_storage.type != dst_tensor->type) {
+-                            convert_buffer.resize(ggml_nbytes(dst_tensor));
+-                            convert_buf = (char*)convert_buffer.data();
++                            convert_buf = scratch(convert_buffer, ggml_nbytes(dst_tensor));
+                         }
+                     }
+ 
+diff --git a/src/weights/memory_budget.cpp b/src/weights/memory_budget.cpp
+index f2cbb00..890baea 100644
+--- a/src/weights/memory_budget.cpp
++++ b/src/weights/memory_budget.cpp
+@@ -66,7 +66,11 @@ namespace sd::weights {
+             if (it != budgets.backend_gib.end()) {
+                 gib = it->second;
+             }
+-            if (gib > 0.f) {
++            if (budgets.automatic) {
++                // A live backend's callback already clamps reclaimable bytes to its
++                // cached local budget. Only estimate here without a callback.
++                device.budget_bytes = available_vram ? available_bytes : (int64_t)sd::MaxVramAssignment::local_budget(free_bytes);
++            } else if (gib > 0.f) {
+                 device.budget_bytes = (int64_t)std::min(gib * 1024.0 * MiB, (double)available_bytes);
+             } else if (gib < 0.f) {
+                 device.budget_bytes = (int64_t)std::max<double>(available_bytes + gib * 1024.0 * MiB, 0);
+diff --git a/src/weights/prefetcher.h b/src/weights/prefetcher.h
+index a0e6d0c..b5c21ed 100644
+--- a/src/weights/prefetcher.h
++++ b/src/weights/prefetcher.h
+@@ -40,6 +40,20 @@ namespace sd::weights {
+                       const std::vector<std::vector<ggml_tensor*>>& segments,
+                       const DeviceMemoryRequest& memory) override;
+         void submit(uintptr_t session, UploadPhase phase) override;
++        // Foreground loads missed by look-ahead share its two bounded pinned slots.
++        // Use the compute queue itself, so an arena returned on that queue cannot race
++        // this copy. The caller owns both the source and destination through this fence.
++        void upload_now(ggml_backend_t backend, const std::vector<WeightTransfer::Copy>& copies) {
++            PendingTransfer transfer{backend};
++            try {
++                transfers_.submit(transfer, copies);
++                WeightTransfer::wait(transfer);
++            } catch (...) {
++                // A submission can throw after an earlier copy was already queued.
++                ggml_backend_synchronize(backend);
++                throw;
++            }
++        }
+         void schedule_model(size_t phase, uint64_t resource, size_t budget, std::vector<PrefetchCandidate> candidates);
+         void advance_model_phase(size_t current, size_t next, uint64_t resource);
+         bool planned(size_t phase, uint64_t resource) const;
+diff --git a/src/weights/residency.cpp b/src/weights/residency.cpp
+index 4d93edc..6306c69 100644
+--- a/src/weights/residency.cpp
++++ b/src/weights/residency.cpp
+@@ -760,29 +760,53 @@ namespace sd::weights {
+                 block->staging_ctx = staging_ctx.get();
+                 block->staged_tensors = std::move(staged_tensors);
+                 ReadBatch load;
++                std::vector<WeightTransfer::Copy> uploads;
++                std::vector<const HostPin*> pins;
++                const bool cuda_upload = sd_backend_is(compute_backend, "CUDA") &&
++                                         staging_buft == ggml_backend_get_default_buffer_type(compute_backend);
++                const auto queue_host = [&](const ggml_tensor& source, ggml_tensor* destination, const HostPin* pin) {
++                    if (!cuda_upload || !ggml_backend_buffer_is_host(source.buffer) ||
++                        !ggml_is_contiguous(&source) || !ggml_is_contiguous(destination) ||
++                        source.type != destination->type || !ggml_are_same_shape(&source, destination))
++                        return false;
++                    uploads.push_back({&source, nullptr, destination});
++                    pins.push_back(pin);
++                    return true;
++                };
+                 std::vector<uint64_t> epochs;
+                 epochs.reserve(block->staged_tensors.size());
+                 for (const auto& [state, destination] : block->staged_tensors) {
+                     const auto* cached = reusable_lora_weight(*state);
+                     if (!cached && state->param_source() == ParamSource::ModelFile) {
+-                        load.read(read_target(*state, destination), prefetcher_.host_copy(*state));
++                        const auto* ready = prefetcher_.host_copy(*state);
++                        if (!ready || !queue_host(*ready, destination, nullptr))
++                            load.read(read_target(*state, destination), ready);
+                         epochs.push_back(UINT64_MAX);
+                     } else {
+                         const auto& source = cached ? cached->tensor : *state->tensor;
+                         auto* pin = state->host_pin(cached);
+                         if (pin)
+                             pin_host(*state, source.buffer, *pin);
+-                        if (pin && pin->registered_for(compute_backend) &&
+-                            WeightTransfer::submit_registered(compute_backend, source, *destination, false))
+-                            ggml_backend_synchronize(compute_backend);
+-                        else
+-                            load.copy(source, *destination);
++                        if (!queue_host(source, destination, pin)) {
++                            if (pin && pin->registered_for(compute_backend) &&
++                                WeightTransfer::submit_registered(compute_backend, source, *destination, false))
++                                ggml_backend_synchronize(compute_backend);
++                            else
++                                load.copy(source, *destination);
++                        }
+                         epochs.push_back(cached ? cached->lora_epoch : state->storage_epoch());
+                     }
+                 }
+                 if (!load.run())
+                     return AllocStatus::Failed;
+-                ggml_backend_synchronize(compute_backend);
++                if (!uploads.empty()) {
++                    // Registering a later block may have reclaimed an older registration.
++                    for (size_t i = 0; i < uploads.size(); ++i)
++                        uploads[i].registered_host = pins[i] && pins[i]->registered_for(compute_backend);
++                    prefetcher_.upload_now(compute_backend, uploads);
++                } else {
++                    ggml_backend_synchronize(compute_backend);
++                }
+                 staged_bytes += ggml_backend_buffer_get_size(compute_buffer.get());
+                 ++staged_blocks;
+                 store_.commit_compute(std::move(block), epochs);
+diff --git a/src/weights/residency_capacity.cpp b/src/weights/residency_capacity.cpp
+index 35ad899..4e0575a 100644
+--- a/src/weights/residency_capacity.cpp
++++ b/src/weights/residency_capacity.cpp
+@@ -16,6 +16,9 @@
+ // the same reclaimable bytes reclaim executes.
+ 
+ namespace sd::weights {
++#ifdef _WIN32
++    static constexpr size_t wddm_cuda_margin = 1024ULL * 1024 * 1024;
++#endif
+     AllocStatus Residency::reserve_device_capacity(const DeviceMemoryRequest& request,
+                                                           const std::vector<ggml_tensor*>& required_params,
+                                                           const std::vector<std::vector<ggml_tensor*>>& preferred_eviction_order,
+@@ -116,6 +119,20 @@ namespace sd::weights {
+                                              ggml_backend_name(request.compute_backend),
+                                              available.required_device_bytes / (1024.0 * 1024.0),
+                                              available.required_budget_bytes / (1024.0 * 1024.0), device_bytes.c_str(), budget_bytes.c_str());
++#ifdef _WIN32
++        // A successful WDDM allocation can put the denoiser's working set in system
++        // RAM. Only reject a *real* shortfall, after reclaim and excluding our safety
++        // margin, and only if the caller has a smaller graph to retry. On the last
++        // attempt retain the normal allocation fallback rather than denying a render.
++        if (max_vram_.automatic && budget_allows && request.recoverable && sd_backend_is(request.compute_backend, "CUDA") &&
++            available.required_device_bytes > wddm_cuda_margin &&
++            available.required_device_bytes - wddm_cuda_margin > available.available_device_bytes) {
++            if (device_memory_error)
++                *device_memory_error = message;
++            LOG_INFO("%s. Retrying with a smaller workspace to avoid WDDM paging", message.c_str());
++            return backend_alloc_failure(request.compute_backend);
++        }
++#endif
+         if (budget_allows) {
+             LOG_WARN("%s. Continuing with the backend allocation", message.c_str());
+             return AllocStatus::Success;
+@@ -512,7 +529,7 @@ namespace sd::weights {
+ #ifdef _WIN32
+         // Avoid WDDM allocation churn when transient buffers compete with reusable staging buffers.
+         if (sd_backend_is(request.compute_backend, "CUDA"))
+-            demand.safety_margin = 1024ULL * 1024ULL * 1024ULL;
++            demand.safety_margin = wddm_cuda_margin;
+ #endif
+         demand.reclaim = check == DeviceMemoryCheck::Reclaimable;
+ 
+diff --git a/src/weights/weight_copy.cpp b/src/weights/weight_copy.cpp
+index 1e3d533..41c79d1 100644
+--- a/src/weights/weight_copy.cpp
++++ b/src/weights/weight_copy.cpp
+@@ -3,6 +3,7 @@
+ #include <algorithm>
+ 
+ #include "ggml.h"
++#include "core/ggml_extend_backend.h"
+ 
+ namespace sd::weights {
+     size_t weight_copy_bytes(ggml_backend_buffer_type_t buft, const WeightCopies& copies) {
+@@ -36,6 +37,41 @@ namespace sd::weights {
+             offset += GGML_PAD(ggml_backend_buft_get_alloc_size(buft, destination), alignment);
+         }
+         ggml_backend_synchronize(backend);
++#ifndef SD_USE_UPSTREAM_GGML
++        // Both ordinary demotion and eviction of a merged LoRA use this path.
++        // Let CUDA pin/write one bounded span of the new CPU block at a time;
++        // raw copies synchronize per tensor, which is costly for layer weights.
++        if (copies.size() > 1 && ggml_backend_buft_is_host(buft) && sd_backend_is(backend, "CUDA") &&
++            std::all_of(copies.begin(), copies.end(), [&](const auto& copy) {
++                return copy.first->buffer && ggml_backend_buffer_get_type(copy.first->buffer) == ggml_backend_get_default_buffer_type(backend);
++            })) {
++            constexpr size_t max_span = 64 * 1024 * 1024;
++            std::vector<const ggml_tensor*> sources;
++            std::vector<size_t> zeros, sizes, data_offsets;
++            for (size_t i = 0; i < copies.size();) {
++                const size_t first = i;
++                const auto start = static_cast<char*>(copies[i].second->data);
++                sources.clear(); zeros.clear(); sizes.clear(); data_offsets.clear();
++                while (i < copies.size()) {
++                    const auto& [src, dst] = copies[i];
++                    const auto pos = static_cast<size_t>(static_cast<char*>(dst->data) - start);
++                    const auto size = ggml_nbytes(src);
++                    if (pos > max_span || size > max_span - pos)
++                        break;
++                    sources.push_back(src); zeros.push_back(0); sizes.push_back(size); data_offsets.push_back(pos);
++                    ++i;
++                }
++                if (sources.size() > 1) {
++                    ggml_backend_tensor_get_n(sources.data(), start, zeros.data(), sizes.data(), data_offsets.data(), sources.size());
++                } else {
++                    // Oversized single tensors keep the previous bounded, synchronous path.
++                    ggml_backend_tensor_copy(copies[first].first, copies[first].second);
++                    i = first + 1;
++                }
++            }
++            return target;
++        }
++#endif
+         for (const auto& [source, destination] : copies) {
+             ggml_backend_tensor_copy(source, destination);
+         }

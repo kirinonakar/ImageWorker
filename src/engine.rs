@@ -303,6 +303,61 @@ impl Cancel {
         }
     }
 }
+// With numeric zero the native planner places weights automatically but does not
+// enforce a hard runtime budget. A large video graph can then page through WDDM
+// instead of using the engine's bounded layer-prefetch path.
+fn generation_vram(video: bool, requested: f64) -> String {
+    if video && requested == 0.0 {
+        "auto".into()
+    } else {
+        requested.to_string()
+    }
+}
+
+// File-backed originals avoid separate private-RAM copies while streaming this
+// large INT8 + LoRA checkpoint. Do not switch small/busy machines to a mapping
+// that would force their working set out of RAM. Manual settings always win.
+fn mapping_fits(weights: u64, physical: u64, commit: u64) -> bool {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    weights > 0
+        && physical >= weights.saturating_add((weights / 2).max(8 * GIB))
+        && commit >= weights
+}
+
+fn map_generation_weights(model: &Model, adapters: &[(PathBuf, f32, bool)]) -> bool {
+    if let Some(setting) = std::env::var_os("IW_MMAP") {
+        return setting != "0";
+    }
+    if model.id != PIKA_REF {
+        return false;
+    }
+    let files = model
+        .files
+        .values()
+        .chain(adapters.iter().map(|(p, _, _)| p))
+        .collect::<std::collections::BTreeSet<_>>();
+    let Some(bytes) = files.iter().try_fold(0u64, |total, p| {
+        total.checked_add(fs::metadata(p).ok()?.len())
+    }) else {
+        return false;
+    };
+    let Some((physical, commit)) = sysmon::available_host_memory() else {
+        return false;
+    };
+    let mapped = mapping_fits(bytes, physical, commit);
+    eprintln!(
+        "Pika Ref2VA weight I/O: {} (available RAM {:.1} GiB, commit {:.1} GiB)",
+        if mapped {
+            "read-only mapping"
+        } else {
+            "buffered reads"
+        },
+        physical as f64 / 1073741824.0,
+        commit as f64 / 1073741824.0
+    );
+    mapped
+}
+
 pub struct Engine {
     ctx: Option<Owned>,
     key: String,
@@ -738,7 +793,14 @@ impl Engine {
         s: &Settings,
         adapters: &[(PathBuf, f32, bool)],
     ) -> Result<bool> {
-        let key = serde_json::to_string(&(&model.files, s.vram, adapters, s.sage, s.batched_cfg))?;
+        let key = serde_json::to_string(&(
+            &model.id,
+            &model.files,
+            s.vram,
+            adapters,
+            s.sage,
+            s.batched_cfg,
+        ))?;
         if self.ctx.is_some() && key == self.key {
             return Ok(true);
         }
@@ -749,7 +811,7 @@ impl Engine {
             opts.set(k, p.to_string_lossy().as_ref())?
         }
         opts.set("backend", "cuda0")?;
-        opts.set("max_vram", s.vram.to_string())?;
+        opts.set("max_vram", generation_vram(model.video(), s.vram))?;
         opts.set("auto_fit", true)?;
         // Standalone SDXL VAEs do not inherit the scale used by embedded VAEs.
         if model.family == Family::Sdxl && model.files.contains_key("vae_path") {
@@ -764,7 +826,7 @@ impl Engine {
         if model.family == Family::Sdxl {
             opts.set("conv_direct_mode", "auto,diffusion=off")?;
         }
-        opts.set("enable_mmap", std::env::var_os("IW_MMAP").is_some())?;
+        opts.set("enable_mmap", map_generation_weights(model, adapters))?;
         opts.set("conditioning_cache_size", 2)?;
         opts.set("n_threads", 8)?;
         let mut ctx = null_mut();
@@ -1039,8 +1101,28 @@ fn kandinsky_upscale_script(
 }
 
 #[cfg(test)]
-mod kandinsky_tests {
+mod engine_tests {
     use super::*;
+
+    #[test]
+    fn mapped_video_requires_physical_and_commit_headroom() {
+        const G: u64 = 1 << 30;
+        assert!(mapping_fits(30 * G, 45 * G, 30 * G));
+        assert!(!mapping_fits(30 * G, 44 * G, 40 * G));
+        assert!(!mapping_fits(30 * G, 48 * G, 29 * G));
+        assert!(!mapping_fits(0, 48 * G, 48 * G));
+        assert!(!mapping_fits(2 * G, 9 * G, 16 * G));
+    }
+
+    #[test]
+    fn finite_auto_vram_is_only_for_video_and_respects_overrides() {
+        assert_eq!(generation_vram(true, 0.0), "auto");
+        assert_eq!(generation_vram(false, 0.0), "0");
+        for v in [-2.5, 8.0, 24.0] {
+            assert_eq!(generation_vram(true, v), v.to_string());
+            assert_eq!(generation_vram(false, v), v.to_string());
+        }
+    }
 
     #[test]
     fn selects_available_timestep_for_each_export() -> Result<()> {

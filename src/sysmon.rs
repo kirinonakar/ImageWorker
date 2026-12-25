@@ -62,6 +62,19 @@ unsafe extern "system" {
     fn GetSystemTimes(idle: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> i32;
 }
 
+fn host_memory_status() -> Option<MemoryStatusEx> {
+    let mut mem = MemoryStatusEx {
+        len: std::mem::size_of::<MemoryStatusEx>() as u32,
+        ..Default::default()
+    };
+    (unsafe { GlobalMemoryStatusEx(&mut mem) } != 0).then_some(mem)
+}
+
+/// Reclaimable physical memory and remaining process commit, in bytes.
+pub(crate) fn available_host_memory() -> Option<(u64, u64)> {
+    host_memory_status().map(|mem| (mem.avail, mem.avail_page))
+}
+
 type NvmlInit = unsafe extern "C" fn() -> i32;
 type NvmlHandleByIndex = unsafe extern "C" fn(u32, *mut *mut c_void) -> i32;
 type NvmlUtil = unsafe extern "C" fn(*mut c_void, *mut Utilization) -> i32;
@@ -141,12 +154,9 @@ impl Monitor {
     pub fn sample(&mut self) -> Status {
         let mut s = Status::empty();
         unsafe {
-            let mut mem = MemoryStatusEx {
-                len: std::mem::size_of::<MemoryStatusEx>() as u32,
-                ..Default::default()
-            };
-            if GlobalMemoryStatusEx(&mut mem) != 0 && mem.total > 0 {
-                s.mem = (mem.total.saturating_sub(mem.avail) as f64 / mem.total as f64 * 100.) as f32;
+            if let Some(mem) = host_memory_status().filter(|m| m.total > 0) {
+                s.mem =
+                    (mem.total.saturating_sub(mem.avail) as f64 / mem.total as f64 * 100.) as f32;
             }
             let (mut idle, mut kernel, mut user) = (
                 FileTime::default(),
