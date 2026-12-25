@@ -2,6 +2,35 @@ use super::*;
 use gpui_renderer_wgpu::WgpuHeadlessRenderer;
 
 #[core::prelude::v1::test]
+fn header_button_heights() -> Result<()> {
+    let mut app = HeadlessAppContext::new(gpui_platform::current_platform(true).text_system());
+    let handle = app.open_window(size(px(1240.), px(850.)), |_, cx| cx.new(|cx| {
+        let s = Studio::new(cx);
+        s.events.close();
+        s
+    }))?;
+    app.run_until_parked();
+    app.update_window(handle.into(), |_, w, cx| {
+        w.draw(cx).clear(cx);
+        let scale = w.scale_factor();
+        let mut buttons: Vec<_> = w.painted_quads().into_iter()
+            .filter(|q| q.bounds.origin.y.0 < 60. * scale
+                && q.background == solid_background(rgb(0x293240)))
+            .map(|q| q.bounds)
+            .collect();
+        buttons.sort_by(|a, b| a.origin.x.0.total_cmp(&b.origin.x.0));
+        buttons.dedup();
+        // Clear memory, language, settings and output folder share one toolbar row.
+        assert_eq!(buttons.len(), 4, "header buttons: {buttons:?}");
+        for b in &buttons {
+            assert_eq!(b.size.height.0, 34. * scale, "header heights: {buttons:?}");
+            assert_eq!(b.origin.y, buttons[0].origin.y, "header alignment: {buttons:?}");
+        }
+    })?;
+    Ok(())
+}
+
+#[core::prelude::v1::test]
 fn history_thumbnail_reclick() -> Result<()> {
     let mut app = HeadlessAppContext::new(gpui_platform::current_platform(true).text_system());
     let handle = app.open_window(size(px(1240.), px(850.)), |_, cx| cx.new(|cx| {

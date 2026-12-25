@@ -5032,7 +5032,6 @@ impl Render for Studio {
                     )
                     .child(
                         button("lang", t("EN", "KO"), false)
-                            .h(px(28.))
                             .on_click(cx.listener(|s, _, _, cx| {
                                 let en = !english();
                                 s.cfg.lang = Some(if en { "en" } else { "ko" }.into());
