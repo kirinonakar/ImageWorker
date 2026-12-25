@@ -56,6 +56,17 @@ fn enhance_uses_moss_encoder_without_moss_weights() -> Result<()> {
     let job = Catalog::scan(root)?.enhance_job("cat", -1.5, EnhanceMode::Generate)?;
     assert_eq!(job.llm_path, encoder);
     assert_eq!(job.tokenizer, tokenizer);
+    let primary = root.join("primary.png");
+    let refs = vec![root.join("second.png"), root.join("third.png")];
+    let cat = Catalog::scan(root)?;
+    let mut model = cat.find("z_image")?.clone();
+    assert!(cat.enhance_with_input("cat", 0., &model, None, &refs, None)?.images.is_empty());
+    let hidden = cat.enhance_with_input("cat", 0., &model, Some(&primary), &refs, None)?;
+    assert_eq!(hidden.images, vec![primary.clone()]); // stale refs from another model
+    model.family = Family::QwenImage21;
+    let all = cat.enhance_with_input("cat", 0., &model, Some(&primary), &refs, None)?;
+    assert_eq!(all.images, vec![primary.clone(), refs[0].clone(), refs[1].clone()]);
+    assert!(cat.enhance_with_input("cat", 0., &model, Some(&primary), &vec![primary.clone();16], None).is_err());
     fs::write(root.join("diffusion_models/moss_image.safetensors"), [])?;
     let cat = Catalog::scan(root)?;
     let moss = cat.find("moss_image")?;

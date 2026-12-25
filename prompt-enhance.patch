@@ -1,0 +1,523 @@
+diff --git a/src/conditioning/conditioner.h b/src/conditioning/conditioner.h
+index 5f49a92..02bb050 100644
+--- a/src/conditioning/conditioner.h
++++ b/src/conditioning/conditioner.h
+@@ -113,6 +113,8 @@ struct ConditionerParams {
+ };
+ 
+ struct TextGenerationParams {
++    std::vector<sd::Tensor<float>> images;
++    std::function<void()> check_cancelled;
+     std::string prompt;
+     std::string system_prompt;
+     int max_tokens           = 256;
+diff --git a/src/conditioning/llm_conditioner.cpp b/src/conditioning/llm_conditioner.cpp
+index 03626c9..b2200ba 100644
+--- a/src/conditioning/llm_conditioner.cpp
++++ b/src/conditioning/llm_conditioner.cpp
+@@ -52,10 +52,6 @@ static int sample_text_token(const float* logits,
+     if (!(temperature > 0.f)) {
+         return static_cast<int>(std::max_element(scores.begin(), scores.end()) - scores.begin());
+     }
+-    const float peak_score = *std::max_element(scores.begin(), scores.end());
+-    for (float& score : scores) {
+-        score = std::exp((score - peak_score) / temperature);
+-    }
+     std::vector<size_t> order(static_cast<size_t>(vocab));
+     for (size_t i = 0; i < order.size(); i++) {
+         order[i] = i;
+@@ -68,6 +64,12 @@ static int sample_text_token(const float* logits,
+                       order.end(),
+                       [&](size_t a, size_t b) { return scores[a] > scores[b]; });
+     order.resize(keep);
++    // Softmax is monotone. With the default k=64 there is no need to
++    // exponentiate the entire 248k-token vocabulary on every decode step.
++    const float peak_score = scores[order.front()];
++    for (size_t id : order) {
++        scores[id] = std::exp((scores[id] - peak_score) / temperature);
++    }
+     if (min_p > 0.f) {
+         const float peak = scores[order.front()];
+         order.erase(std::remove_if(order.begin(),
+@@ -117,8 +119,34 @@ struct LLMEmbedder : public Conditioner {
+             throw std::runtime_error("this text encoder does not provide lm_head weights for text generation");
+         }
+         const auto arch = llm->config.arch;
++        if (params.check_cancelled) params.check_cancelled();
++        // Build part boundaries directly: paths, user text, and chat text are
++        // never parsed as image markup. Each selected picture is encoded once.
++        LLM::PromptTokens prepared;
+         std::string chat;
+-        if (arch == LLM::LLMArch::MISTRAL_SMALL_3_2 || arch == LLM::LLMArch::MINISTRAL_3_3B) {
++        if (!params.images.empty()) {
++            if (!llm->supports_prompt_images())
++                throw std::runtime_error("Image-aware Enhance requires Qwen vision weights; use a Qwen3.5-9B encoder with the vision tower or deselect the images.");
++            sd::PromptInput parts;
++            std::string prefix;
++            if (!params.system_prompt.empty())
++                prefix = "<|im_start|>system\n" + params.system_prompt + "<|im_end|>\n";
++            parts.push_back({sd::PromptPart::Type::TEXT, prefix + "<|im_start|>user\n"});
++            for (size_t i = 0; i < params.images.size(); ++i) {
++                parts.push_back({sd::PromptPart::Type::TEXT, "Picture " + std::to_string(i + 1) + ": "});
++                // These tensors live until generate_text returns.
++                auto picture = std::shared_ptr<const sd::Tensor<float>>(&params.images[i], [](const auto*) {});
++                parts.push_back({sd::PromptPart::Type::IMAGE, {}, std::move(picture)});
++                parts.push_back({sd::PromptPart::Type::TEXT, "\n"});
++            }
++            auto tail = params.prompt + "<|im_end|>\n<|im_start|>assistant\n";
++            if (arch == LLM::LLMArch::QWEN3_5 || arch == LLM::LLMArch::QWEN3)
++                tail += "<think>\n\n</think>\n\n";
++            parts.push_back({sd::PromptPart::Type::TEXT, std::move(tail)});
++            // Bound memory as well as positions; the GUI uses 448px previews.
++            if (!llm->prepare_prompt(n_threads, *tokenizer, parts, 8192, prepared))
++                throw std::runtime_error("Cannot encode selected image(s); check the Qwen vision weights, image dimensions and prompt length.");
++        } else if (arch == LLM::LLMArch::MISTRAL_SMALL_3_2 || arch == LLM::LLMArch::MINISTRAL_3_3B) {
+             chat = "[SYSTEM_PROMPT]" + params.system_prompt + "[/SYSTEM_PROMPT][INST] " + params.prompt + " [/INST]";
+         } else {
+             if (!params.system_prompt.empty()) {
+@@ -129,8 +157,8 @@ struct LLMEmbedder : public Conditioner {
+                 chat += "<think>\n\n</think>\n\n";
+             }
+         }
+-        std::vector<int> tokens;
+-        if (!tokenizer->encode(chat, tokens, nullptr) || tokens.empty()) {
++        std::vector<int> tokens = std::move(prepared.tokens);
++        if ((params.images.empty() && !tokenizer->encode(chat, tokens, nullptr)) || tokens.empty()) {
+             throw std::runtime_error("failed to tokenize the prompt for text generation");
+         }
+         std::vector<int> stop_tokens;
+@@ -143,11 +171,14 @@ struct LLMEmbedder : public Conditioner {
+         std::vector<int> generated;
+         std::mt19937 rng(static_cast<uint32_t>(params.seed));
+         const int limit = std::max(0, params.max_tokens);
++        const int64_t extra = params.images.empty() ? 0 : prepared.expanded_length - static_cast<int64_t>(tokens.size());
++        auto decoder = llm->start_decode();
+         for (int i = 0; i < limit; i++) {
+-            if (static_cast<int64_t>(tokens.size()) + 1 >= llm->config.max_position_embeddings) {
++            if (params.check_cancelled) params.check_cancelled();
++            if (extra + static_cast<int64_t>(tokens.size()) + 1 >= llm->config.max_position_embeddings) {
+                 break;
+             }
+-            auto logits = llm->compute_logits(n_threads, sd::Tensor<int32_t>::from_vector(tokens));
++            auto logits = decoder.compute(n_threads, tokens, prepared.image_embeds, prepared.deepstack_image_embeds, prepared.image_grids);
+             if (logits.empty()) {
+                 throw std::runtime_error("LLM forward pass failed during text generation");
+             }
+diff --git a/src/dgl/bindings/components.cpp b/src/dgl/bindings/components.cpp
+index f58c3b5..ccc1db0 100644
+--- a/src/dgl/bindings/components.cpp
++++ b/src/dgl/bindings/components.cpp
+@@ -107,9 +107,19 @@ namespace sd::dgl {
+         return condition_value(ops::encode_prompt(*object<TextEncoder>(args, "encoder"), std::move(options)));
+     }
+ 
+-    Value generate_text(Values& args, RunState&) {
+-        auto encoder              = object<TextEncoder>(args, "encoder");
++    Value generate_text(Values& args, RunState& state) {
++        auto encoder = object<TextEncoder>(args, "encoder");
+         TextGenerationParams params;
++        params.check_cancelled = [&state] { state.events.check_cancelled(); };
++        if (args.count("images")) {
++            const auto& images = args.at("images").items;
++            if (images.size() > 16)
++                throw std::runtime_error("generate_text accepts up to 16 images");
++            for (const auto& image : images) {
++                params.check_cancelled();
++                params.images.push_back(pixels(image));
++            }
++        }
+         params.prompt = get_string(args, "prompt");
+         if (args.count("system"))
+             params.system_prompt = get_string(args, "system");
+diff --git a/src/dgl/bindings/registration.cpp b/src/dgl/bindings/registration.cpp
+index 69f6955..05698f9 100644
+--- a/src/dgl/bindings/registration.cpp
++++ b/src/dgl/bindings/registration.cpp
+@@ -533,7 +533,7 @@ namespace sd::dgl {
+             {required("encoder", Kind::TextEncoder), required("prompt", Kind::String), optional("system", Kind::String, ""),
+              integer("max_length", 1, 32768, 256), number("temperature", 0, 5, 0.7), integer("top_k", 0, 100000, 64),
+              number("top_p", 0, 1, 0.95), number("min_p", 0, 1, 0.05), number("repetition_penalty", 0, 5, 1),
+-             integer("seed", INT32_MIN, INT32_MAX, 0)},
++             integer("seed", INT32_MIN, INT32_MAX, 0), optional("images", Kind::List)},
+             {Kind::String}, generate_text);
+         OutputSignature zeroed_condition{Kind::Dict};
+         zeroed_condition.same_type_as = "condition";
+diff --git a/src/model/te/llm.hpp b/src/model/te/llm.hpp
+index 2c5bfff..7979750 100644
+--- a/src/model/te/llm.hpp
++++ b/src/model/te/llm.hpp
+@@ -5,6 +5,7 @@
+ #include <array>
+ #include <cinttypes>
+ #include <cmath>
++#include <cstdlib>
+ #include <fstream>
+ #include <functional>
+ #include <iostream>
+@@ -1471,6 +1472,37 @@ namespace LLM {
+         }
+     };
+ 
++    // Scoped to a single autoregressive generation; never used for ordinary text encoding.
++    struct DecodeStep {
++        bool incremental;
++        bool mrope;
++        int position;  // next text RoPE position (can differ from the expanded token count)
++    };
++
++    struct DecodeLayer {
++        int index;
++        bool incremental;
++
++        std::string key(const char* part) const {
++            return "qwen35.decode." + std::to_string(index) + "." + part;
++        }
++        ggml_tensor* prior(GGMLRunnerContext* ctx, const char* part) const {
++            if (!incremental) {
++                return nullptr;
++            }
++            auto tensor = ctx->load_cache_tensor(key(part));
++            if (!tensor) {
++                throw std::runtime_error("missing Qwen3.5 decode state: " + key(part));
++            }
++            return tensor;
++        }
++        void stage(GGMLRunnerContext* ctx, const char* part, ggml_tensor* tensor) const {
++            // The engine keeps the previous generation immutable and commits all layers only
++            // after the graph succeeds. Its cache also accounts for these buffers in VRAM.
++            ctx->persist_cache_tensor(key(part), tensor);
++        }
++    };
++
+     struct Qwen35DeltaNet : public UnaryBlock {
+         int head_dim;
+         int key_heads;
+@@ -1497,14 +1529,24 @@ namespace LLM {
+         }
+ 
+         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
++            return forward(ctx, x, nullptr);
++        }
++
++        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x, const DecodeLayer* cache) {
+             auto c          = ctx->ggml_ctx;
+             const int64_t n = x->ne[1];
+             GGML_ASSERT(x->ne[2] == 1);
+             auto linear        = [&](const char* name) { return std::dynamic_pointer_cast<Linear>(blocks[name])->forward(ctx, x); };
+             auto qkv           = linear("in_proj_qkv");
+-            auto padded        = ggml_pad_ext(c, qkv, 0, 0, kernel - 1, 0, 0, 0, 0, 0);
++            auto history       = cache && kernel > 1 ? cache->prior(ctx, "conv") : nullptr;
++            auto padded        = history ? ggml_concat(c, history, qkv, 1)
++                                         : ggml_pad_ext(c, qkv, 0, 0, kernel - 1, 0, 0, 0, 0, 0);
++            if (cache && kernel > 1) {
++                // Save unfiltered projections, including leading zeros for very short prompts.
++                cache->stage(ctx, "conv", ggml_ext_slice(ctx, padded, 1, n, n + kernel - 1));
++            }
+             ggml_tensor* mixed = nullptr;
+-            // Causal depthwise convolution, with zero state for every independent prompt.
++            // Causal depthwise convolution.
+             for (int i = 0; i < kernel; ++i) {
+                 auto w    = ggml_cont(c, ggml_view_2d(c, params["conv1d.weight"], 1, conv_dim, kernel * sizeof(float), i * sizeof(float)));
+                 w         = ggml_reshape_1d(c, w, conv_dim);
+@@ -1535,8 +1577,19 @@ namespace LLM {
+             auto a     = gguf_layout ? params["A"] : ggml_neg(c, ggml_exp(c, params["A_log"]));
+             decay      = ggml_mul(c, decay, a);
+             decay      = ggml_reshape_4d(c, decay, 1, value_heads, n, 1);
+-            auto state = ggml_ext_zeros(ctx, head_dim, head_dim, value_heads, 1);
+-            auto out   = ggml_gated_delta_net(c, q, k, v, decay, beta, state, 1);
++            auto state = cache ? cache->prior(ctx, "ssm") : nullptr;
++            if (!state) {
++                state = ggml_ext_zeros(ctx, head_dim, head_dim, value_heads, 1);
++            }
++            auto out = ggml_gated_delta_net(c, q, k, v, decay, beta, state, 1);
++            if (cache) {
++                // K=1 returns [all token features | final recurrent matrix for each head].
++                const size_t row = sizeof(float) * head_dim;
++                auto next = ggml_view_4d(c, out, head_dim, head_dim, value_heads, 1,
++                                         row, row * head_dim, row * head_dim * value_heads,
++                                         row * value_heads * n);
++                cache->stage(ctx, "ssm", next);
++            }
+             out        = ggml_view_3d(c, out, head_dim, value_heads, n, head_dim * sizeof(float), head_dim * value_heads * sizeof(float), 0);
+             out        = std::dynamic_pointer_cast<LLMRMSNorm>(blocks["norm"])->forward(ctx, out);
+             auto z     = ggml_reshape_3d(c, linear("in_proj_z"), head_dim, value_heads, n);
+@@ -1632,7 +1685,8 @@ namespace LLM {
+                              ggml_tensor* attention_mask = nullptr,
+                              int rope_index              = 0,
+                              ggml_tensor* rope_cos       = nullptr,
+-                             ggml_tensor* rope_sin       = nullptr) {
++                             ggml_tensor* rope_sin       = nullptr,
++                             const DecodeLayer* cache    = nullptr) {
+             // x: [N, n_token, hidden_size]
+             int64_t n_token = x->ne[1];
+             int64_t N       = x->ne[2];
+@@ -1869,6 +1923,17 @@ namespace LLM {
+                 k               = ggml_rope_multi(ctx->ggml_ctx, k, input_pos, nullptr, head_dim, sections, GGML_ROPE_TYPE_MROPE, 128000, 1000000.f, 1.f, 0.f, 1.f, 32.f, 1.f);
+             }
+ 
++            if (cache) {
++                // Keep post-RoPE keys and raw values in [head_dim, kv_heads, positions].
++                // Only this cheap append/attention sees the prefix; all projections and MLPs
++                // run on the new token alone. The prefix is never transferred to the host.
++                if (auto prev_k = cache->prior(ctx, "k")) {
++                    k = ggml_concat(ctx->ggml_ctx, prev_k, k, 2);
++                    v = ggml_concat(ctx->ggml_ctx, cache->prior(ctx, "v"), v, 2);
++                }
++                cache->stage(ctx, "k", k);
++                cache->stage(ctx, "v", v);
++            }
+             if (unscaled_attention) {
+                 // Gemma 4 attends with scaling=1.0; undo the helper's own 1/sqrt(head_dim).
+                 q = ggml_ext_scale(ctx, q, std::sqrt(static_cast<float>(head_dim)));
+@@ -1987,7 +2052,8 @@ namespace LLM {
+                              ggml_tensor* sliding_attention_mask = nullptr,
+                              ggml_tensor* image_mask             = nullptr,
+                              ggml_tensor* rope_cos               = nullptr,
+-                             ggml_tensor* rope_sin               = nullptr) {
++                             ggml_tensor* rope_sin               = nullptr,
++                             const DecodeLayer* cache            = nullptr) {
+             // x: [N, n_token, hidden_size]
+             auto self_attn                                  = blocks.count("self_attn") ? std::dynamic_pointer_cast<Attention>(blocks["self_attn"]) : nullptr;
+             auto input_layernorm                            = std::dynamic_pointer_cast<LLMRMSNorm>(blocks["input_layernorm"]);
+@@ -2010,9 +2076,9 @@ namespace LLM {
+             auto residual = x;
+             x             = input_layernorm->forward(ctx, x);
+             if (blocks.count("linear_attn")) {
+-                x = std::dynamic_pointer_cast<Qwen35DeltaNet>(blocks["linear_attn"])->forward(ctx, x);
++                x = std::dynamic_pointer_cast<Qwen35DeltaNet>(blocks["linear_attn"])->forward(ctx, x, cache);
+             } else {
+-                x = self_attn->forward(ctx, x, input_pos, block_attention_mask, rope_index, rope_cos, rope_sin);
++                x = self_attn->forward(ctx, x, input_pos, block_attention_mask, rope_index, rope_cos, rope_sin, cache);
+             }
+             if (post_attention_norm != nullptr) {
+                 x = post_attention_norm->forward(ctx, x);
+@@ -2080,7 +2146,8 @@ namespace LLM {
+                                     bool return_all_hidden_states                                                        = false,
+                                     ggml_tensor* image_mask                                                              = nullptr,
+                                     ggml_tensor* rope_cos                                                                = nullptr,
+-                                    ggml_tensor* rope_sin                                                                = nullptr) {
++                                    ggml_tensor* rope_sin                                                                = nullptr,
++                                    const DecodeStep* decode                                                             = nullptr) {
+             auto norm = config.final_norm ? std::dynamic_pointer_cast<LLMRMSNorm>(blocks["norm"])
+                                           : nullptr;
+             std::vector<ggml_tensor*> intermediate_outputs;
+@@ -2096,7 +2163,9 @@ namespace LLM {
+             for (int i = 0; i < num_layers; i++) {
+                 auto block = std::dynamic_pointer_cast<TransformerBlock>(blocks["layers." + std::to_string(i)]);
+ 
+-                x = block->forward(ctx, x, input_pos, attention_mask, sliding_attention_mask, image_mask, rope_cos, rope_sin);
++                const DecodeLayer layer{i, decode && decode->incremental};
++                x = block->forward(ctx, x, input_pos, attention_mask, sliding_attention_mask, image_mask, rope_cos, rope_sin,
++                                   decode ? &layer : nullptr);
+                 if (i < static_cast<int>(deepstack_image_embeds.size())) {
+                     x = add_deepstack_image_embeds(ctx, x, deepstack_image_embeds[static_cast<size_t>(i)]);
+                 }
+@@ -2143,7 +2212,8 @@ namespace LLM {
+                              std::vector<std::pair<int, ggml_tensor*>> image_embeds,
+                              const std::vector<std::vector<std::pair<int, ggml_tensor*>>>& deepstack_image_embeds,
+                              std::set<int> out_layers,
+-                             bool return_all_hidden_states = false) {
++                             bool return_all_hidden_states = false,
++                             const DecodeStep* decode     = nullptr) {
+             // input_ids: [N, n_token]
+             // return: [N, n_token, hidden_size]
+             auto x = embed(ctx, input_ids);
+@@ -2155,7 +2225,8 @@ namespace LLM {
+                                   std::move(out_layers),
+                                   deepstack_image_embeds,
+                                   sliding_attention_mask,
+-                                  return_all_hidden_states);
++                                  return_all_hidden_states,
++                                  nullptr, nullptr, nullptr, decode);
+         }
+     };
+ 
+@@ -2184,7 +2255,8 @@ namespace LLM {
+                              std::vector<std::pair<int, ggml_tensor*>> image_embeds,
+                              const std::vector<std::vector<std::pair<int, ggml_tensor*>>>& deepstack_image_embeds,
+                              std::set<int> out_layers,
+-                             bool return_all_hidden_states = false) {
++                             bool return_all_hidden_states = false,
++                             const DecodeStep* decode     = nullptr) {
+             // input_ids: [N, n_token]
+             auto model = std::dynamic_pointer_cast<TextModel>(blocks["model"]);
+ 
+@@ -2196,7 +2268,8 @@ namespace LLM {
+                                     image_embeds,
+                                     deepstack_image_embeds,
+                                     out_layers,
+-                                    return_all_hidden_states);
++                                    return_all_hidden_states,
++                                    decode);
+             return x;
+         }
+ 
+@@ -2514,7 +2587,8 @@ namespace LLM {
+                              std::vector<std::pair<int, ggml_tensor*>> image_embeds,
+                              const std::vector<std::vector<std::pair<int, ggml_tensor*>>>& deepstack_image_embeds,
+                              std::set<int> out_layers,
+-                             bool return_all_hidden_states = false) {
++                             bool return_all_hidden_states = false,
++                             const DecodeStep* decode     = nullptr) {
+             auto hidden_states = model.forward(ctx,
+                                                input_ids,
+                                                input_pos,
+@@ -2523,7 +2597,8 @@ namespace LLM {
+                                                image_embeds,
+                                                deepstack_image_embeds,
+                                                out_layers,
+-                                               return_all_hidden_states);  // [N, n_token, hidden_size]
++                                               return_all_hidden_states,
++                                               decode);  // [N, n_token, hidden_size]
+             return hidden_states;
+         }
+ 
+@@ -2600,7 +2675,8 @@ namespace LLM {
+                                  std::set<int> out_layers,
+                                  bool return_all_hidden_states           = false,
+                                  const sd::Tensor<int32_t>& position_ids = {},
+-                                 bool return_logits                      = false) {
++                                 bool return_logits                      = false,
++                                 const DecodeStep* decode               = nullptr) {
+             ggml_cgraph* gf        = new_graph_custom(LLM_GRAPH_SIZE);
+             ggml_tensor* input_ids = make_input(input_ids_tensor);
+             std::vector<std::pair<int, ggml_tensor*>> image_embeds;
+@@ -2621,7 +2697,16 @@ namespace LLM {
+             for (const auto& image_embed : image_embeds) {
+                 n_tokens += image_embed.second->ne[1] - 1;
+             }
+-            input_pos_vec = build_position_ids(config, n_tokens, image_grids);
++            if (decode && decode->incremental) {
++                GGML_ASSERT(n_tokens == 1 && image_embeds.empty());
++                if (decode->mrope) {
++                    input_pos_vec = {decode->position, decode->position, decode->position, 0};
++                } else {
++                    input_pos_vec = {decode->position};
++                }
++            } else {
++                input_pos_vec = build_position_ids(config, n_tokens, image_grids);
++            }
+ 
+             if (!position_ids.empty()) {
+                 GGML_ASSERT(position_ids.numel() == static_cast<int64_t>(input_pos_vec.size()));
+@@ -2636,7 +2721,8 @@ namespace LLM {
+             ggml_tensor* sliding_attention_mask = nullptr;
+             if (!attention_mask_tensor.empty()) {
+                 attention_mask = make_input(attention_mask_tensor);
+-            } else {
++            } else if (!decode || !decode->incremental) {
++                // A single appended query can attend to every cached position, so needs no mask.
+                 attention_mask_vec.resize(n_tokens * n_tokens);
+                 for (int i0 = 0; i0 < n_tokens; i0++) {
+                     for (int i1 = 0; i1 < n_tokens; i1++) {
+@@ -2675,7 +2761,7 @@ namespace LLM {
+                 set_backend_tensor_data(sliding_attention_mask, sliding_attention_mask_vec.data());
+             }
+ 
+-            auto runner_ctx = get_context();
++            auto runner_ctx = get_context(decode ? gf : nullptr);
+ 
+             ggml_tensor* hidden_states = forward(&runner_ctx,
+                                                  input_ids,
+@@ -2685,7 +2771,8 @@ namespace LLM {
+                                                  image_embeds,
+                                                  deepstack_image_embeds,
+                                                  out_layers,
+-                                                 return_all_hidden_states);
++                                                 return_all_hidden_states,
++                                                 decode);
+ 
+             ggml_tensor* output = hidden_states;
+             if (return_logits) {
+@@ -2729,20 +2816,79 @@ namespace LLM {
+                                                    input_ids.dim() + 1);
+         }
+ 
+-        sd::Tensor<float> compute_logits(const int n_threads, const sd::Tensor<int32_t>& input_ids) {
++        sd::Tensor<float> compute_logits(const int n_threads, const sd::Tensor<int32_t>& input_ids,
++                                         const ImageEmbeds& images = {}, const DeepStackImageEmbeds& deepstack = {},
++                                         const std::vector<ImageGrid>& grids = {}, const DecodeStep* decode = nullptr) {
+             auto get_graph = [&]() -> ggml_cgraph* {
+-                return build_graph(input_ids,
+-                                   sd::Tensor<float>(),
+-                                   ImageEmbeds(),
+-                                   DeepStackImageEmbeds(),
+-                                   std::vector<ImageGrid>(),
+-                                   std::set<int>(),
+-                                   false,
+-                                   sd::Tensor<int32_t>(),
+-                                   true);
++                return build_graph(input_ids, {}, images, deepstack, grids, {}, false, {}, true, decode);
+             };
+-            return take_or_empty(GGMLRunner::compute(get_graph, n_threads, true));
+-        }
++            return take_or_empty(GGMLRunner::compute(get_graph, n_threads, decode == nullptr));
++        }
++
++        // One session per prompt: on every exit (EOS, cancellation, or error) release the
++        // recurrent/attention state and compute workspace. No state is shared between images.
++        class DecodeSession {
++            LLMRunner& runner;
++            bool cached;
++            size_t consumed = 0;
++            int next_position = 0;
++            bool mrope = false;
++
++        public:
++            explicit DecodeSession(LLMRunner& r) : runner(r), cached(r.config.arch == LLMArch::QWEN3_5) {
++                const char* disable = std::getenv("IW_ENHANCE_NO_DECODE_CACHE");
++                cached = cached && !(disable && *disable && std::string(disable) != "0");
++            }
++            DecodeSession(const DecodeSession&) = delete;
++            DecodeSession& operator=(const DecodeSession&) = delete;
++            ~DecodeSession() {
++                if (cached && runner.runner_started()) {
++                    runner.runner_end();
++                }
++            }
++            sd::Tensor<float> compute(int n_threads, const std::vector<int>& tokens,
++                                      const ImageEmbeds& images = {}, const DeepStackImageEmbeds& deepstack = {},
++                                      const std::vector<ImageGrid>& grids = {}) {
++                if (tokens.empty()) {
++                    return {};
++                }
++                if (cached) {
++                    if (consumed && tokens.size() != consumed + 1) {
++                        // A nonconsecutive request is a new prompt, never extend the old state.
++                        runner.runner_end();
++                        consumed = 0;
++                    }
++                    const DecodeStep step{consumed != 0, mrope, next_position};
++                    auto ids = step.incremental ? sd::Tensor<int32_t>::from_vector({tokens.back()})
++                                                : sd::Tensor<int32_t>::from_vector(tokens);
++                    // The visual features and grid are already represented in the layer caches.
++                    // Branch explicitly to avoid copying large sd::Tensor image embeddings.
++                    auto out = step.incremental ? runner.compute_logits(n_threads, ids, {}, {}, {}, &step)
++                                                : runner.compute_logits(n_threads, ids, images, deepstack, grids, &step);
++                    if (!out.empty()) {
++                        consumed = tokens.size();
++                        if (step.incremental) {
++                            ++next_position;
++                        } else {
++                            mrope = !grids.empty();
++                            next_position = 1 + *std::max_element(runner.input_pos_vec.begin(), runner.input_pos_vec.end());
++                        }
++                        return out;
++                    }
++                    const auto status = runner.last_compute_status();
++                    runner.runner_end();
++                    cached = false;
++                    if (status == GGML_STATUS_ABORTED) {
++                        return {};
++                    }
++                    // Allocation pressure or an unsupported cache operation must not drop the
++                    // image, truncate generation, or retry with partially committed state.
++                    LOG_WARN("Qwen3.5 decode cache unavailable; using full-prefix text generation");
++                }
++                return runner.compute_logits(n_threads, sd::Tensor<int32_t>::from_vector(tokens), images, deepstack, grids);
++            }
++        };
++        DecodeSession start_decode() { return DecodeSession(*this); }
+ 
+         // LLaDA-Image's QueryFormer consumes the raw token embeddings before the backbone runs,
+         // so it needs the embedding lookup on its own.

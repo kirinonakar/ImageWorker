@@ -672,6 +672,37 @@ fn ffmpeg_frame(path: &Path) -> Result<image::DynamicImage> {
     );
     Ok(image::load_from_memory(&decoded.stdout)?)
 }
+/// Bound the vision token count independently of the generation canvas. Decode
+/// each source only once; the optional crop is taken from the original pixels.
+pub(crate) fn enhance_pixels(job: &TextJob) -> Result<Vec<RgbImage>> {
+    job.validate_images()?;
+    let thumbnail = |img: &image::DynamicImage| {
+        if img.width().max(img.height()) > 448 {
+            img.resize(448, 448, FilterType::Triangle).into_rgb8()
+        } else {
+            img.to_rgb8()
+        }
+    };
+    let mut pictures = Vec::with_capacity(job.image_count());
+    let mut selection = None;
+    for (i, path) in job.images.iter().enumerate() {
+        let image = load_image(path).with_context(|| crate::tr!(
+            "확장용 이미지를 열 수 없습니다: {}", "Cannot open Enhance image: {}", path.display()
+        ))?;
+        pictures.push(thumbnail(&image));
+        if i == 0 && let Some([x,y,w,h]) = job.region {
+            let (iw,ih) = (image.width(),image.height());
+            let (left,top) = ((x * iw as f32) as u32, (y * ih as f32) as u32);
+            let (left,top) = (left.min(iw - 1),top.min(ih - 1));
+            let right = (((x+w) * iw as f32).ceil() as u32).clamp(left+1, iw);
+            let bottom = (((y+h) * ih as f32).ceil() as u32).clamp(top+1, ih);
+            selection = Some(thumbnail(&image.crop_imm(left,top,right-left,bottom-top)));
+        }
+    }
+    pictures.extend(selection);
+    Ok(pictures)
+}
+
 /// Reads an input image. AVIF goes through FFmpeg; other formats use `image`.
 pub fn load_image(path: &Path) -> Result<image::DynamicImage> {
     if is_avif(path) {
@@ -1054,6 +1085,36 @@ pub fn save_video(
 mod region_tests {
     use super::*;
     use image::Rgb;
+
+    #[test]
+    fn enhance_uses_original_rgb_references_and_selection() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let a = temp.path().join("a.png");
+        let b = temp.path().join("b.png");
+        RgbImage::from_fn(1000, 400, |x, _| {
+            if x < 500 { Rgb([255,0,0]) } else { Rgb([0,0,255]) }
+        }).save(&a)?;
+        RgbImage::from_pixel(8, 9, Rgb([0,255,0])).save(&b)?;
+        let mut job: TextJob = serde_json::from_value(serde_json::json!({
+            "llm_path":"unused", "tokenizer":"unused", "vram":0, "system":"", "prompt":"x",
+            "max_tokens":1, "temperature":0, "top_k":1, "top_p":1, "min_p":0, "repetition_penalty":1,"seed":1
+        }))?;
+        assert!(enhance_pixels(&job)?.is_empty()); // backward compatible, no image
+        job.images = vec![a,b];
+        job.region = Some([0.5,0.,0.5,1.]);
+        let images = enhance_pixels(&job)?;
+        assert_eq!(images.len(),3);
+        assert_eq!(images[0].dimensions(), (448,179));
+        assert_eq!(images[1].dimensions(), (8,9));
+        assert_eq!(images[1][(1,1)].0, [0,255,0]);
+        assert!(images[2].pixels().all(|p| p.0 == [0,0,255]));
+        job.region = None;
+        job.images[1] = temp.path().join("missing.png");
+        assert!(enhance_pixels(&job).unwrap_err().to_string().contains("missing.png"));
+        job.region = Some([0.99,0.,0.9,1.]);
+        assert!(job.validate_images().is_err());
+        Ok(())
+    }
 
     #[test]
     fn smooths_local_cast_without_changing_center_or_exterior() {

@@ -955,6 +955,8 @@ impl Catalog {
                 })?,
             vram,
             prompt: prompt.trim().to_owned(),
+            images: Vec::new(),
+            region: None,
             system: mode.system_prompt().to_string(),
             max_tokens: 320,
             temperature: 0.7,
@@ -964,6 +966,28 @@ impl Catalog {
             repetition_penalty: 1.0,
             seed: -1,
         })
+    }
+    /// Snapshot the same primary and ordered references that the GUI will generate with.
+    pub fn enhance_with_input(
+        &self, prompt: &str, vram: f64, model: &Model,
+        input: Option<&Path>, refs: &[PathBuf], region: Option<[f32; 4]>,
+    ) -> Result<TextJob> {
+        let mut job = self.enhance_job(prompt, vram, model.enhance_mode(input.is_some()))?;
+        if let Some(primary) = input {
+            job.images.push(primary.to_owned());
+            if model.reference() {
+                job.images.extend_from_slice(refs);
+            }
+            if !model.video() {
+                job.region = region;
+            }
+            job.system.push_str("\nThe supplied images are the visual references, in order. Ground your caption in what is actually visible and prioritize the user's requested change; don't invent unrequested differences.");
+            if job.region.is_some() {
+                job.system.push_str(" The last image is a close-up of the selected area in the first image, not another reference: apply the requested edit there.");
+            }
+        }
+        job.validate_images()?;
+        Ok(job)
     }
     pub fn find(&self, query: &str) -> Result<&Model> {
         ensure!(
@@ -1122,6 +1146,12 @@ impl UpscaleJob {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TextJob {
+    /// Local image pixels are read by the worker, never by a remote service.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<PathBuf>,
+    /// Optional normalized GUI selection in the primary image (x, y, width, height).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<[f32; 4]>,
     pub llm_path: PathBuf,
     pub tokenizer: PathBuf,
     pub vram: f64,
@@ -1134,6 +1164,24 @@ pub struct TextJob {
     pub min_p: f32,
     pub repetition_penalty: f32,
     pub seed: i64,
+}
+impl TextJob {
+    pub(crate) fn image_count(&self) -> usize {
+        self.images.len() + usize::from(self.region.is_some())
+    }
+    pub(crate) fn validate_images(&self) -> Result<()> {
+        ensure!(self.image_count() <= 16, "{}", tr!(
+            "프롬프트 확장에는 영역 확대를 포함해 최대 16개의 이미지를 사용할 수 있습니다",
+            "Enhance supports at most 16 images including the selection close-up"
+        ));
+        if let Some([x, y, w, h]) = self.region {
+            ensure!(!self.images.is_empty() && [x,y,w,h].iter().all(|n| n.is_finite()) &&
+                    x >= 0. && y >= 0. && w > 0. && h > 0. && x < 1. && y < 1. &&
+                    x + w <= 1.00001 && y + h <= 1.00001, "{}", tr!(
+                    "확장할 이미지의 선택 영역을 확인하세요", "Invalid Enhance image selection"));
+        }
+        Ok(())
+    }
 }
 impl Job {
     pub fn validate(&self) -> Result<()> {

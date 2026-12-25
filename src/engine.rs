@@ -9,6 +9,14 @@ use std::{
 };
 type Ptr = *mut c_void;
 type Str = *const c_char;
+/// sd_dgl_input_t from the pinned ABI. The union's largest member is
+/// {const void *data; size_t size}; a tensor input uses only its first slot.
+#[repr(C)]
+struct DglInput {
+    name: Str,
+    kind: i32,
+    value: [usize; 2],
+}
 #[repr(C)]
 struct Adapter {
     high: bool,
@@ -138,10 +146,10 @@ api! {
  sd_result_get_video(Ptr)->*const Video;
  sd_result_free(Ptr);
  sd_ctx_get_dgl_ctx(Ptr)->Ptr;
- sd_dgl_ctx_create_once()->Ptr;
+ sd_dgl_ctx_create()->Ptr;
  sd_dgl_ctx_free(Ptr);
  sd_dgl_ctx_set(Ptr,Str,Str)->bool;
- sd_dgl_run(Ptr,Str,Ptr,usize,*mut Ptr)->i32;
+ sd_dgl_run(Ptr,Str,*const DglInput,usize,*mut Ptr)->i32;
  sd_dgl_result_free(Ptr);
  sd_dgl_result_root(Ptr)->Ptr;
  sd_dgl_value_get_string(Ptr,*mut Str,*mut usize)->i32;
@@ -360,6 +368,8 @@ fn map_generation_weights(model: &Model, adapters: &[(PathBuf, f32, bool)]) -> b
 
 pub struct Engine {
     ctx: Option<Owned>,
+    // Drop before Api (DLL). Never keep the 9B encoder alongside diffusion/upscaling.
+    text_ctx: Option<((PathBuf, PathBuf, u64), Owned)>,
     key: String,
     api: Api,
     cancel: Arc<Cancel>,
@@ -376,6 +386,7 @@ impl Engine {
         });
         Ok(Self {
             ctx: None,
+            text_ctx: None,
             key: String::new(),
             api,
             cancel,
@@ -391,6 +402,7 @@ impl Engine {
     }
     pub fn run(&mut self, j: &Job) -> Result<serde_json::Value> {
         j.validate()?;
+        self.text_ctx = None;
         fs::create_dir_all(j.output.parent().unwrap())?;
         let inputs = media::Inputs::new(j)?;
         let s = &j.settings;
@@ -592,6 +604,7 @@ impl Engine {
     /// Upscales one image with an upscaler model chosen from the catalog.
     pub fn upscale(&mut self, j: &UpscaleJob) -> Result<serde_json::Value> {
         j.validate()?;
+        self.text_ctx = None;
         fs::create_dir_all(j.output.parent().unwrap())?;
         let image = media::load_image(&j.input)?.to_rgb8();
         let (pixels, scale) = self.upscale_image(&j.upscale, image, j.vram)?;
@@ -841,11 +854,15 @@ impl Engine {
         Ok(false)
     }
 
-    pub fn generate_text(&mut self, j: &TextJob) -> Result<String> {
-        // Free cached image weights before loading the standalone MOSS encoder.
+    fn enhance_context(&mut self, j: &TextJob) -> Result<Ptr> {
+        let key = (j.llm_path.clone(), j.tokenizer.clone(), j.vram.to_bits());
+        if let Some((previous, ctx)) = &self.text_ctx && *previous == key {
+            return Ok(ctx.0);
+        }
+        self.text_ctx = None;
         self.release();
         let a = &self.api;
-        let dgl = unsafe { (a.sd_dgl_ctx_create_once)() };
+        let dgl = unsafe { (a.sd_dgl_ctx_create)() };
         ensure!(
             !dgl.is_null(),
             "{}",
@@ -854,11 +871,18 @@ impl Engine {
                 "Could not create text encoder context"
             )
         );
-        let _ctx = Owned(dgl, a.sd_dgl_ctx_free);
+        let ctx = Owned(dgl, a.sd_dgl_ctx_free);
+        let mapped = if let Some(setting) = std::env::var_os("IW_MMAP") {
+            setting != "0"
+        } else {
+            fs::metadata(&j.llm_path).ok().zip(sysmon::available_host_memory())
+                .is_some_and(|(f, (physical, commit))| mapping_fits(f.len(), physical, commit))
+        };
         let vram = CString::new(j.vram.to_string())?;
         for (key, value) in [
             (c"auto_fit", c"true"),
             (c"max_vram", vram.as_c_str()),
+            (c"enable_mmap", if mapped { c"true" } else { c"false" }),
             (c"n_threads", c"8"),
         ] {
             ensure!(
@@ -871,10 +895,32 @@ impl Engine {
                 )
             );
         }
+        self.text_ctx = Some((key,ctx));
+        Ok(dgl)
+    }
+
+    pub fn generate_text(&mut self, j: &TextJob) -> Result<String> {
+        let pictures = media::enhance_pixels(j)?;
+        let dgl = self.enhance_context(j)?;
+        let a = &self.api;
+        let names = (0..pictures.len()).map(|i| CString::new(format!("image{i}")))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut tensors = Vec::with_capacity(names.len());
+        for image in pictures {
+            let shape = [3, image.width() as i64, image.height() as i64];
+            let handle = unsafe { (a.sd_tensor_create)(1, 3, shape.as_ptr(),
+                image.as_raw().as_ptr(), image.as_raw().len()) };
+            ensure!(!handle.is_null(), "{}", crate::tr!("확장용 이미지 텐서 생성 실패", "Cannot create Enhance image tensor"));
+            tensors.push(Owned(handle, a.sd_tensor_free));
+        }
+        let inputs: Vec<DglInput> = names.iter().zip(&tensors).map(|(name,tensor)| DglInput {
+            name: name.as_ptr(), kind: 0, value: [tensor.0 as usize, 0],
+        }).collect();
         let source = CString::new(text_gen_script(j))?;
         let mut result = null_mut();
         *self.cancel.dgl.lock().unwrap_or_else(|e| e.into_inner()) = Some(dgl as usize);
-        let status = unsafe { (a.sd_dgl_run)(dgl, source.as_ptr(), null_mut(), 0, &mut result) };
+        let status = unsafe { (a.sd_dgl_run)(dgl, source.as_ptr(),
+            if inputs.is_empty() { std::ptr::null() } else { inputs.as_ptr() }, inputs.len(), &mut result) };
         *self.cancel.dgl.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if status != 0 {
             let error = unsafe { (a.sd_dgl_error)() };
@@ -885,6 +931,7 @@ impl Engine {
                     .to_string_lossy()
                     .into_owned()
             };
+            self.text_ctx = None;
             bail!(
                 "{}",
                 crate::tr!(
@@ -947,8 +994,10 @@ fn text_gen_script(j: &TextJob) -> String {
     } else {
         j.seed
     };
+    let args = (0..j.image_count()).map(|i| format!("image{i}")).collect::<Vec<_>>().join(", ");
+    let pictures = if args.is_empty() { String::new() } else { format!(", images = [{args}]") };
     format!(
-        "fn main() {{\n    encoder = load_text_encoder({loader})\n    return generate_text(encoder = encoder, prompt = {}, system = {}, max_length = {}, temperature = {}, top_k = {}, top_p = {}, min_p = {}, repetition_penalty = {}, seed = {})\n}}\n",
+        "fn main({args}) {{\n    encoder = load_text_encoder({loader})\n    return generate_text(encoder = encoder, prompt = {}, system = {}, max_length = {}, temperature = {}, top_k = {}, top_p = {}, min_p = {}, repetition_penalty = {}, seed = {}{pictures})\n}}\n",
         dgl_string(&j.prompt),
         dgl_string(&j.system),
         j.max_tokens,

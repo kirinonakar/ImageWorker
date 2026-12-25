@@ -1358,13 +1358,15 @@ impl Studio {
                 self.started = None;
                 let generate = std::mem::take(&mut self.enhance_generate);
                 match result {
+                    _ if self.cancel.load(Ordering::Relaxed) => {
+                        // Stop may race the last token/event: keep the original prompt and never dispatch.
+                        self.prompt_undo = None;
+                        self.status = t("취소됨", "Cancelled").into();
+                    }
                     Ok(text) if !text.trim().is_empty() => {
                         let text = text.trim().to_string();
                         self.prompt.update(cx, |field, cx| field.set_text(text, cx));
-                        if generate && self.cancel.load(Ordering::Relaxed) {
-                            // 확장 중에 누른 Stop은 이어질 생성도 시작하지 않는다.
-                            self.status = t("취소됨", "Cancelled").into();
-                        } else if generate {
+                        if generate {
                             if let Err(e) = self.start(cx) {
                                 self.fail(e)
                             }
@@ -1881,13 +1883,12 @@ impl Studio {
             t("프롬프트를 입력하세요", "Enter a prompt")
         );
         let s = self.read(cx)?;
-        let mode = self
-            .cat
-            .models
-            .get(self.current)
-            .context(t("모델을 선택하세요", "Select a model"))?
-            .enhance_mode(self.input.is_some());
-        let job = self.cat.enhance_job(&prompt, s.vram, mode)?;
+        let model = self.cat.models.get(self.current)
+            .context(t("모델을 선택하세요", "Select a model"))?;
+        let job = self.cat.enhance_with_input(
+            &prompt, s.vram, model, self.input.as_deref(), &self.refs,
+            self.region.filter(|_| self.mask.is_none()),
+        )?;
         self.prompt_undo = Some(prompt);
         self.enhance_generate = generate;
         self.loading = job

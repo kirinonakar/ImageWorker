@@ -9,7 +9,7 @@ function Invoke-GitQuiet([string[]]$Arguments) {
     return $LASTEXITCODE
 }
 if (Test-Path $sd) {
-    if ((Invoke-GitQuiet @('-C', $sd, 'rev-parse', 'HEAD')) -or !(Test-Path "$sd/.git")) { Remove-Item $sd -Recurse -Force }
+    if ((Invoke-GitQuiet @('-C', $sd, 'rev-parse', 'HEAD')) -or !(Test-Path "$sd/.git")) { throw "Unexpected native/sd directory; not overwriting it." }
 }
 if (!(Test-Path "$sd/.git")) {
     git clone --no-checkout --filter=blob:none https://github.com/leejet/stable-diffusion.cpp $sd
@@ -18,11 +18,30 @@ if (!(Test-Path "$sd/.git")) {
     if ($LASTEXITCODE) { throw "Failed to select the supported C ABI" }
 }
 if ((git -C $sd rev-parse HEAD) -ne $commit) {throw "Please use stable-diffusion.cpp $commit"}
+# prompt-enhance.patch extends the original text-generation patch. On an
+# already upgraded checkout, validate its underlay in a disposable Git index,
+# never by reversing a patch in the user's native source or staging area.
+function Test-EnhanceUnderlay($base, $overlay) {
+    if ((Invoke-GitQuiet @('-C',$sd,'apply','--reverse','--check',$overlay)) -ne 0) { return $false }
+    $previous=$env:GIT_INDEX_FILE
+    $tmp=Join-Path ([IO.Path]::GetTempPath()) ("iw-enhance-index-" + [Guid]::NewGuid())
+    try {
+        $env:GIT_INDEX_FILE=$tmp
+        if (Invoke-GitQuiet @('-C',$sd,'read-tree','HEAD')) { return $false }
+        if (Invoke-GitQuiet @('-C',$sd,'add','-u','--','src/conditioning','src/dgl','src/model/te')) { return $false }
+        if (Invoke-GitQuiet @('-C',$sd,'apply','--cached','--reverse',$overlay)) { return $false }
+        return ((Invoke-GitQuiet @('-C',$sd,'apply','--cached','--reverse','--check',$base)) -eq 0)
+    } finally {
+        $env:GIT_INDEX_FILE=$previous
+        if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp }
+    }
+}
 $patched=$false
-foreach ($name in 'stable-diffusion.patch','kandinsky.patch','hires-cfg.patch','video-offload.patch','sage-attention.patch') {
+foreach ($name in 'stable-diffusion.patch','kandinsky.patch','hires-cfg.patch','video-offload.patch','sage-attention.patch','prompt-enhance.patch') {
     $patch=Join-Path $PSScriptRoot $name
     if (!(Test-Path $patch)) { throw "Missing $name" }
     if ((Invoke-GitQuiet @('-C', $sd, 'apply', '--reverse', '--check', $patch)) -ne 0) {
+        if ($name -eq 'stable-diffusion.patch' -and (Test-EnhanceUnderlay $patch (Join-Path $PSScriptRoot 'prompt-enhance.patch'))) { continue }
         git -C $sd apply $patch
         if ($LASTEXITCODE) { throw "Failed to apply $name" }
         $patched=$true

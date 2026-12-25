@@ -1,5 +1,52 @@
 use super::*;
 use gpui_renderer_wgpu::WgpuHeadlessRenderer;
+/// Run from a disposable directory containing this test exe + the shipping
+/// iw.exe/DLL/tokenizer and settings.json pointing at existing local weights.
+/// Never open user images or write to the actual app's settings/history.
+#[core::prelude::v1::test]
+#[ignore = "requires local Qwen3.5-9B weights, shipping iw.exe and an idle CUDA GPU"]
+fn live_enhance_selected_pixels() -> Result<()> {
+    let mut app = HeadlessAppContext::with_platform(
+        gpui_platform::current_platform(true).text_system(),
+        Arc::new(()),
+        || Ok(Some(Box::new(WgpuHeadlessRenderer::new()?))),
+    );
+    let handle = app.open_window(size(px(1240.), px(850.)), |_, cx| cx.new(Studio::new))?;
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        app.run_until_parked();
+        if handle.update(&mut app, |s, _, _| !s.cat.models.is_empty())? { break }
+        ensure!(Instant::now() < deadline, "Model catalog not loaded");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let tmp = tempfile::tempdir()?;
+    let image = tmp.path().join("input.png");
+    for (rgb, expected) in [([255,0,0], "red"), ([0,0,255], "blue")] {
+        image::RgbImage::from_pixel(256,256,image::Rgb(rgb)).save(&image)?;
+        handle.update(&mut app, |s, _, cx| -> Result<()> {
+            s.current = s.cat.models.iter().position(|m| !m.video()).unwrap();
+            s.input(Some(image.clone()), cx);
+            s.prompt.update(cx, |f, cx| f.set_text("Add a small white star in the center. Specify the existing background color and keep it unchanged.",cx));
+            s.enhance_now(cx, false)
+        })??;
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            app.run_until_parked();
+            let (busy,error,status,result) = handle.update(&mut app, |s, _, cx| {
+                (s.busy,s.error,s.status.clone(),s.prompt.read(cx).text())
+            })?;
+            if !busy {
+                ensure!(!error && result.to_lowercase().contains(expected), "Enhance now: {status}: {result}");
+                println!("GUI {expected}: {result}");
+                break
+            }
+            ensure!(Instant::now() < deadline, "Enhance timed out: {status}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    Ok(())
+}
+
 #[core::prelude::v1::test]
 fn layout() -> Result<()> {
     let mut test = HeadlessAppContext::with_platform(
@@ -85,7 +132,37 @@ fn layout() -> Result<()> {
         }];
         s.current = 0;
         s.cfg.output = temp.path().into();
-        Ok(s.jobs(cx)?.remove(0))
+        let generation = s.jobs(cx)?.remove(0);
+
+        // Actual Enhance now and pre-Generate dispatch, using the selection
+        // produced by the mouse drag above. No model/GPU needed for this test.
+        std::fs::create_dir_all(temp.path().join("text_encoders"))?;
+        std::fs::create_dir_all(temp.path().join("tokenizers"))?;
+        std::fs::write(temp.path().join("text_encoders/qwen3.5_9b_int8_convrot.safetensors"), [])?;
+        std::fs::write(temp.path().join("tokenizers/tokenizer_qwen3.5.json"), [])?;
+        let models = std::mem::take(&mut s.cat.models);
+        s.cat = Catalog::scan(temp.path())?;
+        s.cat.models = models;
+        let original = s.prompt.read(cx).text();
+        let (commands, rx) = mpsc::channel();
+        s.commands = commands;
+        for generate in [false, true] {
+            if generate {
+                s.enhance = true;
+                s.run(cx)?;
+            } else {
+                s.enhance_now(cx, false)?;
+            }
+            let Command::Enhance(text) = rx.try_recv()? else { anyhow::bail!("no Enhance dispatch") };
+            assert_eq!(text.images, vec![s.input.clone().unwrap()]);
+            assert_eq!(text.region, Some([0.25, 0.25, 0.5, 0.5]));
+            assert!(text.system.starts_with(EnhanceMode::Edit.system_prompt()));
+            s.cancel.store(true, Ordering::Relaxed);
+            s.event(Event::Enhanced(Ok("Late caption".into())), cx);
+            assert_eq!(s.prompt.read(cx).text(), original);
+            assert!(!s.busy && rx.try_recv().is_err());
+        }
+        Ok(generation)
     })??;
     let (w, h) = (job.settings.width, job.settings.height);
     assert_eq!(job.region, Some([w / 4, h / 4, w / 2, h / 2]));

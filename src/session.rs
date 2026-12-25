@@ -55,6 +55,7 @@ pub fn worker() -> Result<()> {
             let outcome = engine.generate_text(&job);
             let stopped = cancel.swap(false, Ordering::SeqCst);
             let result = match outcome {
+                Ok(_) if stopped => json!({"error":"Cancelled", "cancelled":true}),
                 Ok(text) => json!({"text": text, "seconds": start.elapsed().as_secs_f64()}),
                 Err(e) if stopped => json!({"error": format!("{e:#}"), "cancelled": true}),
                 Err(e) => json!({"error": format!("{e:#}")}),
