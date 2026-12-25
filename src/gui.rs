@@ -26,6 +26,8 @@ const TEXT: u32 = 0xe9eef7;
 const SOFT: u32 = 0x9eacbf;
 const ACCENT: u32 = 0x4da3ff;
 const GREEN: u32 = 0x2eb872;
+const STOP_RED: u32 = 0xab303e;
+const STOP_HOVER: u32 = 0xbc3544;
 const FONT: &str = "Malgun Gothic";
 const ICON_FONT: &str = "Segoe UI Symbol";
 type Field = Entity<BlockEditor>;
@@ -80,6 +82,22 @@ fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyVi
     move |_, cx| cx.new(|_| Tip(text.clone())).into()
 }
 fn button_style(id: impl Into<ElementId>, active: bool) -> Stateful<Div> {
+    button_colors(
+        id,
+        if active { ACCENT } else { 0x293240 },
+        if active { 0x0b1c30 } else { TEXT },
+        if active { 0x86c1ff } else { 0x3b475a },
+    )
+}
+fn stop_button(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Stateful<Div> {
+    button_colors(id, STOP_RED, TEXT, STOP_HOVER).child(text.into())
+}
+fn button_colors(
+    id: impl Into<ElementId>,
+    background: u32,
+    foreground: u32,
+    hover: u32,
+) -> Stateful<Div> {
     row()
         .id(id)
         .justify_center()
@@ -89,9 +107,9 @@ fn button_style(id: impl Into<ElementId>, active: bool) -> Stateful<Div> {
         .h(px(34.))
         .flex_none()
         .text_size(px(13.))
-        .bg(rgb(if active { ACCENT } else { 0x293240 }))
-        .text_color(rgb(if active { 0x0b1c30 } else { TEXT }))
-        .hover(move |s| s.bg(rgb(if active { 0x86c1ff } else { 0x3b475a })))
+        .bg(rgb(background))
+        .text_color(rgb(foreground))
+        .hover(move |s| s.bg(rgb(hover)))
 }
 /// 한 그룹으로 묶어 표시하는 분할 버튼의 조각. 바깥 그룹이 테두리와 모서리를 맡는다.
 fn segment(id: impl Into<ElementId>, text: impl Into<SharedString>, active: bool) -> Stateful<Div> {
@@ -5478,7 +5496,7 @@ impl Render for Studio {
                                     .flex_1()
                                     .gap(px(6.))
                                     .child(
-                                        button("generate", t("중지", "Stop"), false)
+                                        stop_button("generate", t("중지", "Stop"))
                                             .flex_1()
                                             .h_full()
                                             .px(px(2.))
@@ -5490,7 +5508,7 @@ impl Render for Studio {
                                             })),
                                     )
                                     .child(
-                                        button("stop-all", t("전체 중지", "Stop all"), false)
+                                        stop_button("stop-all", t("전체 중지", "Stop all"))
                                             .flex_1()
                                             .h_full()
                                             .px(px(2.))

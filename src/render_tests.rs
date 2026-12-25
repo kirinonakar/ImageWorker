@@ -2,6 +2,59 @@ use super::*;
 use gpui_renderer_wgpu::WgpuHeadlessRenderer;
 
 #[core::prelude::v1::test]
+fn stop_button_colors() -> Result<()> {
+    let mut app = HeadlessAppContext::new(gpui_platform::current_platform(true).text_system());
+    let handle = app.open_window(size(px(1240.), px(850.)), |_, cx| cx.new(|cx| {
+        let s = Studio::new(cx);
+        s.events.close();
+        s
+    }))?;
+    app.run_until_parked();
+    let paint = |app: &mut HeadlessAppContext| app.update_window(handle.into(), |_, w, cx| {
+        w.draw(cx).clear(cx);
+        let color = |value| {
+            let mut bounds: Vec<_> = w.painted_quads().into_iter()
+                .filter(|q| q.background == solid_background(rgb(value)))
+                .map(|q| q.bounds)
+                .collect();
+            bounds.sort_by(|a,b| a.origin.x.0.total_cmp(&b.origin.x.0));
+            bounds.dedup();
+            bounds
+        };
+        (color(STOP_RED), color(STOP_HOVER), w.scale_factor())
+    });
+    let (normal, hover, _) = paint(&mut app)?;
+    assert!(normal.is_empty() && hover.is_empty(), "idle Generate is not red");
+    handle.update(&mut app, |s, _, cx| {
+        s.busy = true;
+        cx.notify()
+    })?;
+    let (normal, hover, scale) = paint(&mut app)?;
+    assert_eq!(normal.len(), 2, "Stop and Stop all must both be red");
+    assert!(hover.is_empty());
+    assert_eq!(normal[0].size.height, normal[1].size.height);
+    assert_eq!(normal[0].origin.y, normal[1].origin.y);
+    let center = normal[0].center();
+    let position = point(px(center.x.0 / scale), px(center.y.0 / scale));
+    app.update_window(handle.into(), |_, w, cx| {
+        w.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position, ..Default::default() }), cx);
+    })?;
+    let (normal, hover, _) = paint(&mut app)?;
+    assert_eq!(normal.len(), 1);
+    assert_eq!(hover.len(), 1, "hover stays in the red palette");
+    app.update_window(handle.into(), |_, w, cx| {
+        for event in [
+            PlatformInput::MouseDown(MouseDownEvent { position, button: MouseButton::Left, click_count: 1, ..Default::default() }),
+            PlatformInput::MouseUp(MouseUpEvent { position, button: MouseButton::Left, click_count: 1, ..Default::default() }),
+        ] {
+            w.dispatch_event(event, cx);
+        }
+    })?;
+    assert!(handle.update(&mut app, |s, _, _| s.cancel.load(Ordering::Relaxed))?);
+    Ok(())
+}
+
+#[core::prelude::v1::test]
 fn header_button_heights() -> Result<()> {
     let mut app = HeadlessAppContext::new(gpui_platform::current_platform(true).text_system());
     let handle = app.open_window(size(px(1240.), px(850.)), |_, cx| cx.new(|cx| {
