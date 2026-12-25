@@ -350,13 +350,13 @@ impl Engine {
                 (a.sd_img_gen_opt_create)()
             }
         })?;
-        let prompt = media::edit_prompt(j);
+        let prompt = media::edit_prompt(j, &inputs);
         opts.set("prompt", prompt.as_ref())?;
         opts.set("negative_prompt", j.negative.as_str())?;
         opts.set("seed", s.seed)?;
         // 레퍼런스(에디트) 모델은 출력 크기를 설정값으로 정하고
-        // 레퍼런스 이미지 해상도와 분리한다.
-        let (width, height) = if j.model.reference() {
+        // 레퍼런스 이미지 해상도와 분리한다. 크롭 편집은 크롭 크기로 그린다.
+        let (width, height) = if j.model.reference() && !inputs.cropped() {
             (s.width, s.height)
         } else {
             inputs

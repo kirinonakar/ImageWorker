@@ -104,11 +104,10 @@ impl Inputs {
         };
         let input = j.input.as_deref().map(load_image).transpose()?;
         // 선택 영역 편집은 결과를 원본 해상도에 합성하므로 원본 픽셀을 따로 보관한다.
-        let original = input
+        let source = input
             .as_ref()
             .filter(|_| editing)
-            .map(|image| image.to_rgb8())
-            .filter(|image| image.dimensions() != (w, h));
+            .map(|image| image.to_rgb8());
         let rgb = input.map(fit);
         let refs = j
             .refs
@@ -128,20 +127,22 @@ impl Inputs {
                 crate::tr!("영역 범위를 확인하세요", "Check the region bounds")
             );
             if j.model.crop_edit() && (a, b) != (w, h) {
-                let mut detail = Self::sdxl_detail(
-                    rgb.context(crate::tr!(
-                        "영역 편집에는 원본 이미지가 필요합니다",
-                        "Region editing requires a source image"
-                    ))?,
-                    [x, y, a, b],
-                );
-                detail.original = original;
+                let canvas = rgb.context(crate::tr!(
+                    "영역 편집에는 원본 이미지가 필요합니다",
+                    "Region editing requires a source image"
+                ))?;
+                // 레퍼런스 모델은 캔버스가 출력 크기와 다르므로 영역을 비율에 맞춰 옮긴다.
+                let canvas_size = canvas.dimensions();
+                let region = scale_region([x, y, a, b], (w, h), canvas_size);
+                let mut detail = Self::sdxl_detail(canvas, region);
+                detail.original = source.filter(|image| image.dimensions() != canvas_size);
                 return Ok(detail);
             }
             Some(region_mask(w, h, [x, y, a, b]))
         } else {
             None
         };
+        let original = source.filter(|image| image.dimensions() != (w, h));
         if let Some(m) = &mask {
             ensure!(
                 m.iter().any(|v| *v != 0),
@@ -157,6 +158,28 @@ impl Inputs {
             detail: None,
             original,
         })
+    }
+
+    /// 선택 영역을 크롭해 확대한 뒤 생성하는지.
+    pub(crate) fn cropped(&self) -> bool {
+        self.detail.is_some()
+    }
+
+    /// 프롬프트에 알려 줄 작업 이미지 크기와 편집 영역.
+    /// 크롭 편집은 확대한 크롭 안에서 선택 영역이 차지하는 위치를 돌려준다.
+    pub(crate) fn prompt_area(&self, width: u32, height: u32) -> Option<([u32; 4], u32, u32)> {
+        let region = self.region?;
+        let Some(detail) = &self.detail else {
+            return Some((region, width, height));
+        };
+        let (sw, sh) = self.rgb.as_ref()?.dimensions();
+        let [left, top, cw, ch] = detail.crop;
+        let [x, y, w, h] = region;
+        let x0 = (x - left) * sw / cw;
+        let y0 = (y - top) * sh / ch;
+        let x1 = ((x - left + w) * sw).div_ceil(cw);
+        let y1 = ((y - top + h) * sh).div_ceil(ch);
+        Some(([x0, y0, x1 - x0, y1 - y0], sw, sh))
     }
 
     fn sdxl_detail(canvas: RgbImage, region: [u32; 4]) -> Self {
@@ -253,6 +276,23 @@ impl Inputs {
     }
 }
 
+/// 영역을 다른 해상도의 같은 비율 위치로 옮긴다. 가장자리는 캔버스 안으로 자른다.
+fn scale_region([x, y, w, h]: [u32; 4], from: (u32, u32), to: (u32, u32)) -> [u32; 4] {
+    if from == to {
+        return [x, y, w, h];
+    }
+    let map = |v: u32, from: u32, to: u32| -> u32 {
+        ((u64::from(v) * u64::from(to) + u64::from(from) / 2) / u64::from(from)) as u32
+    };
+    let (fw, fh) = from;
+    let (tw, th) = to;
+    let left = map(x, fw, tw).min(tw - 1);
+    let top = map(y, fh, th).min(th - 1);
+    let right = map(x + w, fw, tw).clamp(left + 1, tw);
+    let bottom = map(y + h, fh, th).clamp(top + 1, th);
+    [left, top, right - left, bottom - top]
+}
+
 /// 선택 영역 편집 결과를 원본 해상도에 합성한다. 영역 밖은 원본 픽셀을 그대로 쓴다.
 /// 스냅된 캔버스에서 합성한 결과를 비율에 맞춰 다시 매핑하므로 원본 크기가 유지된다.
 fn restore_native(
@@ -268,16 +308,8 @@ fn restore_native(
     } else {
         image::imageops::resize(edited, nw, nh, FilterType::Lanczos3)
     };
-    let map = |v: u32, from: u32, to: u32| -> u32 {
-        ((u64::from(v) * u64::from(to) + u64::from(from) / 2) / u64::from(from)) as u32
-    };
-    let [x, y, w, h] = region;
-    let left = map(x, ew, nw).min(nw - 1);
-    let top = map(y, eh, nh).min(nh - 1);
-    let right = map(x + w, ew, nw).clamp(left + 1, nw);
-    let bottom = map(y + h, eh, nh).clamp(top + 1, nh);
-    let rect = [left, top, right - left, bottom - top];
-    if detail && w.min(h) <= 8 {
+    let rect = scale_region(region, (ew, eh), (nw, nh));
+    if detail && region[2].min(region[3]) <= 8 {
         let mut result = original.clone();
         let patch = image::imageops::crop_imm(&out, rect[0], rect[1], rect[2], rect[3]);
         image::imageops::replace(&mut result, &*patch, rect[0].into(), rect[1].into());
@@ -346,17 +378,20 @@ fn region_mask(width: u32, height: u32, [x, y, w, h]: [u32; 4]) -> GrayImage {
     }
     mask
 }
-pub(crate) fn edit_prompt(j: &Job) -> std::borrow::Cow<'_, str> {
+pub(crate) fn edit_prompt<'a>(j: &'a Job, inputs: &Inputs) -> std::borrow::Cow<'a, str> {
     let (w, h) = (j.settings.width, j.settings.height);
-    let Some([x, y, a, b]) = j.region else {
+    if !j.model.reference() {
+        return (&j.prompt).into();
+    }
+    let Some(([x, y, a, b], width, height)) = inputs.prompt_area(w, h) else {
         return (&j.prompt).into();
     };
-    if !j.model.reference() || (a, b) == (w, h) {
+    if (a, b) == (width, height) {
         return (&j.prompt).into();
     }
     let percent = |v: u32, total: u32| 100.0 * v as f32 / total as f32;
     format!("{}\nEdit only the area from {:.1}% to {:.1}% across from the left and {:.1}% to {:.1}% down from the top. Keep the framing and surroundings unchanged. Match the surrounding lighting, perspective and texture. Continue edges naturally.",
-        j.prompt, percent(x,w), percent(x+a,w), percent(y,h), percent(y+b,h)).into()
+        j.prompt, percent(x,width), percent(x+a,width), percent(y,height), percent(y+b,height)).into()
 }
 
 // Estimate local colour drift from unchanged pixels immediately outside each side.
@@ -1309,6 +1344,59 @@ mod region_tests {
         assert_eq!(out.dimensions(), (300, 200));
         assert_eq!(out[(10, 10)], src[(10, 10)]);
         assert!(out[(140, 94)][0] > 150);
+        Ok(())
+    }
+
+    #[test]
+    fn non_reference_region_edits_crop_like_sdxl() -> Result<()> {
+        for (family, id) in [
+            (Family::MossImage, "moss_image"),
+            (Family::ZImageTurbo, "z_image_turbo"),
+            (Family::Krea2, "krea2_turbo"),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("source.png");
+            let src = RgbImage::from_fn(300, 200, |x, y| Rgb([x as u8, y as u8, 9]));
+            src.save(&path)?;
+            let model = Model {
+                id: id.into(),
+                family,
+                files: Default::default(),
+                missing: vec![],
+                preset_lora: None,
+            };
+            assert!(!model.reference());
+            assert!(model.crop_edit());
+            let mut settings = model.defaults();
+            settings.width = 320;
+            settings.height = 224;
+            let job = Job {
+                model,
+                settings,
+                prompt: "edit".into(),
+                negative: String::new(),
+                input: Some(path),
+                refs: vec![],
+                mask: None,
+                region: Some([110, 70, 60, 48]),
+                output: dir.path().join("out.png"),
+                adapters: vec![],
+                upscale: None,
+            };
+            job.validate()?;
+            let inputs = Inputs::new(&job)?;
+            assert!(inputs.cropped());
+            let (w, h) = inputs.mask.as_ref().unwrap().dimensions();
+            assert_eq!(inputs.rgb.as_ref().unwrap().dimensions(), (w, h));
+            assert!(w > 320 && h > 224 && w % 64 == 0 && h % 64 == 0);
+            let out = flatten_image(&inputs, RgbImage::from_pixel(w, h, Rgb([190; 3])).into())?
+                .to_rgb8();
+            assert_eq!(out.dimensions(), (300, 200));
+            assert_eq!(out[(10, 10)], src[(10, 10)]);
+            assert!(out[(140, 94)][0] > 150);
+            // 비레퍼런스 모델은 마스크로 영역을 알리므로 프롬프트에 위치 안내를 붙이지 않는다.
+            assert!(!edit_prompt(&job, &inputs).contains("Edit only the area"));
+        }
         Ok(())
     }
 }

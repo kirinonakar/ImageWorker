@@ -5260,6 +5260,9 @@ impl Render for Studio {
                 "{} · Redraw selection using surrounding context",
                 match m.family {
                     Family::Anima => "Anima",
+                    Family::MossImage => "MOSS",
+                    Family::ZImageTurbo => "Z-Image",
+                    Family::Krea2 => "Krea 2",
                     _ => "SDXL",
                 }
             )

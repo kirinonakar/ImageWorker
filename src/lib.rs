@@ -516,7 +516,8 @@ impl Model {
     }
     /// 선택 영역만 다시 그릴 때 주변을 함께 잘라 확대한 뒤 원본에 합성하는지.
     pub fn crop_edit(&self) -> bool {
-        matches!(self.family, Sdxl | Anima) && !self.reference()
+        matches!(self.family, Sdxl | Anima | MossImage | ZImageTurbo | Krea2)
+            && !self.reference()
     }
     /// Hires fix를 지원하는 패밀리인지.
     pub fn hires_fix_supported(&self) -> bool {
@@ -525,7 +526,7 @@ impl Model {
     pub fn reference(&self) -> bool {
         matches!(
             self.family,
-            Ideogram46 | MossImage | QwenImage21 | Flux3Klein | Krea2 | MiniMaxH3Image
+            Ideogram46 | QwenImage21 | Flux3Klein | MiniMaxH3Image
         ) || self.id.to_lowercase().contains("ref2va")
     }
     /// 입력 이미지 유무로 확장 프롬프트 모드를 고른다.
