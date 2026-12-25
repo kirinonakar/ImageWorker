@@ -84,6 +84,169 @@ fn header_button_heights() -> Result<()> {
 }
 
 #[core::prelude::v1::test]
+fn source_brush_click_drag_and_job_pixels() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let source = tmp.path().join("source.png");
+    let other = tmp.path().join("other.png");
+    let base = image::Rgba([190, 120, 58, 255]);
+    let mut pixels = image::RgbaImage::from_pixel(100, 100, base);
+    pixels.put_pixel(0, 0, image::Rgba([9, 8, 7, 0]));
+    pixels.save(&source)?;
+    image::RgbImage::from_pixel(100, 100, image::Rgb([20, 60, 200])).save(&other)?;
+    let before = std::fs::read(&source)?;
+    for entry in ["text_encoders/qwen3.5_9b_int8-test.gguf", "tokenizers/tokenizer_qwen3.5.json"] {
+        let path = tmp.path().join(entry);
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        std::fs::write(path, [])?;
+    }
+    let (tx, rx) = mpsc::channel();
+    let mut app = HeadlessAppContext::new(gpui_platform::current_platform(true).text_system());
+    let handle = app.open_window(size(px(1420.), px(900.)), |_, cx| cx.new(|cx| {
+        let mut s = Studio::new(cx);
+        s.events.close();
+        s.commands = tx; // Capture exactly what the UI sends; never run a model.
+        s
+    }))?;
+    app.run_until_parked();
+    handle.update(&mut app, |s, _, cx| -> Result<()> {
+        s.cat = Catalog::scan(tmp.path())?;
+        s.cat.models = vec![Model {
+            id: "fixture".into(), family: Family::QwenImage21,
+            files: Default::default(), missing: vec![], preset_lora: None,
+        }];
+        s.cfg.output = tmp.path().join("out");
+        s.prompt.update(cx, |p, cx| p.set_text("edit", cx));
+        s.set_image(source.clone(), false, cx)?;
+        assert!(s.source && s.result.is_none());
+        assert_eq!(s.brush_opacity, 1.);
+        assert_eq!(s.effective_input()?.as_ref(), Some(&source));
+        cx.notify();
+        Ok(())
+    })??;
+    app.run_until_parked();
+    // Click the real Brush control immediately to the right of the selected Source tab.
+    let brush_button = app.update_window(handle.into(), |_, w, cx| {
+        w.draw(cx).clear(cx);
+        let scale = w.scale_factor();
+        let quads = w.painted_quads();
+        let tab = quads.iter().find(|q| q.background == solid_background(rgb(ACCENT))
+            && q.bounds.size.height.0 == 32. * scale).expect("Source tab").bounds;
+        let right = tab.origin.x.0 + tab.size.width.0;
+        let b = quads.iter().filter(|q| q.background == solid_background(rgb(0x293240))
+            && (q.bounds.center().y.0 - tab.center().y.0).abs() < scale
+            && q.bounds.origin.x.0 >= right).min_by(|a,b| a.bounds.origin.x.0.total_cmp(&b.bounds.origin.x.0))
+            .expect("Brush button").bounds.center();
+        point(px(b.x.0 / scale), px(b.y.0 / scale))
+    })?;
+    let gesture = |app: &mut HeadlessAppContext, from, to| -> Result<()> {
+        app.run_until_parked();
+        app.update_window(handle.into(), |_, w, cx| {
+            w.draw(cx).clear(cx);
+            for e in [
+                PlatformInput::MouseMove(MouseMoveEvent { position: from, ..Default::default() }),
+                PlatformInput::MouseDown(MouseDownEvent { position: from, button: MouseButton::Left, click_count: 1, ..Default::default() }),
+                PlatformInput::MouseMove(MouseMoveEvent { position: to, pressed_button: Some(MouseButton::Left), ..Default::default() }),
+                PlatformInput::MouseUp(MouseUpEvent { position: to, button: MouseButton::Left, click_count: 1, ..Default::default() }),
+            ] { w.dispatch_event(e, cx); }
+        })?;
+        Ok(())
+    };
+    gesture(&mut app, brush_button, brush_button)?;
+    let (from, to) = handle.update(&mut app, |s, _, _| {
+        assert!(s.painting, "the UI button starts black paint before any result");
+        let b = s.bounds.get();
+        let p = |x, y| point(b.origin.x + b.size.width * x, b.origin.y + b.size.height * y);
+        (p(0.35, 0.65), p(0.65, 0.65))
+    })?;
+    gesture(&mut app, from, to)?;
+    let first = handle.update(&mut app, |s, _, cx| -> Result<PathBuf> {
+        assert!(s.region.is_none(), "brush drag must not start a crop");
+        let p = s.active_brush().unwrap();
+        assert_eq!(p.strokes.len(), 1);
+        let i = (65 * 100 + 50) * 4;
+        assert_eq!(&p.frame.as_bytes(0).unwrap()[i..i + 4], &[0, 0, 0, 255]);
+        let path = s.jobs(cx)?.remove(0).input.unwrap();
+        assert_ne!(path, source);
+        let painted = image::open(&path)?.into_rgba8();
+        assert_eq!(painted.get_pixel(50, 65).0, [0, 0, 0, 255]);
+        assert_eq!(painted.get_pixel(50, 20), &base);
+        assert_eq!(painted.get_pixel(0, 0).0, [9, 8, 7, 0]);
+        s.save_brush()?;
+        let saved = &s.history[0].0;
+        assert!(saved.starts_with(&s.cfg.output));
+        assert_eq!(image::open(saved)?.into_rgba8(), painted);
+        Ok(path)
+    })??;
+    gesture(&mut app, brush_button, brush_button)?;
+    gesture(&mut app, from, point(to.x, to.y + px(12.)))?;
+    handle.update(&mut app, |s, _, cx| -> Result<()> {
+        assert!(!s.painting);
+        assert_eq!(s.displayed_file()?, Some(first.clone()));
+        let crop = s.jobs(cx)?.remove(0);
+        assert!(crop.region.is_some(), "turning off the brush allows crop drags again");
+        assert_eq!(crop.input.as_ref(), Some(&first));
+        s.resize(cx)?;
+        let Command::Resize(resize) = rx.try_recv()? else { panic!("expected Resize"); };
+        assert_eq!(resize.input, first);
+        s.busy = false;
+        s.toggle_reference(other.clone(), cx);
+        assert!(s.showing_references());
+        let job = s.jobs(cx)?.remove(0);
+        assert_eq!(job.input.as_ref(), Some(&first));
+        assert_eq!(job.refs, vec![other.clone()]);
+        s.enhance_now(cx, false)?;
+        let Command::Enhance(text) = rx.try_recv()? else { panic!("expected Enhance"); };
+        assert_eq!(text.images, vec![first.clone(), other.clone()]);
+        s.busy = false;
+        s.toggle_brush()?;
+        assert!(!s.showing_references(), "only the main image receives paint");
+        let bounds = s.bounds.get();
+        let pos = point(bounds.origin.x + bounds.size.width * 0.5, bounds.origin.y + bounds.size.height * 0.2);
+        s.brush_opacity = 0.5;
+        s.brush_begin(pos);
+        s.brush_end();
+        let second = s.effective_input()?.unwrap();
+        assert_ne!(first, second);
+        assert_eq!(image::open(&second)?.into_rgba8().get_pixel(50, 20).0, [95, 60, 29, 255]);
+        assert_eq!(image::open(&first)?.into_rgba8().get_pixel(50, 20), &base, "queued jobs use immutable snapshots");
+        s.brush_undo();
+        s.brush_undo();
+        assert_eq!(s.effective_input()?.as_ref(), Some(&source));
+        // An earlier queued job and its restore source retain the submitted pixels.
+        assert_eq!(image::open(&first)?.into_rgba8().get_pixel(50, 65).0, [0, 0, 0, 255]);
+        s.result_input = Some(first.clone());
+        s.result = Some(other.clone());
+        s.switch_view(false);
+        s.toggle_brush()?;
+        let restore = s.active_brush_mut().unwrap();
+        restore.begin((50., 20.), 7., 1.);
+        restore.end();
+        let restored = restore.composite().into_rgb8();
+        assert_eq!(restored.get_pixel(50, 20).0, [190, 120, 58], "Result restores instead of painting black");
+        assert_eq!(restored.get_pixel(1, 1).0, [20, 60, 200]);
+        s.input(Some(other.clone()), cx);
+        assert!(s.source_paint.is_none() && !s.painting);
+        Ok(())
+    })??;
+    assert_eq!(std::fs::read(source)?, before, "brush, jobs and Save never overwrite the original");
+    Ok(())
+}
+
+#[core::prelude::v1::test]
+fn black_brush_opacity_and_transparency() {
+    let mut img = image::RgbaImage::from_pixel(30, 30, image::Rgba([200, 100, 80, 255]));
+    img.put_pixel(15, 15, image::Rgba([25, 50, 75, 0]));
+    let mut paint = BrushState::paint(img.clone());
+    paint.begin((15., 15.), 8., 0.5);
+    paint.end();
+    let out = paint.composite().into_rgba8();
+    assert_eq!(out.get_pixel(15, 15).0, [0, 0, 0, 128]);
+    assert_eq!(out.get_pixel(16, 15).0, [100, 50, 40, 255]);
+    assert!(paint.undo());
+    assert_eq!(paint.composite().into_rgba8(), img);
+}
+
+#[core::prelude::v1::test]
 fn history_thumbnail_reclick() -> Result<()> {
     let mut app = HeadlessAppContext::new(gpui_platform::current_platform(true).text_system());
     let handle = app.open_window(size(px(1240.), px(850.)), |_, cx| cx.new(|cx| {

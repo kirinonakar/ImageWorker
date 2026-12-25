@@ -799,28 +799,79 @@ fn render_preview(
     }
     Arc::new(RenderImage::new(vec![image::Frame::new(rgba)]))
 }
-/// 결과 위를 문질러 원본을 되살리는 브러시 상태.
+/// Solid black over a source image, or original pixels over an edited result.
+/// Keep RGBA for source paint: untouched transparent pixels must stay transparent.
+enum BrushImages {
+    Paint { base: image::RgbaImage, preview: image::RgbaImage },
+    Restore {
+        base: image::RgbImage,
+        original: image::RgbImage,
+        preview_base: image::RgbImage,
+        preview_original: image::RgbImage,
+        original_preview: Arc<RenderImage>,
+    },
+}
+impl BrushImages {
+    fn dimensions(&self) -> (u32, u32) {
+        match self {
+            Self::Paint { base, .. } => base.dimensions(),
+            Self::Restore { base, .. } => base.dimensions(),
+        }
+    }
+    fn frame(&self, mask: &[u8], coverage: &[u8], opacity: f32) -> Arc<RenderImage> {
+        let dims = self.dimensions();
+        match self {
+            Self::Paint { preview, .. } => {
+                let mut rgba = black_composite(preview, mask, coverage, opacity, dims);
+                for pixel in rgba.pixels_mut() { pixel.0.swap(0, 2); }
+                Arc::new(RenderImage::new(vec![image::Frame::new(rgba)]))
+            }
+            Self::Restore { preview_base, preview_original, .. } => {
+                render_preview(preview_base, preview_original, mask, coverage, opacity, dims.0, dims.1)
+            }
+        }
+    }
+}
+fn black_composite(
+    base: &image::RgbaImage, mask: &[u8], coverage: &[u8], opacity: f32, (w, h): (u32, u32),
+) -> image::RgbaImage {
+    let (pw, ph) = base.dimensions();
+    let mut out = base.clone();
+    // A preview may be smaller than the coverage map. Avoid per-pixel divides.
+    let sample = |i: u32, full, preview| {
+        ((u64::from(i) * 2 + 1) * u64::from(full) / (u64::from(preview) * 2)) as usize
+    };
+    let xs: Vec<_> = (0..pw).map(|x| sample(x, w, pw)).collect();
+    for (y, row) in out.rows_mut().enumerate() {
+        let offset = sample(y as u32, h, ph) * w as usize;
+        for (&x, pixel) in xs.iter().zip(row) {
+            let i = offset + x;
+            if mask[i] == 0 && (coverage[i] == 0 || opacity == 0.) { continue; }
+            let done = f32::from(mask[i]) / 255.;
+            let a = done + (1. - done) * f32::from(coverage[i]) / 255. * opacity;
+            let keep = (1. - a) * f32::from(pixel[3]) / 255.;
+            let alpha = a + keep;
+            for c in &mut pixel.0[..3] { *c = (f32::from(*c) * (keep / alpha)).round() as u8; }
+            pixel[3] = (alpha * 255.).round() as u8;
+        }
+    }
+    out
+}
 struct BrushState {
-    base: image::RgbImage,
-    original: image::RgbImage,
-    /// 미리보기용 축소본.
-    preview_base: image::RgbImage,
-    preview_original: image::RgbImage,
+    images: BrushImages,
     /// 누적 복원 정도(0~255).
     mask: Vec<u8>,
     /// 그리는 중인 획의 자국(0~255).
     coverage: Vec<u8>,
     frame: Arc<RenderImage>,
     /// 우측 패널에 보여 줄 복원 마스크 흑백 썸네일.
-    mask_preview: Arc<RenderImage>,
-    /// 마스크 패널에 반투명하게 겹쳐 보여 줄 원본 썸네일.
-    original_preview: Arc<RenderImage>,
+    mask_preview: Option<Arc<RenderImage>>,
     strokes: Vec<Stroke>,
     current: Option<Stroke>,
     shown: Instant,
 }
 impl BrushState {
-    fn new(base: image::RgbImage, original: image::RgbImage) -> Self {
+    fn restore(base: image::RgbImage, original: image::RgbImage) -> Self {
         let (w, h) = (base.width(), base.height());
         let (pw, ph) = preview_size(w, h);
         let (preview_base, preview_original) = if (pw, ph) == (w, h) {
@@ -832,28 +883,36 @@ impl BrushState {
             )
         };
         let original_preview = render_thumb(&original);
-        let len = (w * h) as usize;
+        Self::new(BrushImages::Restore { base, original, preview_base, preview_original, original_preview })
+    }
+    fn paint(base: image::RgbaImage) -> Self {
+        let (pw, ph) = preview_size(base.width(), base.height());
+        let preview = if (pw, ph) == base.dimensions() { base.clone() } else {
+            image::imageops::resize(&base, pw, ph, image::imageops::FilterType::Triangle)
+        };
+        Self::new(BrushImages::Paint { base, preview })
+    }
+    fn new(images: BrushImages) -> Self {
+        let (w, h) = images.dimensions();
+        let len = w as usize * h as usize;
         let mask = vec![0; len];
         let coverage = vec![0; len];
-        let frame = render_preview(&preview_base, &preview_original, &mask, &coverage, 0., w, h);
-        let mask_preview = render_mask(&mask, &coverage, 0., w, h);
+        let frame = images.frame(&mask, &coverage, 0.);
+        let mask_preview = matches!(images, BrushImages::Restore { .. }).then(|| render_mask(&mask, &coverage, 0., w, h));
         Self {
-            base,
-            original,
-            preview_base,
-            preview_original,
+            images,
             mask,
             coverage,
             frame,
             mask_preview,
-            original_preview,
             strokes: vec![],
             current: None,
             shown: Instant::now(),
         }
     }
     fn size(&self) -> (f32, f32) {
-        (self.base.width() as f32, self.base.height() as f32)
+        let (w, h) = self.images.dimensions();
+        (w as f32, h as f32)
     }
     /// 새 획을 시작한다. 이전 획의 자국 버퍼를 비우고 첫 점을 찍는다.
     fn begin(&mut self, point: (f32, f32), radius: f32, opacity: f32) {
@@ -863,7 +922,7 @@ impl BrushState {
             radius,
             opacity,
         });
-        let (w, h) = (self.base.width(), self.base.height());
+        let (w, h) = self.images.dimensions();
         media::brush_stamp(&mut self.coverage, w, h, point.0, point.1, radius);
         self.refresh(true);
     }
@@ -879,7 +938,7 @@ impl BrushState {
             },
             None => return,
         };
-        let (w, h) = (self.base.width(), self.base.height());
+        let (w, h) = self.images.dimensions();
         media::brush_segment(&mut self.coverage, w, h, last, point, radius);
         self.refresh(false);
     }
@@ -888,7 +947,7 @@ impl BrushState {
         let Some(stroke) = self.current.take() else {
             return;
         };
-        let (w, h) = (self.base.width(), self.base.height());
+        let (w, h) = self.images.dimensions();
         media::restore_fold_rect(
             &mut self.mask,
             &self.coverage,
@@ -911,7 +970,7 @@ impl BrushState {
     }
     fn replay(&mut self) {
         let strokes = std::mem::take(&mut self.strokes);
-        let (w, h) = (self.base.width(), self.base.height());
+        let (w, h) = self.images.dimensions();
         self.mask.fill(0);
         self.coverage.fill(0);
         self.current = None;
@@ -941,33 +1000,25 @@ impl BrushState {
         if !force && self.shown.elapsed() < Duration::from_millis(40) {
             return;
         }
-        let (w, h) = (self.base.width(), self.base.height());
+        let (w, h) = self.images.dimensions();
         let opacity = self.current.as_ref().map_or(0., |s| s.opacity);
-        self.frame = render_preview(
-            &self.preview_base,
-            &self.preview_original,
-            &self.mask,
-            &self.coverage,
-            opacity,
-            w,
-            h,
-        );
-        self.mask_preview = render_mask(&self.mask, &self.coverage, opacity, w, h);
+        self.frame = self.images.frame(&self.mask, &self.coverage, opacity);
+        if self.mask_preview.is_some() {
+            self.mask_preview = Some(render_mask(&self.mask, &self.coverage, opacity, w, h));
+        }
         self.shown = Instant::now();
     }
     /// 원본 해상도로 합성한 결과. 저장할 때만 계산한다.
-    fn composite(&self) -> image::RgbImage {
+    fn composite(&self) -> image::DynamicImage {
         let opacity = self.current.as_ref().map_or(0., |s| s.opacity);
-        let mut out = self.base.clone();
-        media::restore_composite(
-            &self.base,
-            &self.original,
-            &self.mask,
-            &self.coverage,
-            opacity,
-            &mut out,
-        );
-        out
+        match &self.images {
+            BrushImages::Paint { base, .. } => black_composite(base, &self.mask, &self.coverage, opacity, base.dimensions()).into(),
+            BrushImages::Restore { base, original, .. } => {
+                let mut out = base.clone();
+                media::restore_composite(base, original, &self.mask, &self.coverage, opacity, &mut out);
+                out.into()
+            }
+        }
     }
 }
 struct Studio {
@@ -1010,7 +1061,14 @@ struct Studio {
     bounds: Rc<Cell<Bounds<Pixels>>>,
     start: Option<(f32, f32)>,
     region: Option<[f32; 4]>,
+    /// Result restoration and source painting have independent lifetimes across tabs.
     brush: Option<BrushState>,
+    source_paint: Option<BrushState>,
+    painting: bool,
+    /// Workers take immutable paths, not live brush buffers. Keep their PNGs through
+    /// queueing, changing inputs and result restoration; TempDir cleans up on exit.
+    paint_dir: Option<tempfile::TempDir>,
+    paint_snapshot: Option<PathBuf>,
     brush_size: f32,
     brush_opacity: f32,
     brush_size_track: Rc<Cell<Bounds<Pixels>>>,
@@ -1289,8 +1347,12 @@ impl Studio {
             start: None,
             region: None,
             brush: None,
+            source_paint: None,
+            painting: false,
+            paint_dir: None,
+            paint_snapshot: None,
             brush_size: 0.05,
-            brush_opacity: 0.3,
+            brush_opacity: 1.,
             brush_size_track: Default::default(),
             brush_opacity_track: Default::default(),
             brush_slider: None,
@@ -1569,7 +1631,7 @@ impl Studio {
                         self.video_result = video;
                         self.poster = None;
                         self.player = None;
-                        self.source = false;
+                        self.switch_view(false);
                         self.reset_view();
                         self.brush = None;
                         if video {
@@ -1615,7 +1677,7 @@ impl Studio {
                         self.video_result = false;
                         self.poster = None;
                         self.player = None;
-                        self.source = false;
+                        self.switch_view(false);
                         self.reset_view();
                         self.brush = None;
                         self.remember(path, false);
@@ -1657,7 +1719,7 @@ impl Studio {
                             self.video_result = false;
                             self.poster = None;
                             self.player = None;
-                            self.source = false;
+                            self.switch_view(false);
                             self.reset_view();
                             self.brush = None;
                             self.remember(path, false);
@@ -1793,7 +1855,7 @@ impl Studio {
     }
     /// 여러 레퍼런스가 선택되어 원본 화면에 모두 표시 중인지.
     fn showing_references(&self) -> bool {
-        self.source && self.reference() && !self.refs.is_empty()
+        self.source && !self.painting && self.reference() && !self.refs.is_empty()
     }
     /// 히스토리에서 선택된 입력인지. 레퍼런스 모델은 추가 레퍼런스도 포함한다.
     fn selected_input(&self, path: &std::path::Path) -> bool {
@@ -1901,10 +1963,11 @@ impl Studio {
             t("프롬프트를 입력하세요", "Enter a prompt")
         );
         let s = self.read(cx)?;
+        let input = self.effective_input()?;
         let model = self.cat.models.get(self.current)
             .context(t("모델을 선택하세요", "Select a model"))?;
         let job = self.cat.enhance_with_input(
-            &prompt, s.vram, model, self.input.as_deref(), &self.refs,
+            &prompt, s.vram, model, input.as_deref(), &self.refs,
             self.region.filter(|_| self.mask.is_none()),
         )?;
         self.prompt_undo = Some(prompt);
@@ -1933,6 +1996,7 @@ impl Studio {
         let mut s = self.read(cx)?;
         // 업스케일은 편집 모드 툴바에서 독립 실행한다.
         s.upscale.clear();
+        let input = self.effective_input()?;
         let model = self
             .cat
             .models
@@ -1962,7 +2026,7 @@ impl Studio {
             model: model.id.clone(),
             prompt,
             negative: self.negative.read(cx).text(),
-            input: self.input.clone(),
+            input,
             refs,
             mask: self.mask.clone(),
             region,
@@ -2038,11 +2102,7 @@ impl Studio {
         );
         // 누른 시점에 보고 있는 이미지를 그대로 작업에 담아 둔다.
         let from_result = !self.source && self.result.is_some();
-        let source = if self.source {
-            self.input.clone()
-        } else {
-            self.result.clone().or_else(|| self.input.clone())
-        }
+        let source = self.displayed_file()?
         .context(t("업스케일할 이미지가 없습니다", "No image to upscale"))?;
         let settings = self.read(cx)?;
         let upscaler = self.cat.upscaler(&self.settings.upscale)?;
@@ -2126,11 +2186,7 @@ impl Studio {
             )
         );
         let from_result = !self.source && self.result.is_some();
-        let source = if self.source {
-            self.input.clone()
-        } else {
-            self.result.clone().or_else(|| self.input.clone())
-        }
+        let source = self.displayed_file()?
         .context(t("리사이즈할 이미지가 없습니다", "No image to resize"))?;
         let mp = parse_mp(&self.resize_mp.read(cx).text()).context(t(
             "리사이즈 크기를 MP로 입력하세요 (예: 2)",
@@ -2374,21 +2430,77 @@ impl Studio {
         }
         changed
     }
+    fn active_brush(&self) -> Option<&BrushState> {
+        if self.source {
+            self.source_paint.as_ref().filter(|_| self.painting)
+        } else {
+            self.brush.as_ref()
+        }
+    }
+    fn active_brush_mut(&mut self) -> Option<&mut BrushState> {
+        if self.source {
+            self.source_paint.as_mut().filter(|_| self.painting)
+        } else {
+            self.brush.as_mut()
+        }
+    }
+    fn brush_available(&self) -> bool {
+        if self.source {
+            self.input.is_some()
+        } else {
+            self.result.is_some() && self.result_input.is_some() && !self.video_result && !self.is_video()
+        }
+    }
+    /// Only materialize full-resolution painted pixels when a file-based operation
+    /// needs them. Never mutate a path already handed to a worker.
+    fn effective_input(&mut self) -> Result<Option<PathBuf>> {
+        let Some(paint) = self.source_paint.as_mut() else { return Ok(self.input.clone()) };
+        paint.end();
+        if paint.strokes.is_empty() { return Ok(self.input.clone()); }
+        if let Some(path) = &self.paint_snapshot { return Ok(Some(path.clone())); }
+        if self.paint_dir.is_none() {
+            self.paint_dir = Some(tempfile::Builder::new().prefix("ImageWorker-brush-").tempdir()?);
+        }
+        let dir = self.paint_dir.as_ref().unwrap().path();
+        let path = unique_path(dir.join(format!("source-{}.png", file_stamp())));
+        media::save_image(&path, "png", paint.composite())?;
+        self.paint_snapshot = Some(path.clone());
+        Ok(Some(path))
+    }
+    fn displayed_file(&mut self) -> Result<Option<PathBuf>> {
+        if !self.source && self.result.is_some() { Ok(self.result.clone()) } else { self.effective_input() }
+    }
     /// 브러시 반지름(이미지 픽셀). 이미지 짧은 변에 비례해 확대나 크기와 무관하게 같은 부위를 칠한다.
     fn brush_radius(&self) -> f32 {
         let (w, h) = self
-            .brush
-            .as_ref()
-            .map_or((1, 1), |b| (b.base.width(), b.base.height()));
+            .active_brush()
+            .map_or((1, 1), |b| b.images.dimensions());
         (self.brush_size * w.min(h) as f32).max(0.5)
     }
-    /// 결과 위를 문질러 원본을 되살리는 브러시 모드를 켜고 끈다.
+    /// 원본 탭에서는 검정으로 칠하고 결과 탭에서는 원본을 복원한다.
     fn toggle_brush(&mut self) -> Result<()> {
+        self.brush_slider = None;
+        self.brush_hover = None;
+        self.overlay_drag = None;
+        self.start = None;
+        if self.source {
+            if self.painting {
+                self.brush_end();
+                self.painting = false;
+                if self.source_paint.as_ref().is_some_and(|p| p.strokes.is_empty()) {
+                    self.source_paint = None;
+                }
+            } else {
+                let input = self.input.as_deref().context(t("이미지를 여세요", "Open an image"))?;
+                if self.source_paint.is_none() {
+                    self.source_paint = Some(BrushState::paint(media::load_image(input)?.into_rgba8()));
+                }
+                self.painting = true;
+            }
+            return Ok(());
+        }
         if self.brush.is_some() {
             self.brush = None;
-            self.brush_slider = None;
-            self.brush_hover = None;
-            self.overlay_drag = None;
             return Ok(());
         }
         ensure!(
@@ -2413,19 +2525,18 @@ impl Studio {
                 image::imageops::FilterType::Lanczos3,
             );
         }
-        self.brush = Some(BrushState::new(base, original));
-        self.source = false;
-        self.brush_hover = None;
+        self.brush = Some(BrushState::restore(base, original));
         Ok(())
     }
     fn brush_begin(&mut self, pos: Point<Pixels>) {
-        if self.source || !self.bounds.get().contains(&pos) {
+        if self.active_brush().is_none() || !self.bounds.get().contains(&pos) || self.brush_opacity == 0. {
             return;
         }
         let (x, y) = self.point(pos);
         let radius = self.brush_radius();
         let opacity = self.brush_opacity;
-        if let Some(state) = &mut self.brush {
+        if self.source { self.paint_snapshot = None; }
+        if let Some(state) = self.active_brush_mut() {
             let (w, h) = state.size();
             state.begin((x * w, y * h), radius, opacity);
         }
@@ -2435,19 +2546,19 @@ impl Studio {
     }
     fn brush_move(&mut self, pos: Point<Pixels>) {
         let (x, y) = self.point(pos);
-        if let Some(state) = &mut self.brush {
+        if let Some(state) = self.active_brush_mut() {
             let (w, h) = state.size();
             state.extend((x * w, y * h));
         }
     }
     fn brush_end(&mut self) {
-        if let Some(state) = &mut self.brush {
+        if let Some(state) = self.active_brush_mut() {
             state.end();
         }
     }
     fn brush_undo(&mut self) {
-        if let Some(state) = &mut self.brush {
-            state.undo();
+        if self.active_brush_mut().is_some_and(|state| state.undo()) && self.source {
+            self.paint_snapshot = None;
         }
     }
     /// 슬라이더 위치로 브러시 크기(0)나 불투명도(1)를 정한다.
@@ -2469,14 +2580,8 @@ impl Studio {
             self.brush_opacity = f;
         }
     }
-    /// 브러시로 되살린 결과를 새 파일로 저장하고 그 파일을 새 기준으로 삼는다.
+    /// 원본은 작업 사본만 내보낸다. 결과 복원은 저장한 파일을 새 기준으로 삼는다.
     fn save_brush(&mut self) -> Result<()> {
-        let state = self
-            .brush
-            .as_mut()
-            .context(t("브러시를 먼저 켜세요", "Turn on the brush first"))?;
-        state.end();
-        let view = state.composite();
         let format = match self.settings.format.as_str() {
             "jpeg" | "webp" | "png" => self.settings.format.clone(),
             _ => "png".into(),
@@ -2484,15 +2589,20 @@ impl Studio {
         let dir = self.cfg.output_dir();
         std::fs::create_dir_all(&dir)?;
         let path = unique_path(dir.join(format!("iw_{}-brush.{format}", file_stamp())));
-        media::save_image(&path, &format, view.clone())?;
-        let original = state.original.clone();
-        self.result = Some(path.clone());
-        self.video_result = false;
-        self.poster = None;
-        self.player = None;
-        self.source = false;
-        self.remember(path.clone(), false);
-        self.brush = Some(BrushState::new(view, original));
+        let state = self.active_brush_mut()
+            .context(t("브러시를 먼저 켜세요", "Turn on the brush first"))?;
+        state.end();
+        let view = state.composite();
+        if let BrushImages::Restore { original, .. } = &state.images {
+            media::save_image(&path, &format, view.clone())?;
+            self.brush = Some(BrushState::restore(view.into_rgb8(), original.clone()));
+            self.result = Some(path.clone());
+            self.poster = None;
+            self.player = None;
+        } else {
+            media::save_image(&path, &format, view)?;
+        }
+        self.remember(path, false);
         self.status = t("브러시 결과를 저장했습니다", "Saved brushed result").into();
         Ok(())
     }
@@ -2795,7 +2905,7 @@ impl Studio {
     fn show_video(&mut self, path: PathBuf) {
         self.result = Some(path.clone());
         self.video_result = true;
-        self.source = false;
+        self.switch_view(false);
         self.player = None;
         self.poster = self.thumbs.get(&path).cloned();
         self.brush = None;
@@ -2811,8 +2921,25 @@ impl Studio {
             });
         }
     }
+    fn switch_view(&mut self, source: bool) {
+        if self.source != source {
+            self.brush_end();
+            self.painting = false;
+            self.brush_hover = None;
+            self.brush_slider = None;
+            self.overlay_drag = None;
+            self.start = None;
+            self.source = source;
+        }
+    }
     fn input(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
         self.refs.clear();
+        self.source_paint = None;
+        self.paint_snapshot = None;
+        self.painting = false;
+        self.brush_hover = None;
+        self.brush_slider = None;
+        self.overlay_drag = None;
         match &path {
             Some(p) => self.status = size_status("", p),
             None => {
@@ -3991,14 +4118,16 @@ impl Studio {
         // 브러시를 켜도 이미지 영역 크기는 그대로 두고 조절 막대와 마스크를 위에 겹쳐 보여 준다.
         // 두 오버레이는 손잡이를 끌어 미리보기 안에서 위치를 옮길 수 있다.
         panel = panel.child(self.viewer(path, w, h, cx));
-        if self.brush.is_some() && !self.video_result {
+        let editing = self.active_brush().is_some();
+        let show_restore_mask = self.brush.is_some() && !self.video_result && !(self.source && self.painting);
+        if editing || show_restore_mask {
             let brush_pos = self.panel_position(0, (w, h));
             let mask_pos = self.panel_position(1, (w, h));
             let brush_size = self.brush_panel_size.clone();
             let mask_size = self.mask_panel_size.clone();
             let mask_dragging = self.overlay_drag.is_some_and(|(which, ..)| which == 1);
             panel = panel
-                .child(
+                .when(show_restore_mask, |panel| panel.child(
                     div()
                         .id("mask-overlay")
                         .absolute()
@@ -4046,8 +4175,8 @@ impl Studio {
                             .size_full(),
                         )
                         .child(self.mask_panel()),
-                )
-                .child(
+                ))
+                .when(editing, |panel| panel.child(
                     div()
                         .id("brush-overlay")
                         .absolute()
@@ -4087,7 +4216,7 @@ impl Studio {
                             .size_full(),
                         )
                         .child(self.brush_bar(cx)),
-                );
+                ));
         }
         panel
     }
@@ -4111,11 +4240,12 @@ impl Studio {
         for chunk in paths.chunks(cols) {
             let mut line = row().w_full().h(px(cell_h)).flex_none().gap(px(gap));
             for path in chunk {
-                let frame = self
+                let frame = self.source_paint.as_ref().filter(|_| self.input.as_ref() == Some(path))
+                    .map(|paint| paint.frame.clone()).or_else(|| self
                     .source_frame
                     .as_ref()
                     .filter(|(p, _)| p == path)
-                    .map(|(_, frame)| frame.clone());
+                    .map(|(_, frame)| frame.clone()));
                 let dims = media::dimensions(path);
                 let (iw, ih) = dims
                     .as_ref()
@@ -4179,6 +4309,7 @@ impl Studio {
         let Some(brush) = &self.brush else {
             return div();
         };
+        let (BrushImages::Restore { original_preview, .. }, Some(mask_preview)) = (&brush.images, &brush.mask_preview) else { return div(); };
         let (mw, mh) = brush.size();
         let (box_w, box_h) = (MASK_PANEL - 24., 150.);
         let region = self.region.filter(|[_, _, w, h]| *w > 0.002 && *h > 0.002);
@@ -4197,7 +4328,7 @@ impl Studio {
                 .rounded(px(6.))
                 .overflow_hidden()
                 .child(
-                    img(brush.mask_preview.clone())
+                    img(mask_preview.clone())
                         .absolute()
                         .left(px(-rx * full_w))
                         .top(px(-ry * full_h))
@@ -4215,7 +4346,7 @@ impl Studio {
                         .h(px(full_h))
                         .opacity(0.45)
                         .child(
-                            img(brush.original_preview.clone())
+                            img(original_preview.clone())
                                 .size_full()
                                 .object_fit(ObjectFit::Fill),
                         ),
@@ -4382,7 +4513,7 @@ impl Studio {
         self.fit.set((pw, ph));
         let bounds = self.bounds.clone();
         let image_mode = !self.cat.models.get(self.current).is_some_and(Model::video);
-        let region_mode = self.source && image_mode;
+        let region_mode = self.source && image_mode && !self.painting;
         let zoom = self.zoom.clamp(MIN_ZOOM, MAX_ZOOM);
         let (sw, sh) = (pw * zoom, ph * zoom);
         let half_x = if sw > w && sw > 0. { w / 2. / sw } else { 0.5 };
@@ -4392,12 +4523,10 @@ impl Studio {
             self.center.1.clamp(half_y, 1. - half_y),
         );
         // 브러시를 쓰는 동안에는 합성한 메모리 이미지를 보여 준다.
-        let brush = self
-            .brush
-            .as_ref()
-            .filter(|_| !self.source && !self.video_result)
-            .map(|b| b.frame.clone());
-        let display = brush.clone().or_else(|| {
+        let brush = self.active_brush().map(|b| b.frame.clone());
+        // Closing the source brush returns to crop/pan without hiding the paint.
+        let display = brush.clone().or_else(|| self.source_paint.as_ref()
+            .filter(|p| self.source && !p.strokes.is_empty()).map(|p| p.frame.clone())).or_else(|| {
             self.source_frame
                 .as_ref()
                 .filter(|(p, _)| p == path)
@@ -4443,8 +4572,7 @@ impl Studio {
         // 브러시 크기를 반투명 원으로 보여 준다.
         if brush.is_some() && let Some((hx, hy)) = self.brush_hover {
             let (iw, _) = self
-                .brush
-                .as_ref()
+                .active_brush()
                 .map_or((1., 1.), |b| b.size());
             let radius = (self.brush_radius() * sw / iw.max(1.)).max(2.);
             surface = surface.child(
@@ -4597,7 +4725,7 @@ impl Studio {
     fn brush_bar(&self, cx: &mut Context<Self>) -> Div {
         let radius = self.brush_radius().round() as u32;
         let opacity = self.brush_opacity.clamp(0., 1.);
-        let strokes = self.brush.as_ref().map_or(0, |b| b.strokes.len());
+        let strokes = self.active_brush().map_or(0, |b| b.strokes.len());
         let dragging = self.overlay_drag.is_some_and(|(which, ..)| which == 0);
         row()
             .flex_none()
@@ -4762,7 +4890,7 @@ impl Studio {
             self.status = size_status(t("마스크  ·  ", "Mask  ·  "), &path);
             self.mask = Some(path);
             self.region = None;
-            self.source = true;
+            self.switch_view(true);
         } else {
             self.remember(path.clone(), false);
             self.input(Some(path), cx);
@@ -4826,7 +4954,9 @@ impl Studio {
         } else {
             self.refs.push(path);
         }
-        self.source = true;
+        self.switch_view(true);
+        self.brush_end();
+        self.painting = false;
         self.region = None;
         self.mask = None;
         self.brush = None;
@@ -5122,7 +5252,7 @@ impl Render for Studio {
                 if has_src {
                     let tab = segment("src", t("원본", "Source"), self.source).on_click(
                         cx.listener(|s, _, _, cx| {
-                            s.source = true;
+                            s.switch_view(true);
                             cx.notify()
                         }),
                     );
@@ -5135,7 +5265,7 @@ impl Render for Studio {
                 if has_result {
                     let tab = segment("result", t("결과", "Result"), !self.source).on_click(
                         cx.listener(|s, _, _, cx| {
-                            s.source = false;
+                            s.switch_view(false);
                             cx.notify()
                         }),
                     );
@@ -5149,9 +5279,9 @@ impl Render for Studio {
                 }
                 r.child(group)
             })
-            .when(!video && self.input.is_some() && self.result.is_some() && !self.video_result, |r| {
+            .when(self.brush_available(), |r| {
                 r.child(
-                    button("brush", t("브러시", "Brush"), self.brush.is_some()).on_click(
+                    button("brush", t("브러시", "Brush"), self.active_brush().is_some()).on_click(
                         cx.listener(|s, _, _, cx| {
                             if let Err(e) = s.toggle_brush() {
                                 s.fail(e)
@@ -5258,7 +5388,9 @@ impl Render for Studio {
             });
         let note = if self.mcp_open {
             String::new()
-        } else if self.brush.is_some() {
+        } else if self.source && self.painting {
+            t("브러시  ·  입력 이미지에 검정으로 칠합니다", "Brush  ·  Paint black on the input image").into()
+        } else if self.active_brush().is_some() {
             t(
                 "브러시  ·  문질러 원본을 되살립니다",
                 "Brush  ·  Rub to restore the original",
@@ -5609,7 +5741,7 @@ impl Render for Studio {
                 }
             }))
             .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| {
-                if s.brush.is_some() && !s.source && s.overlay_drag.is_none() {
+                if s.active_brush().is_some() && s.overlay_drag.is_none() {
                     let hover = s
                         .bounds
                         .get()
@@ -5648,7 +5780,7 @@ impl Render for Studio {
                     );
                     s.clamp_view();
                     cx.notify()
-                } else if s.brush.as_ref().is_some_and(|b| b.current.is_some()) {
+                } else if s.active_brush().is_some_and(|b| b.current.is_some()) {
                     // 창 밖에서 버튼을 떼면 mouse_up이 오지 않을 수 있어 이동 이벤트로 확인한다.
                     if e.pressed_button == Some(MouseButton::Left) {
                         s.brush_move(e.position);
@@ -5677,7 +5809,7 @@ impl Render for Studio {
                     if s.brush_slider.take().is_some() {
                         cx.notify()
                     }
-                    if s.brush.as_ref().is_some_and(|b| b.current.is_some()) {
+                    if s.active_brush().is_some_and(|b| b.current.is_some()) {
                         s.brush_end();
                         cx.notify()
                     }
