@@ -1,6 +1,6 @@
-//! Ask Windows to bring the selected model into reclaimable file pages while
-//! the user edits the prompt. No CUDA allocations or persistent model copies.
-use imageworker::{Catalog, Model, Settings, sysmon};
+//! Warm reclaimable Windows file pages during selection and Wan generation.
+//! No CUDA allocations or persistent model copies.
+use crate::{Catalog, Family, Job, Model, Settings, sysmon};
 use std::{
     fs::File,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -12,7 +12,20 @@ use std::{
 };
 use windows_sys::Win32::System::{Memory::*, Threading::GetCurrentProcess};
 
-pub(super) fn paths(model: &Model, settings: &Settings, cat: &Catalog) -> Vec<PathBuf> {
+pub fn paths(model: &Model, settings: &Settings, cat: &Catalog) -> Vec<PathBuf> {
+    ordered_paths(
+        model,
+        settings
+            .loras
+            .iter()
+            .filter_map(|a| cat.loras.get(&a.name).map(|p| (p, a.high))),
+    )
+}
+
+fn ordered_paths<'a>(
+    model: &Model,
+    adapters: impl Iterator<Item = (&'a PathBuf, bool)>,
+) -> Vec<PathBuf> {
     if !model.missing.is_empty() {
         return Vec::new();
     }
@@ -37,19 +50,54 @@ pub(super) fn paths(model: &Model, settings: &Settings, cat: &Catalog) -> Vec<Pa
             paths.push(path.clone());
         }
     }
-    for adapter in &settings.loras {
-        if let Some(path) = cat.loras.get(&adapter.name)
-            && !paths.contains(path)
-        {
+    // I2V encodes the source before the prompt. Do not queue this small
+    // file behind two multi-gigabyte checkpoints.
+    if model.family == Family::Wan22
+        && model.auto_aspect()
+        && let Some(vae) = model.files.get("vae_path")
+        && let Some(i) = paths.iter().position(|p| p == vae)
+    {
+        paths[..=i].rotate_right(1);
+    }
+    // Wan runs the high-noise expert first. Its adapters must be ready
+    // before streaming the much larger low-noise file.
+    let mut high_end = model
+        .files
+        .get("diffusion_model_path")
+        .and_then(|low| paths.iter().position(|p| p == low))
+        .unwrap_or(paths.len());
+    for (path, high) in adapters {
+        if high && model.family == Family::Wan22 {
+            if let Some(i) = paths.iter().position(|p| p == path) {
+                if i < high_end {
+                    continue;
+                }
+                paths.remove(i);
+            }
+            paths.insert(high_end, path.clone());
+            high_end += 1;
+        } else if !paths.contains(path) {
             paths.push(path.clone());
         }
     }
     paths
 }
 
-// The worker owns the only strong reference. Starting a job or changing
-// selection cancels hints without waiting on a disk read.
-pub(super) fn start(paths: Vec<PathBuf>) -> Option<Arc<()>> {
+// Selection hints give way to the actual job (including queued jobs and
+// CLI requests). Windows skips pages already present in the file cache.
+pub fn start(paths: Vec<PathBuf>) -> Option<Arc<()>> {
+    schedule(paths, Duration::from_millis(800))
+}
+
+pub(crate) fn start_wan(job: &Job) -> Option<Arc<()>> {
+    let paths = ordered_paths(
+        &job.model,
+        job.adapters.iter().map(|(p, _, high)| (p, *high)),
+    );
+    schedule(paths, Duration::ZERO)
+}
+
+fn schedule(paths: Vec<PathBuf>, delay: Duration) -> Option<Arc<()>> {
     if paths.is_empty() || std::env::var_os("IW_READ_AHEAD").is_some_and(|v| v == "0") {
         return None;
     }
@@ -58,7 +106,7 @@ pub(super) fn start(paths: Vec<PathBuf>) -> Option<Arc<()>> {
     thread::Builder::new()
         .name("model-read-ahead".into())
         .spawn(move || {
-            thread::sleep(Duration::from_millis(800));
+            thread::sleep(delay);
             let mut budget =
                 sysmon::available_host_memory().map_or(0, |(ram, _)| ram.saturating_sub(6 << 30));
             for path in paths {
@@ -116,7 +164,7 @@ fn selected_components_and_adapters_are_unique_and_ordered() {
     cat.loras.insert("turbo".into(), "adapter".into());
     let mut model = Model {
         id: "test".into(),
-        family: imageworker::Family::Wan22,
+        family: Family::Wan22,
         files: [
             ("high_noise_diffusion_model_path", "high"),
             ("diffusion_model_path", "low"),
@@ -132,7 +180,7 @@ fn selected_components_and_adapters_are_unique_and_ordered() {
     };
     let mut settings = model.defaults();
     for high in [false, true] {
-        settings.loras.push(imageworker::Lora {
+        settings.loras.push(crate::Lora {
             name: "turbo".into(),
             weight: 1.,
             high,
@@ -140,7 +188,12 @@ fn selected_components_and_adapters_are_unique_and_ordered() {
     }
     assert_eq!(
         paths(&model, &settings, &cat),
-        ["text", "high", "low", "vae", "adapter"].map(PathBuf::from)
+        ["text", "high", "adapter", "low", "vae"].map(PathBuf::from)
+    );
+    model.id = "wan2.2_i2v_turbo".into();
+    assert_eq!(
+        paths(&model, &settings, &cat),
+        ["vae", "text", "high", "adapter", "low"].map(PathBuf::from)
     );
     model.missing.push("missing".into());
     assert!(paths(&model, &settings, &cat).is_empty());

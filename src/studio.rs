@@ -13,7 +13,6 @@ mod layout;
 mod model_files;
 mod playback;
 mod preview;
-mod prefetch;
 mod settings;
 mod sidebar;
 mod toolbar;

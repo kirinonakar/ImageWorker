@@ -392,6 +392,29 @@ fn direct_load(model: &Model, settings: &Settings, free: u64) -> bool {
     bytes.is_some_and(|n| n > 0 && n <= free.saturating_sub(6 << 30))
 }
 
+fn context_key(model: &Model, s: &Settings, adapters: &[(PathBuf, f32, bool)]) -> Result<String> {
+    // Wan GGUF uses forward LoRAs bound on each generation request. DGL
+    // keys the variants by adapter revision, so changing a strength or
+    // switching between Turbo and its base can reuse both loaded experts.
+    let wan_pair = model.family == Family::Wan22
+        && ["high_noise_diffusion_model_path", "diffusion_model_path"]
+            .iter()
+            .all(|key| {
+                model.files.get(*key)
+                    .and_then(|p| p.extension())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+            });
+    Ok(serde_json::to_string(&(
+        model.family,
+        (!wan_pair).then_some(&model.id),
+        &model.files,
+        s.vram,
+        (!wan_pair).then_some(adapters),
+        s.sage,
+        s.batched_cfg,
+    ))?)
+}
+
 pub struct Engine {
     ctx: Option<Owned>,
     resident_ltx: bool,
@@ -438,6 +461,11 @@ impl Engine {
         let s = &j.settings;
         let video = j.model.video();
         let warm = self.context(&j.model, s, &j.adapters)?;
+        let _read_ahead = if !warm && j.model.family == Family::Wan22 {
+            prefetch::start_wan(j)
+        } else {
+            None
+        };
         let a = &self.api;
         let ctx = self.ctx.as_ref().unwrap().0;
         let opts = a.options(unsafe {
@@ -886,14 +914,7 @@ impl Engine {
         s: &Settings,
         adapters: &[(PathBuf, f32, bool)],
     ) -> Result<bool> {
-        let key = serde_json::to_string(&(
-            &model.id,
-            &model.files,
-            s.vram,
-            adapters,
-            s.sage,
-            s.batched_cfg,
-        ))?;
+        let key = context_key(model, s, adapters)?;
         if self.ctx.is_some() && key == self.key {
             return Ok(true);
         }
@@ -1249,6 +1270,33 @@ fn kandinsky_upscale_script(
 #[cfg(test)]
 mod engine_tests {
     use super::*;
+
+    #[test]
+    fn wan_context_only_reuses_the_same_gguf_pair() -> Result<()> {
+        let mut model = Model {
+            id: "wan2.2_t2v_turbo".into(),
+            family: Family::Wan22,
+            files: BTreeMap::from([
+                ("diffusion_model_path".into(), "low.gguf".into()),
+                ("high_noise_diffusion_model_path".into(), "high.GGUF".into()),
+            ]),
+            missing: vec![],
+            preset_lora: None,
+        };
+        let mut settings = model.defaults();
+        let lora = [("light.safetensors".into(), 1.5, false)];
+        let key = context_key(&model, &settings, &lora)?;
+        model.id = "wan2.2_t2v".into();
+        assert_eq!(key, context_key(&model, &settings, &[])?);
+        settings.sage = true;
+        assert_ne!(key, context_key(&model, &settings, &lora)?);
+        settings.sage = false;
+        model.files.insert("diffusion_model_path".into(), "new.gguf".into());
+        assert_ne!(key, context_key(&model, &settings, &lora)?);
+        model.files.insert("diffusion_model_path".into(), "low.safetensors".into());
+        assert_ne!(context_key(&model, &settings, &lora)?, context_key(&model, &settings, &[])?);
+        Ok(())
+    }
 
     #[test]
     fn direct_loading_requires_room_and_preserves_streaming() -> Result<()> {

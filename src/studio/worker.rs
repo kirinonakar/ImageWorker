@@ -69,7 +69,7 @@ pub(super) fn spawn_worker(
             // Every new command supersedes any outstanding file hints.
             drop(prefetch.take());
             match cmd {
-                Command::Prefetch(paths) => prefetch = super::prefetch::start(paths),
+                Command::Prefetch(paths) => prefetch = imageworker::prefetch::start(paths),
                 Command::Render(jobs) => {
                     let total = jobs.len();
                     for (index, job) in jobs.into_iter().enumerate() {

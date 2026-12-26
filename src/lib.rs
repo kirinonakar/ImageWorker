@@ -11,6 +11,7 @@ use walkdir::WalkDir;
 pub mod engine;
 pub mod film;
 pub mod media;
+pub mod prefetch;
 pub mod session;
 pub mod sysmon;
 
