@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 mod editor;
 mod studio;
+mod window_shortcut;
 use gpui::{prelude::*, *};
 use imageworker::{Config, apply_language};
 use studio::Studio;
@@ -30,7 +31,10 @@ fn main() {
                 }),
                 ..Default::default()
             },
-            move |_, cx| cx.new(|cx| Studio::with_config(config, cx)),
+            move |window, cx| {
+                window_shortcut::install(window);
+                cx.new(|cx| Studio::with_config(config, cx))
+            },
         );
         cx.spawn(async move |cx| {
             if let Err(e) = opening.await {

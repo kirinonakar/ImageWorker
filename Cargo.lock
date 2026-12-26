@@ -2520,6 +2520,7 @@ dependencies = [
  "image",
  "image-webp",
  "libloading 0.9.1",
+ "raw-window-handle",
  "rfd",
  "serde",
  "serde_json",
