@@ -83,6 +83,9 @@ impl Studio {
         }
         self.page = Page::Controls;
         let m = &self.cat.models[i];
+        if !self.busy {
+            let _ = self.commands.send(Command::Prefetch(prefetch::paths(m)));
+        }
         self.status = if m.missing.is_empty() {
             m.id.clone()
         } else {

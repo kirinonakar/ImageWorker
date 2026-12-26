@@ -12,9 +12,10 @@ required-features = ["gui"]
 [features]
 render-tests = ['gui','gpui/test-support','gpui_platform/test-support','dep:gpui_renderer_wgpu']
 default = ["gui"]
-gui = ["dep:gpui","dep:gpui_platform","dep:rfd"]
+gui = ["dep:gpui","dep:gpui_platform","dep:rfd","dep:windows-sys"]
 
 [dependencies]
+windows-sys = { version="0.61", optional=true, features=["Win32_Security","Win32_System_Memory","Win32_System_Threading"] }
 async-channel = '2.5'
 gpui_renderer_wgpu = { version="0.3", features=["test-support"], optional=true }
 gpui = { version="0.3",optional=true }

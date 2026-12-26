@@ -311,6 +311,16 @@ impl Cancel {
         }
     }
 }
+// LTX latents are 32 pixels apart. Cover each axis with as few tiles as
+// possible, keeping four latent cells of overlap and avoiding short edge tiles.
+fn ltx_tile(pixels: u32) -> u32 {
+    if pixels <= 512 {
+        return pixels.max(128);
+    }
+    let count = (pixels - 128).div_ceil(512 - 128);
+    (pixels - 128).div_ceil(count * 32) * 32 + 128
+}
+
 // With numeric zero the native planner places weights automatically but does not
 // enforce a hard runtime budget. A large video graph can then page through WDDM
 // instead of using the engine's bounded layer-prefetch path.
@@ -373,6 +383,7 @@ fn map_generation_weights(model: &Model, adapters: &[(PathBuf, f32, bool)]) -> b
 
 pub struct Engine {
     ctx: Option<Owned>,
+    resident_ltx: bool,
     // Drop before Api (DLL). Never keep the 9B encoder alongside diffusion/upscaling.
     text_ctx: Option<((PathBuf, PathBuf, u64), Owned)>,
     key: String,
@@ -391,6 +402,7 @@ impl Engine {
         });
         Ok(Self {
             ctx: None,
+            resident_ltx: false,
             text_ctx: None,
             key: String::new(),
             api,
@@ -500,6 +512,11 @@ impl Engine {
             })?;
         }
         opts.set("vae_tiling.enabled", s.tile)?;
+        if self.resident_ltx && s.tile && s.frames <= 121 {
+            opts.set("vae_tiling.tile_size_w", ltx_tile(width))?;
+            opts.set("vae_tiling.tile_size_h", ltx_tile(height))?;
+            opts.set("vae_tiling.target_overlap", 0.25)?;
+        }
         if video {
             opts.set("video_frames", s.frames)?;
             opts.set("fps", s.fps)?
@@ -874,6 +891,18 @@ impl Engine {
         opts.set("backend", "cuda0")?;
         opts.set("max_vram", generation_vram(model.video(), s.vram))?;
         opts.set("auto_fit", true)?;
+        // When the 22B INT8 transformer fits, staging the next component on
+        // the host competes with mapped reads. Keep layer streaming on smaller GPUs.
+        self.resident_ltx = model.family == Family::Ltx25
+            && s.vram == 0.
+            && adapters.is_empty()
+            && model.files.get("diffusion_model_path")
+                .and_then(|p| fs::metadata(p).ok())
+                .is_some_and(|m| m.len() <= 21 << 30)
+            && sysmon::available_vram().is_some_and(|free| free >= 28 << 30);
+        if self.resident_ltx {
+            opts.set("disable_prefetch", true)?;
+        }
         // Standalone SDXL VAEs do not inherit the scale used by embedded VAEs.
         if model.family == Family::Sdxl && model.files.contains_key("vae_path") {
             opts.set("force_sdxl_vae_conv_scale", true)?;
@@ -1200,6 +1229,15 @@ fn kandinsky_upscale_script(
 #[cfg(test)]
 mod engine_tests {
     use super::*;
+
+    #[test]
+    fn ltx_tiles_align_to_latents() {
+        assert_eq!((ltx_tile(1280), ltx_tile(704)), (512, 416));
+        for dimension in (64..=4096).step_by(32) {
+            let tile = ltx_tile(dimension);
+            assert!(tile.is_multiple_of(32) && (128..=512).contains(&tile));
+        }
+    }
 
     #[test]
     fn mapped_video_requires_physical_and_commit_headroom() {

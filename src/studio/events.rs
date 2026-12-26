@@ -100,6 +100,7 @@ impl Studio {
                 self.cat = cat;
                 self.model_editor = None;
                 if self.cat.models.is_empty() {
+                    let _ = self.commands.send(Command::Prefetch(Vec::new()));
                     self.error = true;
                     self.status = t("지원하는 모델이 없습니다", "No supported models found").into();
                 } else {

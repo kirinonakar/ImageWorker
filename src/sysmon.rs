@@ -71,7 +71,7 @@ fn host_memory_status() -> Option<MemoryStatusEx> {
 }
 
 /// Reclaimable physical memory and remaining process commit, in bytes.
-pub(crate) fn available_host_memory() -> Option<(u64, u64)> {
+pub fn available_host_memory() -> Option<(u64, u64)> {
     host_memory_status().map(|mem| (mem.avail, mem.avail_page))
 }
 
@@ -97,6 +97,7 @@ struct NvMemory {
 }
 
 struct Nvml {
+    shutdown: NvmlInit,
     _lib: Library,
     handle: *mut c_void,
     utilization: NvmlUtil,
@@ -111,19 +112,22 @@ impl Nvml {
                 .or_else(|_| Library::new(r"C:\Windows\System32\nvml.dll"))
                 .ok()?;
             let init: NvmlInit = *lib.get(b"nvmlInit_v2\0").ok()?;
-            if init() != 0 {
-                return None;
-            }
+            let shutdown: NvmlInit = *lib.get(b"nvmlShutdown\0").ok()?;
             let by_index: NvmlHandleByIndex = *lib.get(b"nvmlDeviceGetHandleByIndex_v2\0").ok()?;
             let utilization: NvmlUtil = *lib.get(b"nvmlDeviceGetUtilizationRates\0").ok()?;
             let memory: NvmlMem = *lib.get(b"nvmlDeviceGetMemoryInfo\0").ok()?;
             let temperature: NvmlTemp = *lib.get(b"nvmlDeviceGetTemperature\0").ok()?;
+            if init() != 0 {
+                return None;
+            }
             let mut handle = null_mut();
             if by_index(0, &mut handle) != 0 || handle.is_null() {
+                shutdown();
                 return None;
             }
             Some(Self {
                 _lib: lib,
+                shutdown,
                 handle,
                 utilization,
                 memory,
@@ -131,6 +135,18 @@ impl Nvml {
             })
         }
     }
+}
+
+impl Drop for Nvml {
+    fn drop(&mut self) {
+        unsafe { (self.shutdown)(); }
+    }
+}
+
+pub(crate) fn available_vram() -> Option<u64> {
+    let gpu = Nvml::new()?;
+    let mut mem = NvMemory::default();
+    (unsafe { (gpu.memory)(gpu.handle, &mut mem) } == 0).then_some(mem.free)
 }
 
 pub struct Monitor {

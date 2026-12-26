@@ -14,6 +14,7 @@ use std::{
 };
 
 pub(super) enum Command {
+    Prefetch(Vec<PathBuf>),
     Render(Vec<Job>),
     Enhance(TextJob),
     /// 업스케일 작업과, 업스케일 대상이 현재 결과였는지 여부.
@@ -53,6 +54,7 @@ pub(super) fn spawn_worker(
 ) {
     thread::spawn(move || {
         let mut session = Session::default();
+        let mut prefetch = None;
         loop {
             let cmd = if session.active() {
                 match rx.recv_timeout(imageworker::session::IDLE) {
@@ -64,7 +66,10 @@ pub(super) fn spawn_worker(
                 let Ok(c) = rx.recv() else { break };
                 c
             };
+            // Every new command supersedes any outstanding file hints.
+            drop(prefetch.take());
             match cmd {
+                Command::Prefetch(paths) => prefetch = super::prefetch::start(paths),
                 Command::Render(jobs) => {
                     let total = jobs.len();
                     for (index, job) in jobs.into_iter().enumerate() {
