@@ -130,6 +130,8 @@ impl Studio {
             .id(match self.page {
                 Page::Controls => "properties",
                 Page::Models => "catalog",
+                Page::Workflows => "workflows",
+                Page::SaveWorkflow => "save-workflow",
                 Page::Loras => "loras",
                 Page::Upscalers => "upscalers",
             })
@@ -139,13 +141,17 @@ impl Studio {
             .p(px(16.))
             .gap(px(13.))
             .bg(rgb(PANEL));
+        if self.page == Page::SaveWorkflow {
+            return col.child(self.workflow_form(cx));
+        }
         if self.page != Page::Controls {
+            let workflows = self.page == Page::Workflows;
             let models = self.page == Page::Models;
             let upscalers = self.page == Page::Upscalers;
             col = col.child(
                 row()
                     .justify_between()
-                    .child(if models {
+                    .child(if models || workflows {
                         t("모델 선택", "Select model")
                     } else if upscalers {
                         t("업스케일 모델 선택", "Select upscaler")
@@ -155,16 +161,23 @@ impl Studio {
                     .child(
                         button("back", t("돌아가기", "Back"), false).on_click(cx.listener(
                             |s, _, _, cx| {
+                                s.deleting_workflow = None;
                                 s.page = Page::Controls;
                                 cx.notify()
                             },
                         )),
                     ),
             );
+            if models || workflows {
+                col = col.child(self.catalog_tabs(cx));
+            }
             let query = self.search.read(cx).text().trim().to_lowercase();
             col = col
                 .child(label(t("이름 검색", "Search by name")))
                 .child(self.search.clone());
+            if workflows {
+                return col.child(self.workflow_list(&query, cx));
+            }
             // Keep the search box pinned; only the list scrolls.
             let mut list = column()
                 .id(if models {
@@ -186,6 +199,7 @@ impl Studio {
                     {
                         continue;
                     }
+                    let ready = self.cfg.missing_count(&self.cat, &m.id) == 0;
                     list = list.child(
                         column()
                             .id(("model", i))
@@ -203,7 +217,7 @@ impl Studio {
                                 label(format!(
                                     "{:?}  {}",
                                     m.family,
-                                    if m.missing.is_empty() {
+                                    if ready {
                                         ""
                                     } else {
                                         t("· 누락", "· missing")
@@ -211,7 +225,8 @@ impl Studio {
                                 ))
                                 .text_color(rgb(ACCENT)),
                             )
-                            .child(div().text_size(px(12.)).child(m.id.clone()))
+                            .child(row().child(model_files::availability(ready))
+                                .child(div().flex_1().min_w_0().text_size(px(12.)).child(m.id.clone())))
                             .on_click(cx.listener(move |s, _, _, cx| {
                                 s.select(i, cx);
                                 cx.notify()
@@ -318,7 +333,10 @@ impl Studio {
                     .p(px(10.))
                     .bg(rgb(0x2b3544))
                     .hover(|d| d.bg(rgb(0x364457)))
-                    .when_some(model, |d, m| d.tooltip(tip(m.id.clone())))
+                    .when_some(model, |d, m| {
+                        d.tooltip(tip(m.id.clone()))
+                            .child(model_files::availability(self.cfg.missing_count(&self.cat, &m.id) == 0))
+                    })
                     .child(
                         div().flex_1().truncate().child(
                             model
@@ -542,6 +560,15 @@ impl Studio {
                         }),
                     ),
                 ),
+        )
+        .child(
+            button("workflow-new", t("워크플로우로 저장", "Save as workflow"), false)
+                .on_click(cx.listener(|s, _, window, cx| {
+                    s.workflow_name.read(cx).focus.clone().focus(window, cx);
+                    s.workflow_name.update(cx, |f, cx| f.clear(cx));
+                    s.page = Page::SaveWorkflow;
+                    cx.notify()
+                })),
         )
         .child(label(self.cfg.root.to_string_lossy().to_string()).text_size(px(11.)))
     }

@@ -19,6 +19,7 @@ pub(super) enum Command {
     /// 업스케일 작업과, 업스케일 대상이 현재 결과였는지 여부.
     Upscale(UpscaleJob, bool),
     Resize(ResizeJob),
+    Film(PathBuf, PathBuf, PathBuf),
     Cuda(PathBuf),
     Clear,
     Reset,
@@ -32,6 +33,7 @@ pub(super) enum Event {
     Enhanced(Result<String>),
     Upscaled(Result<Value>, PathBuf, bool),
     Resized(Result<Value>, ResizeJob),
+    Interpolated(Result<PathBuf>),
     /// 동영상 디코더 준비 결과. 세션 번호와, Ok면 프레임 수신자가 들어 있다.
     Video(u64, PathBuf, Result<VideoData>),
     Cleared,
@@ -97,6 +99,13 @@ pub(super) fn spawn_worker(
                             && !stop.load(Ordering::Relaxed)
                     });
                     let _ = send.send_blocking(Event::Upscaled(result, input, from_result));
+                }
+                Command::Film(root, input, output) => {
+                    session.clear();
+                    let result = imageworker::film::interpolate(&root, &input, &output, &stop, |s| {
+                        send.send_blocking(Event::Progress(s)).is_ok()
+                    });
+                    let _ = send.send_blocking(Event::Interpolated(result.map(|_| output)));
                 }
                 Command::Resize(job) => {
                     let result = media::resize_image(

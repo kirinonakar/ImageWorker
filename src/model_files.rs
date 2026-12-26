@@ -1,0 +1,411 @@
+use super::*;
+
+#[derive(Debug)]
+pub struct ModelFile {
+    pub key: String,
+    pub value: String,
+    pub expected: String,
+    pub missing: bool,
+    pub custom: bool,
+}
+
+pub(super) struct Resolver<'a> {
+    cfg: &'a Config,
+    root: &'a Path,
+    loras: &'a BTreeMap<String, PathBuf>,
+}
+
+impl<'a> Resolver<'a> {
+    pub fn new(cfg: &'a Config, root: &'a Path, loras: &'a BTreeMap<String, PathBuf>) -> Self {
+        Self { cfg, root, loras }
+    }
+
+    fn lookup(&self, key: &str, value: &str) -> Option<PathBuf> {
+        // A picker selection is exact. Never substitute another file with the same name.
+        let name = value.replace('\\', "/");
+        if name.contains(':') || name.split('/').any(|part| matches!(part, "" | "." | "..")) {
+            return None;
+        }
+        if key == "lora" {
+            return self.loras.get(name.strip_prefix("loras/")?).cloned();
+        }
+        let path = self.root.join(&name);
+        let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+        let supported = if key == "tokenizer" {
+            ext == "json"
+        } else {
+            matches!(ext.as_str(), "safetensors" | "gguf" | "pth")
+        };
+        (supported && path.is_file()).then_some(path)
+    }
+
+    pub fn bind(
+        &self,
+        model: &mut Model,
+        rows: &mut Vec<ModelFile>,
+        key: &str,
+        expected: &str,
+        default: Option<&PathBuf>,
+    ) {
+        let custom = self
+            .cfg
+            .model_files
+            .get(&model.id)
+            .and_then(|map| map.get(key));
+        let path = match custom {
+            Some(value) => self.lookup(key, value),
+            None => default.cloned(),
+        };
+        let value = path
+            .as_ref()
+            .map(|p| relative(self.root, p))
+            .or_else(|| custom.cloned())
+            .unwrap_or_default();
+        rows.push(ModelFile {
+            key: key.into(),
+            value: value.clone(),
+            expected: expected.into(),
+            missing: path.is_none(),
+            custom: custom.is_some(),
+        });
+        match path {
+            Some(_) if key == "lora" => model.preset_lora = Some(value[6..].into()),
+            Some(p) => {
+                model.files.insert(key.into(), p);
+            }
+            None => model
+                .missing
+                .push(custom.cloned().unwrap_or_else(|| expected.into())),
+        }
+    }
+}
+
+fn relative(root: &Path, p: &Path) -> String {
+    p.strip_prefix(root)
+        .unwrap_or_else(|_| Path::new(p.file_name().unwrap()))
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+impl Config {
+    pub fn missing_count(&self, cat: &Catalog, id: &str) -> usize {
+        let missing = cat.combinations.get(id).map_or_else(
+            || {
+                cat.models
+                    .iter()
+                    .find(|m| m.id == id)
+                    .map_or(1, |m| m.missing.len())
+            },
+            |rows| rows.iter().filter(|r| r.missing).count(),
+        );
+        missing
+            + self
+                .extra_loras(cat, id)
+                .iter()
+                .filter(|r| r.missing)
+                .count()
+    }
+
+    pub fn extra_loras(&self, cat: &Catalog, id: &str) -> Vec<ModelFile> {
+        let mut files = Vec::new();
+        let Some(preset) = self.presets.get(id) else {
+            return files;
+        };
+        let base = cat
+            .combinations
+            .get(id)
+            .and_then(|rows| rows.iter().find(|r| r.key == "lora"));
+        for l in &preset.loras {
+            let value = format!("loras/{}", l.name);
+            if base.is_some_and(|r| {
+                r.value == value
+                    || (r.value.is_empty()
+                        && l.name
+                            .rsplit('/')
+                            .next()
+                            .unwrap()
+                            .eq_ignore_ascii_case(&r.expected))
+            }) || files.iter().any(|r: &ModelFile| r.value == value)
+            {
+                continue;
+            }
+            files.push(ModelFile {
+                key: format!("preset/{}", l.name),
+                value,
+                expected: l.name.clone(),
+                missing: !cat.loras.contains_key(&l.name),
+                custom: false,
+            });
+        }
+        files
+    }
+
+    /// Work on a copy so an invalid edit never changes the running catalog.
+    pub fn edit_files(
+        &self,
+        old: &Catalog,
+        edits: &BTreeMap<String, BTreeMap<String, String>>,
+    ) -> Result<(Self, Catalog)> {
+        let mut next = self.clone();
+        for (id, changes) in edits {
+            let map = next.model_files.entry(id.clone()).or_default();
+            for (key, name) in changes {
+                if key.starts_with("preset/") {
+                    continue;
+                }
+                if name.is_empty() {
+                    map.remove(key);
+                } else {
+                    map.insert(key.clone(), name.clone());
+                }
+            }
+            if map.is_empty() {
+                next.model_files.remove(id);
+            }
+        }
+        let cat = next.catalog()?;
+        for (id, changes) in edits {
+            for (key, name) in changes {
+                if key.starts_with("preset/") {
+                    ensure!(
+                        name.strip_prefix("loras/")
+                            .is_some_and(|v| cat.loras.contains_key(v)),
+                        "{}",
+                        tr!(
+                            "loras 폴더에서 선택하세요: {}",
+                            "Choose a file under loras: {}",
+                            name
+                        )
+                    );
+                    continue;
+                }
+                if name.is_empty() {
+                    continue;
+                }
+                let row = cat
+                    .combinations
+                    .get(id)
+                    .and_then(|rows| rows.iter().find(|r| r.key == *key));
+                ensure!(
+                    row.is_some_and(|r| !r.missing),
+                    "{}",
+                    tr!(
+                        "{} · {} 파일을 찾을 수 없습니다. 모델 폴더 기준 경로를 확인하세요: {}",
+                        "{} · {} file not found. Check the path relative to the model folder: {}",
+                        id,
+                        key,
+                        name
+                    )
+                );
+                // Pin the resolved path so another file with the same name cannot take its place.
+                next.model_files
+                    .get_mut(id)
+                    .unwrap()
+                    .insert(key.clone(), row.unwrap().value.clone());
+            }
+            if let Some(preset) = next.presets.get_mut(id) {
+                cat.update_loras(old, id, preset, changes);
+            }
+        }
+        Ok((next, cat))
+    }
+}
+
+impl Catalog {
+    pub fn update_loras(
+        &self,
+        old: &Catalog,
+        id: &str,
+        settings: &mut Settings,
+        changes: &BTreeMap<String, String>,
+    ) {
+        let base_changed = changes.contains_key("lora");
+        let adapter = |cat: &Catalog| {
+            cat.models
+                .iter()
+                .find(|m| m.id == id)
+                .and_then(|m| m.preset_lora.clone())
+        };
+        let new = adapter(self);
+        let previous = adapter(old);
+        let base = old
+            .combinations
+            .get(id)
+            .and_then(|rows| rows.iter().find(|r| r.key == "lora"));
+        for l in &mut settings.loras {
+            if let Some(name) = changes
+                .get(&format!("preset/{}", l.name))
+                .and_then(|v| v.strip_prefix("loras/"))
+            {
+                l.name = name.into();
+            } else if base_changed
+                && let Some(name) = &new
+                && (previous.as_ref() == Some(&l.name)
+                    || base.is_some_and(|r| {
+                        r.value == format!("loras/{}", l.name)
+                            || (previous.is_none()
+                                && l.name
+                                    .rsplit('/')
+                                    .next()
+                                    .unwrap()
+                                    .eq_ignore_ascii_case(&r.expected))
+                    }))
+            {
+                l.name = name.clone();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixture(root: &Path, names: &[&str]) -> Result<Config> {
+        for name in names {
+            let p = root.join(name);
+            fs::create_dir_all(p.parent().unwrap())?;
+            fs::write(p, [])?;
+        }
+        Ok(Config {
+            root: root.into(),
+            ..Default::default()
+        })
+    }
+    #[test]
+    fn picked_files_survive_reload_and_missing_weights() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let id = "unet/flux1-dev.gguf";
+        let cfg = fixture(
+            root,
+            &[
+                id,
+                "unet/replacement.gguf",
+                "clip/a/custom.gguf",
+                "clip/b/custom.gguf",
+                "text_encoders/t5xxl.gguf",
+                "vae/ae.safetensors",
+                "loras/style.safetensors",
+            ],
+        )?;
+        let old = cfg.catalog()?;
+        assert_eq!(cfg.missing_count(&old, id), 1);
+        let edit = |clip: &str| {
+            BTreeMap::from([(
+                id.to_owned(),
+                BTreeMap::from([
+                    ("clip_l_path".into(), clip.into()),
+                    (
+                        "diffusion_model_path".into(),
+                        "unet/replacement.gguf".into(),
+                    ),
+                ]),
+            )])
+        };
+        assert!(cfg.edit_files(&old, &edit("custom.gguf")).is_err());
+        assert!(cfg.edit_files(&old, &edit("clip/absent.gguf")).is_err());
+        let (mut cfg, cat) = cfg.edit_files(&old, &edit("clip/b/custom.gguf"))?;
+        assert_eq!(cfg.missing_count(&cat, id), 0);
+        let mut preset = cat.find(id)?.defaults();
+        preset.loras.push(Lora {
+            name: "old.safetensors".into(),
+            weight: 0.6,
+            high: false,
+        });
+        cfg.presets.insert(id.into(), preset);
+        assert_eq!(cfg.missing_count(&cat, id), 1);
+        let (cfg, _) = cfg.edit_files(
+            &cat,
+            &BTreeMap::from([(
+                id.into(),
+                BTreeMap::from([(
+                    "preset/old.safetensors".into(),
+                    "loras/style.safetensors".into(),
+                )]),
+            )]),
+        )?;
+        cfg.save_to(root)?;
+        fs::remove_file(root.join(id))?;
+        let cfg = Config::read_from(root)?;
+        let cat = cfg.catalog()?;
+        assert_eq!(cfg.missing_count(&cat, id), 0);
+        let job = Request {
+            model: id.into(),
+            prompt: "test".into(),
+            ..Default::default()
+        }
+        .job(&cat, &cfg)?;
+        assert_eq!(
+            job.model.files["clip_l_path"],
+            root.join("clip/b/custom.gguf")
+        );
+        assert_eq!(
+            job.model.files["diffusion_model_path"],
+            root.join("unet/replacement.gguf")
+        );
+        assert_eq!(
+            job.adapters,
+            vec![(root.join("loras/style.safetensors"), 0.6, false)]
+        );
+        fs::remove_file(root.join("clip/b/custom.gguf"))?;
+        assert_eq!(cfg.missing_count(&cfg.catalog()?, id), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_workflow_can_be_activated_and_lora_replaced() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let cfg = fixture(
+            root,
+            &[
+                "unet/low.gguf",
+                "unet/high.gguf",
+                "text_encoders/encoder.gguf",
+                "vae/wan.safetensors",
+                "loras/a.safetensors",
+                "loras/b.safetensors",
+            ],
+        )?;
+        let cat = cfg.catalog()?;
+        assert_eq!(cfg.missing_count(&cat, WAN_T2V), 5);
+        let edits = BTreeMap::from([(
+            WAN_T2V.into(),
+            BTreeMap::from([
+                ("diffusion_model_path".into(), "unet/low.gguf".into()),
+                (
+                    "high_noise_diffusion_model_path".into(),
+                    "unet/high.gguf".into(),
+                ),
+                ("t5xxl_path".into(), "text_encoders/encoder.gguf".into()),
+                ("vae_path".into(), "vae/wan.safetensors".into()),
+                ("lora".into(), "loras/a.safetensors".into()),
+            ]),
+        )]);
+        let (mut cfg, cat) = cfg.edit_files(&cat, &edits)?;
+        assert_eq!(cfg.missing_count(&cat, WAN_T2V), 0);
+        cfg.presets
+            .insert(WAN_T2V.into(), cat.find(WAN_T2V)?.defaults());
+        let change = |name: &str| {
+            BTreeMap::from([(
+                WAN_T2V.into(),
+                BTreeMap::from([("lora".into(), name.into())]),
+            )])
+        };
+        let (cfg, cat) = cfg.edit_files(&cat, &change("loras/b.safetensors"))?;
+        let job = Request {
+            model: WAN_T2V.into(),
+            prompt: "test".into(),
+            ..Default::default()
+        }
+        .job(&cat, &cfg)?;
+        let file = root.join("loras/b.safetensors");
+        assert_eq!(
+            job.adapters,
+            vec![(file.clone(), 2.5, true), (file, 1.5, false)]
+        );
+        let (cfg, cat) = cfg.edit_files(&cat, &change(""))?;
+        assert!(cfg.missing_count(&cat, WAN_T2V) > 0);
+        Ok(())
+    }
+}

@@ -47,6 +47,13 @@ impl Studio {
             .bg(rgb(BG))
             .text_color(rgb(TEXT))
             .on_drop(cx.listener(|s, paths: &ExternalPaths, _, cx| {
+                if let Some(path) = paths.paths().first().filter(|p| film::is_video(p)) {
+                    if let Err(e) = s.set_image(path.clone(), false, cx) {
+                        s.fail(e);
+                    }
+                    cx.notify();
+                    return;
+                }
                 let images: Vec<PathBuf> = paths
                     .paths()
                     .iter()

@@ -104,6 +104,13 @@ impl Studio {
         mask: bool,
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        if !mask && film::is_video(&path) {
+            self.input(None, cx);
+            self.remember(path.clone(), true);
+            self.status = path.display().to_string();
+            self.show_video(path);
+            return Ok(());
+        }
         Self::validate_image(&path)?;
         if mask {
             self.status = size_status(t("마스크  ·  ", "Mask  ·  "), &path);

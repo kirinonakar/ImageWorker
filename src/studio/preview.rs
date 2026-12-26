@@ -2,6 +2,9 @@ use super::*;
 
 impl Studio {
     pub(super) fn preview(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        if let Some(editor) = &self.model_editor {
+            return self.model_panel(editor, cx);
+        }
         if self.mcp_open {
             return self.mcp_panel(cx);
         }
@@ -78,11 +81,11 @@ impl Studio {
                             .child(t("새 이미지 만들기", "Create a new image")),
                     )
                     .child(label(t(
-                        "아래에 프롬프트를 입력하거나 편집할 이미지를 열어 주세요.",
-                        "Type a prompt below or open an image to edit.",
+                        "아래에 프롬프트를 입력하거나 이미지나 동영상을 열어 주세요.",
+                        "Type a prompt below or open an image or video.",
                     )))
                     .child(
-                        button("open-center", t("이미지 열기", "Open image"), false)
+                        button("open-center", t("이미지·동영상 열기", "Open image or video"), false)
                             .on_click(cx.listener(|s, _, _, cx| s.open(false, cx))),
                     ),
             );

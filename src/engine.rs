@@ -446,7 +446,15 @@ impl Engine {
             opts.set("hires.cfg_scale", cfg)?;
             opts.set("hires.denoising_strength", j.model.hires_fix_denoise())?;
         }
-        opts.set("sample.steps", s.steps)?;
+        // The native video API adds high-noise steps to the low-noise count.
+        let high_steps = if j.model.wan_turbo() {
+            opts.set("sample.flow_shift", 8.0_f64)?;
+            opts.set("high_noise_sample.steps", s.steps / 2)?;
+            s.steps / 2
+        } else {
+            0
+        };
+        opts.set("sample.steps", s.steps - high_steps)?;
         opts.set("sample.guidance.txt_cfg", s.cfg)?;
         opts.set("sample.method", s.sampler.as_str())?;
         opts.set("sample.scheduler", s.scheduler.as_str())?;

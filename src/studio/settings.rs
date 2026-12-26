@@ -57,26 +57,13 @@ pub(super) fn display_name(id: &str) -> String {
 
 impl Studio {
     pub(super) fn select(&mut self, i: usize, cx: &mut Context<Self>) {
-        self.current = i;
-        if self.cat.models[i].video() {
-            self.region = None;
-            self.mask = None;
-            self.brush = None;
-        }
-        self.page = Page::Controls;
+        self.activate_model(i);
         let m = &self.cat.models[i];
         let changed = self.cfg.last != m.id;
         let keep_size = !m.video() && m.preset_lora.is_none();
         let hires_fix_ok = m.hires_fix_supported();
         self.cfg.last = m.id.clone();
-        self.status = if m.missing.is_empty() {
-            m.id.clone()
-        } else {
-            tr!("누락 {:?}", "missing {:?}", m.missing)
-        };
-        self.error = !m.missing.is_empty();
         self.load(self.cfg.settings(m), cx);
-        // 지원하지 않는 패밀리로 바꾸면 Hires fix를 끈다.
         if !hires_fix_ok {
             self.settings.hires_fix = false;
         }
@@ -86,6 +73,22 @@ impl Studio {
         if changed && let Err(e) = self.cfg.save() {
             self.fail(e)
         }
+    }
+    pub(super) fn activate_model(&mut self, i: usize) {
+        self.current = i;
+        if self.cat.models[i].video() {
+            self.region = None;
+            self.mask = None;
+            self.brush = None;
+        }
+        self.page = Page::Controls;
+        let m = &self.cat.models[i];
+        self.status = if m.missing.is_empty() {
+            m.id.clone()
+        } else {
+            tr!("누락 {:?}", "missing {:?}", m.missing)
+        };
+        self.error = !m.missing.is_empty();
     }
     /// 업스케일 모델 선택을 저장해 다음 실행에서도 이어지게 한다.
     pub(super) fn remember_upscale(&mut self, id: String) {
@@ -101,6 +104,13 @@ impl Studio {
         }
     }
     pub(super) fn load(&mut self, s: Settings, cx: &mut Context<Self>) {
+        self.load_fields(s, cx);
+        if !self.cfg.upscale.is_empty() && self.cat.upscalers.contains_key(&self.cfg.upscale) {
+            self.settings.upscale = self.cfg.upscale.clone();
+        }
+        self.apply_input_size(cx);
+    }
+    pub(super) fn load_fields(&mut self, s: Settings, cx: &mut Context<Self>) {
         self.fields.clear();
         for (k, v) in json!(&s).as_object().unwrap() {
             if v.is_number() || k == "sampler" || k == "scheduler" {
@@ -137,11 +147,7 @@ impl Studio {
         self.ratio_open = false;
         self.open_choice = None;
         self.settings = s;
-        if !self.cfg.upscale.is_empty() && self.cat.upscalers.contains_key(&self.cfg.upscale) {
-            self.settings.upscale = self.cfg.upscale.clone();
-        }
         self.sync_video_fields(cx);
-        self.apply_input_size(cx);
     }
     pub(super) fn read(&self, cx: &App) -> Result<Settings> {
         let mut v = json!(&self.settings);

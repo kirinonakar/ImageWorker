@@ -1,0 +1,353 @@
+use super::*;
+
+impl Studio {
+    fn snapshot_workflow(&self, cx: &App) -> Result<Workflow> {
+        let model = self
+            .cat
+            .models
+            .get(self.current)
+            .context(t("모델 없음", "No model"))?;
+        let settings = self.read(cx)?;
+        settings.validate(model)?;
+        Ok(Workflow {
+            model: model.id.clone(),
+            settings,
+            prompt: self.prompt.read(cx).text(),
+            negative: self.negative.read(cx).text(),
+            count: self.count,
+            enhance: self.enhance,
+            landscape: self.landscape,
+        })
+    }
+
+    fn save_workflow(&mut self, cx: &App) -> Result<()> {
+        let text = self.workflow_name.read(cx).text();
+        let name = text.trim();
+        ensure!(
+            !name.is_empty() && !name.contains(char::is_control),
+            t(
+                "워크플로우 이름을 한 줄로 입력하세요",
+                "Enter a single-line workflow name"
+            )
+        );
+        ensure!(
+            !self.cfg.workflows.contains_key(name),
+            t("이미 사용 중인 이름입니다", "Workflow name already in use")
+        );
+        let workflow = self.snapshot_workflow(cx)?;
+        let mut cfg = self.cfg.clone();
+        cfg.workflows.insert(name.to_owned(), workflow);
+        cfg.save()?;
+        self.cfg = cfg;
+        self.page = Page::Controls;
+        self.error = false;
+        self.status = tr!("워크플로우 저장 완료 · {}", "Workflow saved · {}", name);
+        Ok(())
+    }
+
+    fn load_workflow(&mut self, name: &str, cx: &mut Context<Self>) -> Result<()> {
+        ensure!(
+            self.enhance_generate.is_none(),
+            t("프롬프트 확장 중입니다", "Enhancing prompt")
+        );
+        let w = self
+            .cfg
+            .workflows
+            .get(name)
+            .context(t("워크플로우 없음", "Workflow not found"))?
+            .clone();
+        let i = self
+            .cat
+            .models
+            .iter()
+            .position(|m| m.id == w.model)
+            .context(tr!(
+                "모델을 찾을 수 없습니다 · {}",
+                "Model not found · {}",
+                w.model
+            ))?;
+        w.settings.validate(&self.cat.models[i])?;
+        ensure!(
+            matches!(w.count, 1 | 2 | 4 | 8),
+            t("연속 생성 횟수 오류", "Invalid batch count")
+        );
+        if let Some(l) = w
+            .settings
+            .loras
+            .iter()
+            .find(|l| !self.cat.loras.contains_key(&l.name))
+        {
+            anyhow::bail!("{}", tr!("LoRA 누락 · {}", "Missing LoRA · {}", l.name));
+        }
+        if self.cfg.last != w.model {
+            let mut cfg = self.cfg.clone();
+            cfg.last = w.model;
+            cfg.save()?;
+            self.cfg = cfg;
+        }
+        self.activate_model(i);
+        // Restore exact dimensions and upscaler, skipping automatic input and preset overrides.
+        self.load_fields(w.settings, cx);
+        self.prompt.update(cx, |f, cx| f.set_text(w.prompt, cx));
+        self.negative.update(cx, |f, cx| f.set_text(w.negative, cx));
+        self.prompt_undo = None;
+        self.count = w.count;
+        self.enhance = w.enhance;
+        self.landscape = w.landscape;
+        self.deleting_workflow = None;
+        if !self.error {
+            self.status = tr!("워크플로우 불러옴 · {}", "Workflow loaded · {}", name);
+        }
+        Ok(())
+    }
+
+    fn delete_workflow(&mut self, name: &str) -> Result<()> {
+        let mut cfg = self.cfg.clone();
+        cfg.workflows.remove(name);
+        cfg.save()?;
+        self.cfg = cfg;
+        self.deleting_workflow = None;
+        self.error = false;
+        self.status = tr!("워크플로우 삭제 완료 · {}", "Workflow deleted · {}", name);
+        Ok(())
+    }
+
+    pub(super) fn workflow_form(&self, cx: &mut Context<Self>) -> Div {
+        column()
+            .child(t("워크플로우로 저장", "Save as workflow"))
+            .child(label(t("워크플로우 이름", "Workflow name")))
+            .child(self.workflow_name.clone())
+            .child(
+                row()
+                    .child(
+                        button("workflow-save", t("저장", "Save"), true)
+                            .flex_1()
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                if let Err(e) = s.save_workflow(cx) {
+                                    s.fail(e);
+                                }
+                                cx.notify()
+                            })),
+                    )
+                    .child(
+                        button("workflow-cancel", t("취소", "Cancel"), false)
+                            .flex_1()
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.page = Page::Controls;
+                                cx.notify()
+                            })),
+                    ),
+            )
+    }
+
+    pub(super) fn catalog_tabs(&self, cx: &mut Context<Self>) -> Div {
+        row().children(
+            [
+                ("models-tab", t("모델", "Models"), Page::Models),
+                (
+                    "workflows-tab",
+                    t("워크플로우", "Workflows"),
+                    Page::Workflows,
+                ),
+            ]
+            .into_iter()
+            .map(|(id, title, page)| {
+                button(id, title, self.page == page)
+                    .flex_1()
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.page = page;
+                        s.deleting_workflow = None;
+                        s.search.update(cx, |f, cx| f.clear(cx));
+                        cx.notify()
+                    }))
+            }),
+        )
+    }
+
+    pub(super) fn workflow_list(&self, query: &str, cx: &mut Context<Self>) -> Stateful<Div> {
+        let mut list = column()
+            .id("workflow-list")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll();
+        let mut empty = true;
+        for (i, (name, w)) in self.cfg.workflows.iter().enumerate() {
+            if !name.to_lowercase().contains(query) && !w.model.to_lowercase().contains(query) {
+                continue;
+            }
+            empty = false;
+            let load = name.clone();
+            let delete = name.clone();
+            let confirming = self.deleting_workflow.as_ref() == Some(name);
+            let mut card = column()
+                .flex_none()
+                .rounded(px(8.))
+                .bg(rgb(0x232b36))
+                .p(px(9.))
+                .child(
+                    div()
+                        .id(("workflow-title", i))
+                        .truncate()
+                        .tooltip(tip(name.clone()))
+                        .child(name.clone()),
+                )
+                .child(label(w.model.clone()).truncate())
+                .child(label(format!(
+                    "{} × {}   ·   LoRA {}",
+                    w.settings.width,
+                    w.settings.height,
+                    w.settings.loras.len()
+                )));
+            if confirming {
+                card = card.child(label(t(
+                    "이 워크플로우를 삭제할까요?",
+                    "Delete this workflow?",
+                )));
+            }
+            list = list.child(
+                card.child(
+                    row()
+                        .child(
+                            button(
+                                ("workflow-load", i),
+                                if confirming {
+                                    t("취소", "Cancel")
+                                } else {
+                                    t("불러오기", "Load")
+                                },
+                                false,
+                            )
+                            .flex_1()
+                            .on_click(cx.listener(
+                                move |s, _, _, cx| {
+                                    if confirming {
+                                        s.deleting_workflow = None;
+                                    } else if let Err(e) = s.load_workflow(&load, cx) {
+                                        s.fail(e);
+                                    }
+                                    cx.notify()
+                                },
+                            )),
+                        )
+                        .child(
+                            button(("workflow-delete", i), t("삭제", "Delete"), false)
+                                .text_color(rgb(0xff908b))
+                                .on_click(cx.listener(move |s, _, _, cx| {
+                                    if confirming {
+                                        if let Err(e) = s.delete_workflow(&delete) {
+                                            s.fail(e);
+                                        }
+                                    } else {
+                                        s.deleting_workflow = Some(delete.clone());
+                                    }
+                                    cx.notify()
+                                })),
+                        ),
+                ),
+            );
+        }
+        if empty {
+            list = list.child(label(if self.cfg.workflows.is_empty() {
+                t("저장된 워크플로우가 없습니다", "No saved workflows")
+            } else {
+                t("검색 결과가 없습니다", "No matches")
+            }));
+        }
+        list
+    }
+}
+
+#[cfg(all(test, feature = "render-tests"))]
+#[core::prelude::v1::test]
+fn workflow_round_trip() -> Result<()> {
+    // Isolate settings.json without changing the environment of concurrent tests.
+    if std::env::var_os("IW_WORKFLOW_TEST_CHILD").is_none() {
+        let dir = tempfile::tempdir()?;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .arg("workflows::workflow_round_trip")
+            .env("IMAGEWORKER_HOME", dir.path())
+            .env("IW_WORKFLOW_TEST_CHILD", "1")
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
+    let mut app = HeadlessAppContext::new(gpui_platform::current_platform(true).text_system());
+    let handle = app.open_window(size(px(1240.), px(850.)), |_, cx| {
+        cx.new(|cx| {
+            let s = Studio::new(cx);
+            s.events.close();
+            s
+        })
+    })?;
+    handle.update(&mut app, |s, _, cx| -> Result<()> {
+        let model = Model {
+            id: "demo".into(),
+            family: Family::Sdxl,
+            missing: vec![],
+            files: Default::default(),
+            preset_lora: None,
+        };
+        let mut settings = model.defaults();
+        settings.width = 1152;
+        settings.height = 896;
+        settings.loras.push(Lora {
+            name: "detail".into(),
+            weight: 1.,
+            high: false,
+        });
+        s.cat.models.push(model);
+        s.load_fields(settings, cx);
+        s.fields["l0"].update(cx, |f, cx| f.set_text("0.65", cx));
+        s.fields["steps"].update(cx, |f, cx| f.set_text("17", cx));
+        s.prompt.update(cx, |f, cx| f.set_text("하늘\nblue", cx));
+        s.negative.update(cx, |f, cx| f.set_text("blur", cx));
+        s.count = 4;
+        s.enhance = true;
+        assert!(s.save_workflow(cx).is_err());
+        s.workflow_name
+            .update(cx, |f, cx| f.set_text("  풍경  ", cx));
+        s.save_workflow(cx)?;
+        s.prompt.update(cx, |f, cx| f.clear(cx));
+        assert!(s.save_workflow(cx).is_err());
+        s.cfg = Config::read()?;
+        s.load(s.cat.models[0].defaults(), cx);
+        s.count = 1;
+        s.enhance = false;
+        s.negative.update(cx, |f, cx| f.clear(cx));
+        assert!(s.load_workflow("풍경", cx).is_err());
+        assert_eq!(s.prompt.read(cx).text(), "");
+        s.cat
+            .loras
+            .insert("detail".into(), "detail.safetensors".into());
+        s.load_workflow("풍경", cx)?;
+        let restored = s.snapshot_workflow(cx)?;
+        assert_eq!(restored.settings, s.cfg.workflows["풍경"].settings);
+        assert_eq!(restored.settings.steps, 17);
+        assert_eq!(restored.settings.loras[0].weight, 0.65);
+        assert_eq!(restored.count, 4);
+        assert!(restored.enhance);
+        assert_eq!(restored.prompt, "하늘\nblue");
+        assert_eq!(restored.negative, "blur");
+        assert!(s.cfg.presets.is_empty());
+        Ok(())
+    })??;
+    for (page, deleting) in [
+        (Page::SaveWorkflow, None),
+        (Page::Workflows, None),
+        (Page::Workflows, Some("풍경".to_owned())),
+    ] {
+        handle.update(&mut app, |s, _, cx| {
+            s.page = page;
+            s.deleting_workflow = deleting;
+            cx.notify();
+        })?;
+        app.run_until_parked();
+        app.update_window(handle.into(), |_, window, cx| window.draw(cx).clear(cx))?;
+    }
+    handle.update(&mut app, |s, _, _| -> Result<()> {
+        s.delete_workflow("풍경")?;
+        assert!(Config::read()?.workflows.is_empty());
+        Ok(())
+    })??;
+    Ok(())
+}

@@ -143,7 +143,7 @@ fn main() -> Result<()> {
         cfg.output = dir
     }
     // MCP·배치는 잘못된 모델 폴더에서도 연결을 유지하고 요청 시점에 오류를 돌려준다.
-    let cat = Catalog::scan(&cfg.root);
+    let cat = cfg.catalog();
     let mut session = Session::default();
     session.set_cuda(cfg.cuda.clone());
     match cli.cmd {

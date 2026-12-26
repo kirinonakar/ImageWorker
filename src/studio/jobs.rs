@@ -66,7 +66,6 @@ impl Studio {
             self.region.filter(|_| self.mask.is_none()),
         )?;
         self.prompt_undo = Some(prompt);
-        self.enhance_generate = generate;
         self.loading = job
             .llm_path
             .file_name()
@@ -78,6 +77,7 @@ impl Studio {
             .unwrap_or_else(|| "MOSS".into());
         self.cancel.store(false, Ordering::Relaxed);
         self.commands.send(Command::Enhance(job))?;
+        self.enhance_generate = Some(generate);
         self.busy = true;
         self.error = false;
         self.started = Some(Instant::now());
@@ -273,6 +273,23 @@ impl Studio {
             None => Ok(()),
         }
     }
+    pub(super) fn interpolate(&mut self) -> Result<()> {
+        ensure!(!self.busy, t("이미 작업 중입니다", "Already working"));
+        let input = self.result.clone().filter(|_| self.video_result && !self.source)
+            .context(t("동영상을 열어주세요", "Open a video"))?;
+        let output = unique_path(self.cfg.output_dir().join(format!("iw_{}-film2x.mp4", file_stamp())));
+        self.cancel.store(false, Ordering::Relaxed);
+        self.commands.send(Command::Film(self.cfg.root.clone(), input, std::path::absolute(output)?))?;
+        self.player = None;
+        self.busy = true;
+        self.warm = false;
+        self.error = false;
+        self.started = Some(Instant::now());
+        self.progress = None;
+        self.status = t("FILM 준비 중…", "Preparing FILM…").into();
+        Ok(())
+    }
+
     /// 편집 툴바에서 현재 이미지를 입력한 MP 크기로 Lanczos 리사이즈한다.
     pub(super) fn resize(&mut self, cx: &mut Context<Self>) -> Result<()> {
         ensure!(!self.busy, t("이미 작업 중입니다", "Already working"));

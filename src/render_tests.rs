@@ -343,6 +343,31 @@ fn black_brush_opacity_and_transparency() {
 }
 
 #[core::prelude::v1::test]
+fn video_open_and_close() -> Result<()> {
+    let mut app = HeadlessAppContext::new(gpui_platform::current_platform(true).text_system());
+    let handle = app.open_window(size(px(1240.), px(850.)), |_, cx| cx.new(|cx| {
+        let s = Studio::new(cx);
+        s.events.close();
+        s
+    }))?;
+    let dir = tempfile::tempdir()?;
+    let clip = dir.path().join("clip.MP4");
+    handle.update(&mut app, |s, _, cx| -> Result<()> {
+        assert!(s.set_image(clip.clone(), true, cx).is_err());
+        s.set_image(clip.clone(), false, cx)?;
+        assert!(s.video_result && !s.source && s.input.is_none());
+        assert_eq!(s.result.as_ref(), Some(&clip));
+        assert_eq!(s.history[0], (clip.clone(), true));
+        let _ = s.toolbar(cx);
+        s.input(None, cx);
+        assert!(!s.video_result && s.result.is_none());
+        assert!(s.interpolate().is_err());
+        Ok(())
+    })??;
+    Ok(())
+}
+
+#[core::prelude::v1::test]
 fn history_thumbnail_reclick() -> Result<()> {
     let mut app = HeadlessAppContext::new(gpui_platform::current_platform(true).text_system());
     let handle = app.open_window(size(px(1240.), px(850.)), |_, cx| cx.new(|cx| {

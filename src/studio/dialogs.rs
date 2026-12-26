@@ -122,9 +122,19 @@ impl Studio {
                     .border_1()
                     .border_color(rgb(BORDER))
                     .child(
+                        menu_item("menu-model-files", t("모델 설정", "Model settings"), self.model_editor.is_some())
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.settings_open = false;
+                                s.mcp_open = false;
+                                s.open_model_editor();
+                                cx.notify()
+                            })),
+                    )
+                    .child(
                         menu_item("menu-mcp", t("MCP 설정", "MCP Settings"), self.mcp_open)
                             .on_click(cx.listener(|s, _, _, cx| {
                                 s.settings_open = false;
+                                s.model_editor = None;
                                 s.mcp_open = true;
                                 cx.notify()
                             })),

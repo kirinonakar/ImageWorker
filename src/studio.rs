@@ -10,6 +10,7 @@ mod header;
 mod inputs;
 mod jobs;
 mod layout;
+mod model_files;
 mod playback;
 mod preview;
 mod settings;
@@ -18,6 +19,7 @@ mod toolbar;
 mod viewport;
 mod widgets;
 mod worker;
+mod workflows;
 
 use crate::editor::BlockEditor;
 use anyhow::{Context as _, Result, ensure};
@@ -57,6 +59,8 @@ use worker::{Command, Event, spawn_monitor, spawn_worker};
 enum Page {
     Controls,
     Models,
+    Workflows,
+    SaveWorkflow,
     Loras,
     Upscalers,
 }
@@ -71,6 +75,8 @@ pub(super) struct Studio {
     prompt: Field,
     negative: Field,
     search: Field,
+    workflow_name: Field,
+    deleting_workflow: Option<String>,
     input: Option<PathBuf>,
     /// 현재 레퍼런스 모델에서 함께 선택한 추가 이미지. input이 첫 장이다.
     refs: Vec<PathBuf>,
@@ -160,12 +166,13 @@ pub(super) struct Studio {
     frames_synced: String,
     fps_synced: String,
     title_dark: bool,
+    model_editor: Option<model_files::Editor>,
     mcp_open: bool,
     settings_open: bool,
     about_open: bool,
     enhance: bool,
     /// 확장 후 바로 생성을 이어갈지 여부.
-    enhance_generate: bool,
+    enhance_generate: Option<bool>,
     /// 확장으로 덮어쓰기 전 프롬프트. 되돌리기에 사용한다.
     prompt_undo: Option<String>,
     started: Option<Instant>,
@@ -268,6 +275,8 @@ impl Studio {
             cat: Catalog::default(),
             current: 0,
             page: Page::Controls,
+            workflow_name: field("", cx),
+            deleting_workflow: None,
             settings: settings.clone(),
             fields: BTreeMap::new(),
             prompt: cx.new(|cx| {
@@ -342,11 +351,12 @@ impl Studio {
             frames_synced: String::new(),
             fps_synced: String::new(),
             title_dark: false,
+            model_editor: None,
             mcp_open: false,
             settings_open: false,
             about_open: false,
             enhance: false,
-            enhance_generate: false,
+            enhance_generate: None,
             prompt_undo: None,
             started: None,
             progress: None,

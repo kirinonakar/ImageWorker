@@ -9,6 +9,7 @@ use std::{
 };
 use walkdir::WalkDir;
 pub mod engine;
+pub mod film;
 pub mod media;
 pub mod session;
 pub mod sysmon;
@@ -376,6 +377,16 @@ pub struct SizeChoice {
     pub landscape: bool,
 }
 #[derive(Clone, Serialize, Deserialize, Debug)]
+pub struct Workflow {
+    pub model: String,
+    pub settings: Settings,
+    pub prompt: String,
+    pub negative: String,
+    pub count: u32,
+    pub enhance: bool,
+    pub landscape: bool,
+}
+#[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct Config {
     pub root: PathBuf,
     #[serde(default)]
@@ -384,6 +395,10 @@ pub struct Config {
     pub size: Option<SizeChoice>,
     #[serde(default)]
     pub presets: BTreeMap<String, Settings>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub workflows: BTreeMap<String, Workflow>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_files: BTreeMap<String, BTreeMap<String, String>>,
     #[serde(default)]
     pub last: String,
     /// Last upscale model chosen in the editor toolbar.
@@ -409,6 +424,8 @@ impl Default for Config {
             output: PathBuf::new(),
             size: None,
             presets: BTreeMap::new(),
+            workflows: BTreeMap::new(),
+            model_files: BTreeMap::new(),
             last: String::new(),
             upscale: String::new(),
             lang: None,
@@ -418,6 +435,9 @@ impl Default for Config {
     }
 }
 impl Config {
+    pub fn catalog(&self) -> Result<Catalog> {
+        Catalog::scan_config(self)
+    }
     pub fn output_dir(&self) -> PathBuf {
         if self.output.as_os_str().is_empty() {
             home().join("output")
@@ -483,7 +503,14 @@ const PH3: &str = "p_h3_image";
 const PIKA_FL: &str = "pika_h3_flex_fl2va";
 const PIKA_REF: &str = "pika_h3_flex_ref2va";
 
+const WAN_T2V: &str = "wan2.2_t2v_turbo";
+const WAN_I2V: &str = "wan2.2_i2v_turbo";
+
 impl Model {
+    fn wan_turbo(&self) -> bool {
+        matches!(self.id.as_str(), WAN_T2V | WAN_I2V)
+    }
+
     pub fn input_size(&self, path: &Path) -> Option<(u32, u32)> {
         if self.id != PIKA_FL {
             return None;
@@ -614,6 +641,23 @@ impl Model {
             upscale_scale: 2.,
         };
         if let Some(name) = &self.preset_lora {
+            if self.wan_turbo() {
+                settings.width = 1280;
+                settings.height = 720;
+                settings.frames = if self.id == WAN_I2V { 49 } else { 33 };
+                settings.steps = 4;
+                settings.cfg = 1.;
+                settings.sampler = "euler".into();
+                settings.scheduler = "simple".into();
+                for (high, weight) in [(true, 2.5), (false, 1.5)] {
+                    settings.loras.push(Lora {
+                        name: name.clone(),
+                        weight,
+                        high,
+                    });
+                }
+                return settings;
+            }
             settings.loras.push(Lora {
                 name: name.clone(),
                 weight: 1.,
@@ -642,6 +686,8 @@ const MOSS_TOKENIZER: &str = "tokenizer_qwen3.5.json";
 #[derive(Default, Serialize, Debug)]
 pub struct Catalog {
     #[serde(skip)]
+    pub combinations: BTreeMap<String, Vec<ModelFile>>,
+    #[serde(skip)]
     moss_llm: Option<PathBuf>,
     #[serde(skip)]
     moss_tokenizer: Option<PathBuf>,
@@ -649,8 +695,16 @@ pub struct Catalog {
     pub loras: BTreeMap<String, PathBuf>,
     pub upscalers: BTreeMap<String, Upscaler>,
 }
+mod model_files;
+pub use model_files::ModelFile;
+use model_files::Resolver;
+
 impl Catalog {
     pub fn scan(root: &Path) -> Result<Self> {
+        Config { root: root.into(), ..Default::default() }.catalog()
+    }
+    fn scan_config(cfg: &Config) -> Result<Self> {
+        let root = &cfg.root;
         ensure!(
             root.is_dir(),
             "{}",
@@ -728,11 +782,26 @@ impl Catalog {
                 );
             }
         }
-        let highs: Vec<_> = weights
+        let resolver = Resolver::new(cfg, &root, &cat.loras);
+        // Preserve the workflow identity and family when its original weight is renamed.
+        let scanned = weights.len();
+        for id in cfg.model_files.keys()
+            .chain(cfg.presets.keys())
+            .chain(std::iter::once(&cfg.last))
+        {
+            if matches!(id.split('/').next(), Some("checkpoints" | "diffusion_models" | "unet"))
+                && !id.contains(['\\', ':'])
+                && id.split('/').all(|part| !matches!(part, "" | "." | ".."))
+                && !weights.iter().any(|(key, _, _)| key == id)
+            {
+                weights.push((id.clone(), id.rsplit('/').next().unwrap().to_lowercase(), root.join(id)));
+            }
+        }
+        let highs: Vec<_> = weights[..scanned]
             .iter()
             .filter(|(_, n, _)| n.contains("wan2.2") && n.contains("high"))
             .collect();
-        for (id, n, p) in &weights {
+        for (i, (id, n, p)) in weights.iter().enumerate() {
             let xl = id.to_lowercase().contains("xl");
             let family = if id.starts_with("checkpoints/") {
                 if xl { Sdxl } else { Sd15 }
@@ -784,17 +853,19 @@ impl Catalog {
                 missing: vec![],
                 preset_lora: None,
             };
-            if id.starts_with("checkpoints/") {
-                m.files.insert("model_path".into(), p.clone());
+            let rows = cat.combinations.entry(id.clone()).or_default();
+            let primary = if id.starts_with("checkpoints/") {
+                "model_path"
             } else {
-                m.files.insert("diffusion_model_path".into(), p.clone());
+                "diffusion_model_path"
+            };
+            resolver.bind(&mut m, rows, primary, id, (i < scanned).then_some(p));
+            if primary == "diffusion_model_path" {
                 let mut part = |key: &str, prefix: &str| {
-                    if let Some((_, path)) = parts.iter().find(|(name, _)| name.starts_with(prefix))
-                    {
-                        m.files.insert(key.into(), path.clone());
-                    } else {
-                        m.missing.push(prefix.to_owned())
-                    }
+                    let file = parts.iter()
+                        .find(|(name, _)| name.starts_with(prefix))
+                        .map(|(_, p)| p);
+                    resolver.bind(&mut m, rows, key, prefix, file);
                 };
                 let (llm, vae) = match family {
                     Sdxl => {
@@ -837,29 +908,29 @@ impl Catalog {
                         ("llm_path", MOSS_LLM, &cat.moss_llm),
                         ("tokenizer", MOSS_TOKENIZER, &cat.moss_tokenizer),
                     ] {
-                        if let Some(path) = file {
-                            m.files.insert(key.into(), path.clone());
-                        } else {
-                            m.missing.push(name.into());
-                        }
+                        resolver.bind(&mut m, rows, key, name, file.as_ref());
                     }
                 }
                 if family == Wan22 {
-                    if let Some((_, _, path)) = highs
-                        .iter()
-                        .find(|(_, h, _)| h.contains("i2v") == n.contains("i2v"))
-                    {
-                        m.files
-                            .insert("high_noise_diffusion_model_path".into(), path.clone());
-                    } else {
-                        m.missing.push("Wan high noise".into())
-                    }
+                    let high = highs.iter().find(|(_, h, _)| h.contains("i2v") == n.contains("i2v"))
+                        .map(|(_, _, p)| p);
+                    resolver.bind(&mut m, rows, "high_noise_diffusion_model_path", "Wan high noise", high);
                 }
             }
             cat.models.push(m);
         }
         // Each workflow is independently selectable even when it shares the diffusion weights.
         for (id, base, lora) in [
+            (
+                WAN_T2V,
+                "t2v",
+                "lightx2v_T2V_14B_cfg_step_distill_v2_lora_rank256_bf16.safetensors",
+            ),
+            (
+                WAN_I2V,
+                "i2v",
+                "lightx2v_I2V_14B_480p_cfg_step_distill_rank256_bf16.safetensors",
+            ),
             (PH3, "fl2va", "p-h3-image_lora_bf16.safetensors"),
             (PIKA_FL, "fl2va", "pika_h3_flex_fl2va_v1_bf16.safetensors"),
             (
@@ -868,36 +939,51 @@ impl Catalog {
                 "pika_h3_flex_ref2va_v1_bf16.safetensors",
             ),
         ] {
-            let Some((name, _)) = cat
-                .loras
-                .iter()
-                .find(|(_, p)| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(lora)))
-            else {
-                continue;
-            };
-            let filename = format!("minimax_h3_{base}_pruned_int8_convrot.safetensors");
+            let adapter = cat.loras.values()
+                .find(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(lora)));
             let mut model = Model {
                 id: id.into(),
-                family: if id == PH3 { MiniMaxH3Image } else { MiniMaxH3 },
+                family: match id {
+                    PH3 => MiniMaxH3Image,
+                    WAN_T2V | WAN_I2V => Wan22,
+                    _ => MiniMaxH3,
+                },
                 files: BTreeMap::new(),
                 missing: vec![],
-                preset_lora: Some(name.clone()),
+                preset_lora: None,
             };
+            let rows = cat.combinations.entry(id.into()).or_default();
+            resolver.bind(&mut model, rows, "lora", lora, adapter);
+            let enabled = model.preset_lora.is_some() || cfg.model_files.contains_key(id);
+            let family = model.family;
             let mut require = |key: &str, file: &str, path: Option<&PathBuf>| {
-                if let Some(path) = path {
-                    model.files.insert(key.into(), path.clone());
-                } else {
-                    model.missing.push(file.into());
-                }
+                resolver.bind(&mut model, rows, key, file, path);
             };
-            require(
-                "diffusion_model_path",
-                &filename,
-                weights
-                    .iter()
-                    .find(|(_, n, _)| n == &filename)
-                    .map(|(_, _, p)| p),
-            );
+            let mut weight = |key: &str, file: &str| {
+                require(
+                    key,
+                    file,
+                    weights[..scanned]
+                        .iter()
+                        .find(|(_, n, _)| n == file)
+                        .map(|(_, _, p)| p),
+                )
+            };
+            if family == Wan22 {
+                weight(
+                    "diffusion_model_path",
+                    &format!("wan2.2_{base}_low_noise_14b_q4_k_m.gguf"),
+                );
+                weight(
+                    "high_noise_diffusion_model_path",
+                    &format!("wan2.2-{base}-a14b-highnoise-q4_k_m.gguf"),
+                );
+            } else {
+                weight(
+                    "diffusion_model_path",
+                    &format!("minimax_h3_{base}_pruned_int8_convrot.safetensors"),
+                );
+            }
             let mut part = |key: &str, file: &str| {
                 require(
                     key,
@@ -905,6 +991,14 @@ impl Catalog {
                     parts.iter().find(|(n, _)| n == file).map(|(_, p)| p),
                 )
             };
+            if family == Wan22 {
+                part("t5xxl_path", "umt5_xxl_fp8_e4m3fn_scaled.safetensors");
+                part("vae_path", "wan_2.1_vae.safetensors");
+                if enabled {
+                    cat.models.push(model);
+                }
+                continue;
+            }
             // The bundled loader cannot decode the 32B NVFP4-AWQ block scales.
             // P-H3 includes the 4B -> 5120 connector used by the H3 video runner.
             part(
@@ -917,7 +1011,9 @@ impl Catalog {
                 part("vae_path", "minimax_h3_video_vae_int8_convrot.safetensors");
                 part("audio_vae_path", "minimax_h3_audio_vae_fp32.safetensors");
             }
-            cat.models.push(model);
+            if enabled {
+                cat.models.push(model);
+            }
         }
         cat.models.sort_by_key(|m| {
             (
@@ -996,7 +1092,12 @@ impl Catalog {
             tr!("모델을 선택하세요", "Select a model")
         );
         let q = query.to_lowercase();
+        // Preserve the existing CLI shortcuts for the original Wan weights.
+        let base_wan = matches!(q.as_str(), "wan2.2_t2v" | "wan2.2_i2v");
         let mut hits = self.models.iter().filter(|m| {
+            if base_wan && m.wan_turbo() {
+                return false;
+            }
             m.id.to_lowercase().contains(&q) || format!("{:?}", m.family).to_lowercase() == q
         });
         let m = hits
@@ -1579,6 +1680,62 @@ pub fn upscaler_architecture(path: &Path) -> Option<(&'static str, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wan_turbo_workflows() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        for file in [
+            "unet/wan2.2_t2v_low_noise_14B_Q4_K_M.gguf",
+            "unet/wan2.2_i2v_low_noise_14B_Q4_K_M.gguf",
+            "unet/Wan2.2-T2V-A14B-HighNoise-Q4_K_M.gguf",
+            "unet/Wan2.2-I2V-A14B-HighNoise-Q4_K_M.gguf",
+            "text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+            "vae/wan_2.1_vae.safetensors",
+            "loras/WAN/lightx2v_T2V_14B_cfg_step_distill_v2_lora_rank256_bf16.safetensors",
+            "loras/WAN/lightx2v_I2V_14B_480p_cfg_step_distill_rank256_bf16.safetensors",
+        ] {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, [])?;
+        }
+        let cat = Catalog::scan(root)?;
+        let cfg = Config::read_from(root)?;
+        let input = root.join("input.png");
+        image::RgbImage::new(16, 9).save(&input)?;
+        for (id, mode, frames) in [(WAN_T2V, "T2V", 33), (WAN_I2V, "I2V", 49)] {
+            let job = Request {
+                model: id.into(),
+                input: (id == WAN_I2V).then(|| input.clone()),
+                prompt: "test".into(),
+                ..Default::default()
+            }
+            .job(&cat, &cfg)?;
+            let s = job.settings;
+            assert_eq!(
+                (s.width, s.height, s.frames, s.fps),
+                (1280, 720, frames, 16)
+            );
+            assert_eq!((s.steps, s.cfg), (4, 1.));
+            assert_eq!(s.sampler, "euler");
+            assert_eq!(s.scheduler, "simple");
+            assert!(
+                job.model.files["high_noise_diffusion_model_path"]
+                    .to_string_lossy()
+                    .contains(mode)
+            );
+            assert!(s.loras[0].name.starts_with(&format!("WAN/lightx2v_{mode}")));
+            let path = cat.loras[&s.loras[0].name].clone();
+            assert_eq!(
+                job.adapters,
+                vec![(path.clone(), 2.5, true), (path, 1.5, false)]
+            );
+            let base = cat.find(id.trim_end_matches("_turbo"))?;
+            assert_eq!(base.defaults().steps, 20);
+            assert!(base.defaults().loras.is_empty());
+        }
+        Ok(())
+    }
+
     #[test]
     fn h3_workflow_models() -> Result<()> {
         let dir = tempfile::tempdir()?;

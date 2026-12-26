@@ -9,11 +9,7 @@ impl Studio {
                 if let Some(path) = root {
                     cfg.root = path;
                 }
-                let cat = Catalog::scan(&cfg.root)?;
-                ensure!(
-                    !cat.models.is_empty(),
-                    t("지원하는 모델이 없습니다", "No supported models found")
-                );
+                let cat = cfg.catalog()?;
                 Ok((cfg, cat))
             })()));
         });
@@ -31,7 +27,7 @@ impl Studio {
                 self.busy = false;
                 self.progress = None;
                 self.started = None;
-                let generate = std::mem::take(&mut self.enhance_generate);
+                let generate = self.enhance_generate.take().unwrap_or(false);
                 match result {
                     _ if self.cancel.load(Ordering::Relaxed) => {
                         // Stop may race the last token/event: keep the original prompt and never dispatch.
@@ -103,13 +99,19 @@ impl Studio {
                         .update(cx, |f, cx| f.set_text(fmt_num(mp), cx));
                 }
                 self.cat = cat;
-                self.select(self.current, cx);
-                self.status = tr!(
-                    "모델 {}개   ·   LoRA {}개",
-                    "{} models   ·   {} LoRAs",
-                    self.cat.models.len(),
-                    self.cat.loras.len()
-                );
+                self.model_editor = None;
+                if self.cat.models.is_empty() {
+                    self.error = true;
+                    self.status = t("지원하는 모델이 없습니다", "No supported models found").into();
+                } else {
+                    self.select(self.current, cx);
+                    self.status = tr!(
+                        "모델 {}개   ·   LoRA {}개",
+                        "{} models   ·   {} LoRAs",
+                        self.cat.models.len(),
+                        self.cat.loras.len()
+                    );
+                }
                 if Config::read().is_ok_and(|c| c.root != self.cfg.root)
                     && let Err(e) = self.cfg.save()
                 {
@@ -126,6 +128,7 @@ impl Studio {
                     t("업스케일 중", "Upscaling")
                 } else {
                     match stage {
+                        "film" => t("FILM 프레임 보간", "FILM interpolation"),
                         "sampling" => t("샘플링", "Sampling"),
                         "loading" => t("모델 불러오는 중", "Loading model"),
                         "tiling" => t("타일 처리", "Tiling"),
@@ -154,6 +157,26 @@ impl Studio {
                     }
                     _ if self.progress.is_some_and(|(p, ..)| p != phase) => self.progress = None,
                     _ => {}
+                }
+            }
+            Event::Interpolated(result) => {
+                self.busy = false;
+                self.started = None;
+                self.progress = None;
+                match result {
+                    Ok(path) => {
+                        self.status = tr!("FILM 2× 완료   ·   {}", "FILM 2× done   ·   {}", path.display());
+                        self.remember(path.clone(), true);
+                        self.result_input = None;
+                        self.show_video(path);
+                    }
+                    Err(_) if self.cancel.load(Ordering::Relaxed) => {
+                        self.status = t("취소됨", "Cancelled").into();
+                    }
+                    Err(e) => self.fail(e),
+                }
+                if let Err(e) = self.advance() {
+                    self.fail(e)
                 }
             }
             Event::Done(result, input, last) => {

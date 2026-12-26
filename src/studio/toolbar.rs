@@ -108,7 +108,18 @@ impl Studio {
                     )
                 })
             })
-            .when(self.input.is_some() && !video, |r| {
+            .when(video_open, |r| {
+                r.child(
+                    button("film-2x", t("프레임 보간 2× (FILM)", "Interpolate 2× (FILM)"), false)
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            if let Err(e) = s.interpolate() {
+                                s.fail(e);
+                            }
+                            cx.notify()
+                        })),
+                )
+            })
+            .when(self.input.is_some() && !video && !video_open, |r| {
                 let scale_field = self.fields.get("upscale_scale").cloned();
                 let full = if self.settings.upscale.is_empty() {
                     String::from(t("업스케일 모델", "Upscale model"))
@@ -177,7 +188,7 @@ impl Studio {
 
     pub(super) fn preview_note(&self) -> String {
         let video = self.is_video();
-        if self.mcp_open {
+        if self.mcp_open || self.model_editor.is_some() {
             String::new()
         } else if self.source && self.painting {
             t(
