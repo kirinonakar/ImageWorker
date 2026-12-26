@@ -161,6 +161,7 @@ impl Studio {
                         cx.notify()
                     }
                     if s.active_brush().is_some_and(BrushState::drawing) {
+                        if s.box_active() { s.brush_move(e.position); }
                         s.brush_end();
                         cx.notify()
                     }

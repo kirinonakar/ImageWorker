@@ -40,7 +40,7 @@ The diffusion canvas uses the configured output size rounded to a multiple of 32
 
 ### Brush on Source
 
-Turn on **Brush** to paint black on the opened image before editing. Its default opacity is 100%.
+Turn on **Brush** to paint black on the opened image, or select the **red outline** and drag between opposite corners to draw a hollow rectangle. The border is 0.5% of the **image’s** shorter side, rounded to the nearest pixel (minimum 3 px). Opacity starts at 100%. Each rectangle counts as one stroke.
 
 - Turn the brush off to select a crop; generation, Enhance, resize and upscale use the painted input without a manual save.
 - With multiple references the brush edits only the first one. The original file is never overwritten.
@@ -51,7 +51,7 @@ Turn on **Brush** to paint black on the opened image before editing. Its default
 After an edit, **Brush** on the **Result** tab restores pixels from the input used for that edit instead of painting black. It starts at 30% opacity, independent of the source brush.
 
 - While the result brush is on, the right panel shows the restore mask cropped to the selection: white is the result, black is the original, and a semi-transparent original image is overlaid to show where you are. **Mask only** below it shows the same mask without the overlay.
-- The restore mask is also visible on **Source** unless you turn on the black brush.
+- The restore mask is also visible on **Source** unless you turn on the source brush.
 - **Reset** removes the current restoration strokes and shows the unbrushed result again. **Save result** writes the blend to a new file.
 
 ## Models and Settings

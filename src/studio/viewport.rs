@@ -303,6 +303,17 @@ impl Studio {
                     .inset_0()
                     .size_full(),
             );
+        if let Some(brush) = self.active_brush()
+            && let Some((strips, opacity)) = brush.box_preview()
+        {
+            let (iw, ih) = brush.size();
+            for [x, y, width, height] in strips {
+                surface = surface.child(div().absolute()
+                    .left(px(x as f32 * sw / iw)).top(px(y as f32 * sh / ih))
+                    .w(px(width as f32 * sw / iw)).h(px(height as f32 * sh / ih))
+                    .bg(rgb(0xff0000)).opacity(opacity));
+            }
+        }
         // 선택한 영역 프레임은 원본과 결과 화면 모두에 표시한다.
         if self.frame_show
             && image_mode
@@ -321,7 +332,7 @@ impl Studio {
             );
         }
         // 브러시 크기를 반투명 원으로 보여 준다.
-        if brush.is_some()
+        if brush.is_some() && !self.box_active()
             && let Some((hx, hy)) = self.brush_hover
         {
             let (iw, _) = self.active_brush().map_or((1., 1.), |b| b.size());

@@ -1,4 +1,7 @@
 mod controls;
+mod outline;
+#[cfg(all(test, feature = "render-tests"))]
+mod outline_tests;
 #[cfg(all(test, feature = "render-tests"))]
 mod reset_tests;
 
@@ -59,13 +62,35 @@ fn render_mask(
     }
     Arc::new(RenderImage::new(vec![image::Frame::new(rgba)]))
 }
-/// 브러시 한 획. 실행 취소 때 남은 획을 처음부터 다시 그린다.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum BrushTool {
+    #[default]
+    Freehand,
+    RedBox,
+}
+/// One undo step: either a freehand path or two opposite rectangle corners.
 struct Stroke {
+    tool: BrushTool,
     points: Vec<(f32, f32)>,
     radius: f32,
     opacity: f32,
 }
 impl Stroke {
+    fn outline(&self, w: u32, h: u32) -> Option<[[u32; 4]; 4]> {
+        outline::strips(*self.points.first()?, *self.points.get(1)?, w, h)
+    }
+    fn raster(&self, coverage: &mut [u8], w: u32, h: u32) {
+        if self.tool == BrushTool::RedBox {
+            if let Some(edges) = self.outline(w, h) {
+                outline::raster(coverage, w, edges, 255);
+            }
+        } else if let Some(&first) = self.points.first() {
+            media::brush_stamp(coverage, w, h, first.0, first.1, self.radius);
+            for pair in self.points.windows(2) {
+                media::brush_segment(coverage, w, h, pair[0], pair[1], self.radius);
+            }
+        }
+    }
     /// 이 획이 칠한 픽셀 영역 `[x, y, width, height]`.
     fn bounds(&self, width: u32, height: u32) -> [u32; 4] {
         let r = self.radius.max(1.);
@@ -133,12 +158,15 @@ fn render_preview(
     }
     Arc::new(RenderImage::new(vec![image::Frame::new(rgba)]))
 }
-/// Solid black over a source image, or original pixels over an edited result.
+/// Black ink and red outlines over a source, or original pixels over a result.
 /// Keep RGBA for source paint: untouched transparent pixels must stay transparent.
 enum BrushImages {
     Paint {
         base: image::RgbaImage,
         preview: image::RgbaImage,
+        // Premultiplied red above the base; total ink alpha lives in mask.
+        // Allocated only when a red outline is committed.
+        red: Vec<u8>,
     },
     Restore {
         base: image::RgbImage,
@@ -155,11 +183,52 @@ impl BrushImages {
             Self::Restore { base, .. } => base.dimensions(),
         }
     }
-    fn frame(&self, mask: &[u8], coverage: &[u8], opacity: f32) -> Arc<RenderImage> {
+    fn clear_ink(&mut self) {
+        if let Self::Paint { red, .. } = self {
+            red.clear();
+        }
+    }
+    fn fold(&mut self, mask: &mut [u8], coverage: &[u8], stroke: &Stroke) {
+        let (w, h) = self.dimensions();
+        let red_ink = stroke.tool == BrushTool::RedBox;
+        let mut fold = |rect: [u32; 4]| {
+            if let Self::Paint { red, .. } = self {
+                if red_ink && red.is_empty() {
+                    red.resize(mask.len(), 0);
+                }
+                if !red.is_empty() {
+                    let [x, y, rw, rh] = rect;
+                    for row in y..y + rh {
+                        let i = row as usize * w as usize + x as usize;
+                        for (r, &c) in red[i..i + rw as usize]
+                            .iter_mut()
+                            .zip(&coverage[i..i + rw as usize])
+                        {
+                            let a = f32::from(c) / 255. * stroke.opacity;
+                            let target = if red_ink { 255. } else { 0. };
+                            *r = (f32::from(*r) * (1. - a) + target * a).round() as u8;
+                        }
+                    }
+                }
+            }
+            media::restore_fold_rect(mask, coverage, w, h, rect, stroke.opacity);
+        };
+        if red_ink {
+            if let Some(edges) = stroke.outline(w, h) {
+                for rect in edges {
+                    fold(rect);
+                }
+            }
+        } else {
+            fold(stroke.bounds(w, h));
+        }
+    }
+    fn frame(&self, mask: &[u8], coverage: &[u8], current: Option<&Stroke>) -> Arc<RenderImage> {
+        let opacity = current.map_or(0., |s| s.opacity);
         let dims = self.dimensions();
         match self {
-            Self::Paint { preview, .. } => {
-                let mut rgba = black_composite(preview, mask, coverage, opacity, dims);
+            Self::Paint { preview, red, .. } => {
+                let mut rgba = paint_composite(preview, mask, red, coverage, current, dims);
                 for pixel in rgba.pixels_mut() {
                     pixel.0.swap(0, 2);
                 }
@@ -181,13 +250,16 @@ impl BrushImages {
         }
     }
 }
-fn black_composite(
+fn paint_composite(
     base: &image::RgbaImage,
     mask: &[u8],
+    red: &[u8],
     coverage: &[u8],
-    opacity: f32,
+    current: Option<&Stroke>,
     (w, h): (u32, u32),
 ) -> image::RgbaImage {
+    let opacity = current.map_or(0., |s| s.opacity);
+    let red_ink = current.is_some_and(|s| s.tool == BrushTool::RedBox);
     let (pw, ph) = base.dimensions();
     let mut out = base.clone();
     // A preview may be smaller than the coverage map. Avoid per-pixel divides.
@@ -203,11 +275,18 @@ fn black_composite(
                 continue;
             }
             let done = f32::from(mask[i]) / 255.;
-            let a = done + (1. - done) * f32::from(coverage[i]) / 255. * opacity;
+            let wet = f32::from(coverage[i]) / 255. * opacity;
+            let a = done + (1. - done) * wet;
+            let ink_red = f32::from(red.get(i).copied().unwrap_or(0)) * (1. - wet)
+                + if red_ink { 255. * wet } else { 0. };
             let keep = (1. - a) * f32::from(pixel[3]) / 255.;
             let alpha = a + keep;
+            let source_red = pixel[0];
             for c in &mut pixel.0[..3] {
                 *c = (f32::from(*c) * (keep / alpha)).round() as u8;
+            }
+            if ink_red > 0. {
+                pixel[0] = ((f32::from(source_red) * keep + ink_red) / alpha).round() as u8;
             }
             pixel[3] = (alpha * 255.).round() as u8;
         }
@@ -216,6 +295,7 @@ fn black_composite(
 }
 pub(super) struct BrushState {
     images: BrushImages,
+    tool: BrushTool,
     /// 누적 복원 정도(0~255).
     mask: Vec<u8>,
     /// 그리는 중인 획의 자국(0~255).
@@ -231,6 +311,16 @@ pub(super) struct BrushState {
     shown: Instant,
 }
 impl BrushState {
+    /// Draw only four GPU quads while dragging; do not repeatedly rebuild the
+    /// entire preview bitmap when one corner of a rectangle moves.
+    pub(super) fn box_preview(&self) -> Option<([[u32; 4]; 4], f32)> {
+        let stroke = self
+            .current
+            .as_ref()
+            .filter(|s| s.tool == BrushTool::RedBox)?;
+        let (w, h) = self.images.dimensions();
+        Some((stroke.outline(w, h)?, stroke.opacity))
+    }
     pub(super) fn drawing(&self) -> bool {
         self.current.is_some()
     }
@@ -274,18 +364,23 @@ impl BrushState {
         } else {
             image::imageops::resize(&base, pw, ph, image::imageops::FilterType::Triangle)
         };
-        Self::new(BrushImages::Paint { base, preview })
+        Self::new(BrushImages::Paint {
+            base,
+            preview,
+            red: Vec::new(),
+        })
     }
     fn new(images: BrushImages) -> Self {
         let (w, h) = images.dimensions();
         let len = w as usize * h as usize;
         let mask = vec![0; len];
         let coverage = vec![0; len];
-        let frame = images.frame(&mask, &coverage, 0.);
+        let frame = images.frame(&mask, &coverage, None);
         let mask_preview = matches!(images, BrushImages::Restore { .. })
             .then(|| render_mask(&mask, &coverage, 0., w, h));
         Self {
             images,
+            tool: BrushTool::Freehand,
             mask,
             coverage,
             frame,
@@ -304,16 +399,36 @@ impl BrushState {
     pub(super) fn begin(&mut self, point: (f32, f32), radius: f32, opacity: f32) {
         self.coverage.fill(0);
         self.current = Some(Stroke {
+            tool: self.tool,
             points: vec![point],
             radius,
             opacity,
         });
         let (w, h) = self.images.dimensions();
-        media::brush_stamp(&mut self.coverage, w, h, point.0, point.1, radius);
-        self.refresh(true);
+        if self.tool == BrushTool::Freehand {
+            media::brush_stamp(&mut self.coverage, w, h, point.0, point.1, radius);
+            self.refresh(true);
+        }
     }
     /// 끌고 있는 동안 이전 점과 이어 자국을 남긴다. 미리보기는 40ms 간격으로만 갱신한다.
     fn extend(&mut self, point: (f32, f32)) {
+        let (w, h) = self.images.dimensions();
+        if let Some(stroke) = self
+            .current
+            .as_mut()
+            .filter(|s| s.tool == BrushTool::RedBox)
+        {
+            if stroke.points.get(1) == Some(&point) {
+                return;
+            }
+            if let Some(previous) = stroke.outline(w, h) {
+                outline::raster(&mut self.coverage, w, previous, 0);
+            }
+            stroke.points.truncate(1);
+            stroke.points.push(point);
+            stroke.raster(&mut self.coverage, w, h);
+            return;
+        }
         let (last, radius) = match &mut self.current {
             Some(stroke) => match stroke.points.last().copied() {
                 Some(last) if last != point => {
@@ -324,7 +439,6 @@ impl BrushState {
             },
             None => return,
         };
-        let (w, h) = self.images.dimensions();
         media::brush_segment(&mut self.coverage, w, h, last, point, radius);
         self.refresh(false);
     }
@@ -334,14 +448,10 @@ impl BrushState {
             return;
         };
         let (w, h) = self.images.dimensions();
-        media::restore_fold_rect(
-            &mut self.mask,
-            &self.coverage,
-            w,
-            h,
-            stroke.bounds(w, h),
-            stroke.opacity,
-        );
+        if stroke.tool == BrushTool::RedBox && stroke.outline(w, h).is_none() {
+            return;
+        }
+        self.images.fold(&mut self.mask, &self.coverage, &stroke);
         self.strokes.push(stroke);
         self.coverage.fill(0);
         self.refresh(true);
@@ -351,8 +461,15 @@ impl BrushState {
             return false;
         }
         if let Some(stroke) = self.current.take() {
-            self.strokes.push(stroke);
+            let (w, h) = self.images.dimensions();
+            if stroke.tool == BrushTool::Freehand || stroke.outline(w, h).is_some() {
+                self.strokes.push(stroke);
+            }
         }
+        if self.stroke_count() == 0 {
+            return false;
+        }
+        self.images.clear_ink();
         self.resets.push(self.strokes.len());
         self.mask.fill(0);
         self.coverage.fill(0);
@@ -373,25 +490,14 @@ impl BrushState {
     fn replay(&mut self) {
         let start = self.resets.last().copied().unwrap_or(0);
         let (w, h) = self.images.dimensions();
+        self.images.clear_ink();
         self.mask.fill(0);
         self.coverage.fill(0);
         self.current = None;
         for stroke in &self.strokes[start..] {
             self.coverage.fill(0);
-            if let Some(&first) = stroke.points.first() {
-                media::brush_stamp(&mut self.coverage, w, h, first.0, first.1, stroke.radius);
-                for pair in stroke.points.windows(2) {
-                    media::brush_segment(&mut self.coverage, w, h, pair[0], pair[1], stroke.radius);
-                }
-            }
-            media::restore_fold_rect(
-                &mut self.mask,
-                &self.coverage,
-                w,
-                h,
-                stroke.bounds(w, h),
-                stroke.opacity,
-            );
+            stroke.raster(&mut self.coverage, w, h);
+            self.images.fold(&mut self.mask, &self.coverage, stroke);
         }
         self.coverage.fill(0);
         self.refresh(true);
@@ -403,7 +509,9 @@ impl BrushState {
         }
         let (w, h) = self.images.dimensions();
         let opacity = self.current.as_ref().map_or(0., |s| s.opacity);
-        self.frame = self.images.frame(&self.mask, &self.coverage, opacity);
+        self.frame = self
+            .images
+            .frame(&self.mask, &self.coverage, self.current.as_ref());
         if self.mask_preview.is_some() {
             self.mask_preview = Some(render_mask(&self.mask, &self.coverage, opacity, w, h));
         }
@@ -413,9 +521,15 @@ impl BrushState {
     pub(super) fn composite(&self) -> image::DynamicImage {
         let opacity = self.current.as_ref().map_or(0., |s| s.opacity);
         match &self.images {
-            BrushImages::Paint { base, .. } => {
-                black_composite(base, &self.mask, &self.coverage, opacity, base.dimensions()).into()
-            }
+            BrushImages::Paint { base, red, .. } => paint_composite(
+                base,
+                &self.mask,
+                red,
+                &self.coverage,
+                self.current.as_ref(),
+                base.dimensions(),
+            )
+            .into(),
             BrushImages::Restore { base, original, .. } => {
                 let mut out = base.clone();
                 media::restore_composite(
@@ -497,7 +611,12 @@ impl Studio {
             self.effective_input()
         }
     }
-    /// 브러시 반지름(이미지 픽셀). 이미지 짧은 변에 비례해 확대나 크기와 무관하게 같은 부위를 칠한다.
+    pub(super) fn box_active(&self) -> bool {
+        self.source
+            && self
+                .active_brush()
+                .is_some_and(|b| b.tool == BrushTool::RedBox)
+    }
     pub(super) fn brush_radius(&self) -> f32 {
         let (w, h) = self
             .active_brush()
@@ -514,11 +633,7 @@ impl Studio {
             if self.painting {
                 self.brush_end();
                 self.painting = false;
-                if self
-                    .source_paint
-                    .as_ref()
-                    .is_some_and(|p| !p.can_undo())
-                {
+                if self.source_paint.as_ref().is_some_and(|p| !p.can_undo()) {
                     self.source_paint = None;
                 }
             } else {
@@ -568,10 +683,7 @@ impl Studio {
     }
     pub(super) fn brush_begin(&mut self, pos: Point<Pixels>) {
         let opacity = self.brush_opacity();
-        if self.active_brush().is_none()
-            || !self.bounds.get().contains(&pos)
-            || opacity == 0.
-        {
+        if self.active_brush().is_none() || !self.bounds.get().contains(&pos) || opacity == 0. {
             return;
         }
         let (x, y) = self.point(pos);

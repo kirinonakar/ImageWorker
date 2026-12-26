@@ -190,6 +190,8 @@ impl Studio {
         let video = self.is_video();
         if self.mcp_open || self.model_editor.is_some() {
             String::new()
+        } else if self.box_active() {
+            t("브러시  ·  드래그하여 빨간 사각형 테두리를 그립니다", "Brush  ·  Drag to draw a red rectangle outline").into()
         } else if self.source && self.painting {
             t(
                 "브러시  ·  입력 이미지에 검정으로 칠합니다",

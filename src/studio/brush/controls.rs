@@ -78,6 +78,49 @@ fn brush_slider(
 }
 
 impl Studio {
+    fn source_tool_button(&self, tool: BrushTool, cx: &mut Context<Self>) -> Stateful<Div> {
+        let is_box = tool == BrushTool::RedBox;
+        let (id, name) = if is_box {
+            (
+                "paint-red-box",
+                t("빨간 사각형 테두리", "Red rectangle outline"),
+            )
+        } else {
+            ("paint-black", t("검은색 브러시", "Black brush"))
+        };
+        // Real color swatches, independent of the installed icon fonts.
+        let swatch = if is_box {
+            div()
+                .w(px(17.))
+                .h(px(13.))
+                .border_2()
+                .border_color(rgb(0xff4747))
+        } else {
+            div()
+                .size(px(14.))
+                .rounded_full()
+                .bg(rgb(0))
+                .border_1()
+                .border_color(rgb(0xa9b2bf))
+        };
+        button(id, "", is_box == self.box_active())
+            .role(Role::Button)
+            .accessibility_id(id)
+            .aria_label(name)
+            .tooltip(tip(name))
+            .gap_0()
+            .w(px(30.))
+            .px_0()
+            .child(swatch)
+            .on_click(cx.listener(move |s, _, _, cx| {
+                if let Some(state) = s.source_paint.as_mut() {
+                    state.end();
+                    state.tool = tool;
+                }
+                cx.notify()
+            }))
+    }
+
     /// 브러시가 칠한 복원 마스크를 흑백 썸네일로 보여 준다. 흰색은 결과, 검정은 원본이다.
     /// 선택 영역이 있으면 그 부분만 잘라 보여 준다.
     /// 원본 이미지를 반투명하게 겹쳐 어느 부위인지 알아보기 쉽게 한다.
@@ -164,7 +207,13 @@ impl Studio {
         let can_reset = brush.is_some_and(BrushState::can_reset);
         let can_undo = brush.is_some_and(BrushState::can_undo);
         let compact = self.area.get().0 < 700.;
-        let slider_width = if compact { 76. } else { 110. };
+        let slider_width = if compact && self.source {
+            55.
+        } else if compact {
+            76.
+        } else {
+            110.
+        };
         let dragging = self.overlay_drag.is_some_and(|(which, ..)| which == 0);
         row()
             .flex_none()
@@ -188,18 +237,38 @@ impl Studio {
                         }),
                     )
                     .child(label("≡").font_family(ICON_FONT).text_color(rgb(ACCENT)))
-                    .child(label(t("브러시", "Brush")).text_color(rgb(ACCENT))),
+                    .when(!self.source || !compact, |r| {
+                        r.child(label(t("브러시", "Brush")).text_color(rgb(ACCENT)))
+                    }),
             )
-            .child(label(t("크기", "Size")))
-            .child(brush_slider(
-                "brush-size",
-                brush_fraction(self.brush_size),
-                self.brush_size_track.clone(),
-                0,
-                slider_width,
-                cx,
-            ))
-            .child(label(format!("{radius} px")).min_w(px(48.)))
+            .when(self.source, |r| {
+                r.child(
+                    row()
+                        .gap(px(3.))
+                        .child(self.source_tool_button(BrushTool::Freehand, cx))
+                        .child(self.source_tool_button(BrushTool::RedBox, cx)),
+                )
+            })
+            .when(self.box_active(), |r| {
+                let (w, h) = brush.unwrap().images.dimensions();
+                let width = outline::thickness(w, h);
+                r.child(label(tr!(
+                    "자동 두께  {width} px",
+                    "Auto width  {width} px"
+                )))
+            })
+            .when(!self.box_active(), |r| {
+                r.child(label(t("크기", "Size")))
+                    .child(brush_slider(
+                        "brush-size",
+                        brush_fraction(self.brush_size),
+                        self.brush_size_track.clone(),
+                        0,
+                        slider_width,
+                        cx,
+                    ))
+                    .child(label(format!("{radius} px")).min_w(px(48.)))
+            })
             .child(label(t("불투명도", "Opacity")))
             .child(brush_slider(
                 "brush-opacity",
