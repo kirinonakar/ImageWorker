@@ -247,6 +247,7 @@ impl Studio {
                     .as_ref()
                     .filter(|_| self.input.as_ref() == Some(path))
                     .map(|paint| paint.frame.clone())
+                    .or_else(|| self.animation_frame(path))
                     .or_else(|| {
                         self.source_frame
                             .as_ref()

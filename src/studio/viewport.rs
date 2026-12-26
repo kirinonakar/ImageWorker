@@ -272,6 +272,7 @@ impl Studio {
                     .filter(|p| self.source && p.stroke_count() > 0)
                     .map(|p| p.frame.clone())
             })
+            .or_else(|| self.animation_frame(path))
             .or_else(|| {
                 self.source_frame
                     .as_ref()
@@ -290,6 +291,7 @@ impl Studio {
                     .size_full()
                     .object_fit(ObjectFit::Fill)
                     .into_any_element(),
+                None if self.loading_animation(path) => div().into_any_element(),
                 None => img(path.clone())
                     .size_full()
                     .object_fit(ObjectFit::Fill)

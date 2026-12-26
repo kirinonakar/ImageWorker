@@ -62,17 +62,20 @@ impl Studio {
                     .hover(|d| d.border_color(rgb(ACCENT)))
                     .child({
                         let style = |e: Img| e.size_full().object_fit(ObjectFit::Cover);
-                        match self.source_frame.as_ref().filter(|(f, _)| f == p) {
-                            Some((_, frame)) => style(img(frame.clone())).into_any_element(),
-                            None if video => match self.thumbs.get(p) {
-                                Some(frame) => style(img(frame.clone())).into_any_element(),
-                                None => row()
-                                    .justify_center()
-                                    .size_full()
-                                    .text_size(px(16.))
-                                    .child("▶")
-                                    .into_any_element(),
-                            },
+                        let frame = self
+                            .source_frame
+                            .as_ref()
+                            .filter(|(f, _)| f == p)
+                            .map(|(_, frame)| frame)
+                            .or_else(|| self.thumbs.get(p));
+                        match frame {
+                            Some(frame) => style(img(frame.clone())).into_any_element(),
+                            None if video || self.loading_animation(p) => row()
+                                .justify_center()
+                                .size_full()
+                                .text_size(px(16.))
+                                .child("▶")
+                                .into_any_element(),
                             None => style(img(path.clone())).into_any_element(),
                         }
                     })

@@ -28,6 +28,7 @@ impl Studio {
             self.overlay_drag = None;
             self.start = None;
             self.source = source;
+            self.autoplay();
         }
     }
     pub(super) fn input(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
@@ -57,6 +58,7 @@ impl Studio {
         }
         self.input = path;
         self.source = self.input.is_some();
+        self.autoplay();
         self.region = None;
         self.mask = None;
         self.start = None;

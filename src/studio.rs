@@ -95,6 +95,7 @@ pub(super) struct Studio {
     tick_seq: u64,
     /// 반복 재생 여부.
     loop_play: bool,
+    animation_loop: bool,
     /// 재생 막대 위치를 재는 데 쓴다.
     seek_track: Rc<Cell<Bounds<Pixels>>>,
     /// 동영상 히스토리 썸네일.
@@ -302,6 +303,7 @@ impl Studio {
             player_seq: 0,
             tick_seq: 0,
             loop_play: false,
+            animation_loop: true,
             seek_track: Default::default(),
             thumbs: HashMap::new(),
             source_frame: None,

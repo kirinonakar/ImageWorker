@@ -950,6 +950,17 @@ pub struct VideoStream {
 impl VideoStream {
     /// 가장 긴 변을 `max_side` 이하로 줄여 `start`초부터 디코딩한다.
     pub fn open(path: &Path, info: &VideoInfo, max_side: u32, start: f32) -> Result<Self> {
+        Self::open_track(path, info, max_side, start, None)
+    }
+
+    /// An explicit track loops continuously for timed AVIF playback.
+    pub fn open_track(
+        path: &Path,
+        info: &VideoInfo,
+        max_side: u32,
+        start: f32,
+        track: Option<u64>,
+    ) -> Result<Self> {
         let longest = info.width.max(info.height).max(1) as f32;
         let scale = (max_side as f32 / longest).min(1.);
         let width = ((info.width as f32 * scale).round() as u32).max(2) & !1;
@@ -957,10 +968,17 @@ impl VideoStream {
         let mut cmd = Command::new("ffmpeg");
         cmd.creation_flags(0x08000000)
             .args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
+        if track.is_some() {
+            cmd.args(["-stream_loop", "-1"]);
+        }
         if start > 0. {
             cmd.args(["-ss", &format!("{start:.3}")]);
         }
-        cmd.arg("-i").arg(path).args([
+        cmd.arg("-i").arg(path);
+        if let Some(index) = track {
+            cmd.args(["-map", &format!("0:{index}"), "-fps_mode", "passthrough"]);
+        }
+        cmd.args([
             "-an",
             "-vf",
             &format!("scale={width}:{height}"),

@@ -1,4 +1,12 @@
 use super::*;
+mod animation;
+
+struct PlaybackFrame {
+    pixels: image::RgbaImage,
+    delay: f32,
+    end: f32,
+    restart: bool,
+}
 
 /// 앱 안 재생 시 프레임의 최대 변 길이.
 const PLAY_MAX: u32 = 720;
@@ -17,7 +25,7 @@ pub(super) struct VideoData {
     height: u32,
     fps: f32,
     duration: f32,
-    frames: async_channel::Receiver<image::RgbaImage>,
+    frames: async_channel::Receiver<PlaybackFrame>,
     /// WAV(PCM)로 뽑은 오디오 파일. 오디오가 없는 영상이면 None.
     audio: Option<tempfile::TempPath>,
 }
@@ -27,15 +35,14 @@ pub(super) struct Player {
     /// 재생 세션 번호. 타이머가 자기 세션인지 확인한다.
     seq: u64,
     /// 디코더가 준비되기 전에는 None.
-    frames: Option<async_channel::Receiver<image::RgbaImage>>,
+    frames: Option<async_channel::Receiver<PlaybackFrame>>,
     frame: Option<Arc<RenderImage>>,
     width: u32,
     height: u32,
     fps: f32,
     duration: f32,
-    /// 탐색 위치(초)와 그 뒤로 받은 프레임 수.
-    start: f32,
-    index: u32,
+    position: f32,
+    animation: bool,
     playing: bool,
     ended: bool,
     audio: Option<Audio>,
@@ -52,7 +59,7 @@ impl Player {
     }
     /// 현재 재생 위치(초).
     fn position(&self) -> f32 {
-        let pos = self.start + self.index as f32 / self.fps.max(1.);
+        let pos = self.position;
         if self.duration > 0. {
             pos.min(self.duration)
         } else {
@@ -115,7 +122,34 @@ fn stream_video(
     info: Option<media::VideoInfo>,
     start: f32,
     send: Sender<Event>,
+    animated: bool,
 ) {
+    if animated {
+        let result = (|| -> Result<()> {
+            let animation = animation::Animation::open(&path)?;
+            let info = animation.info;
+            let (tx, frames) = async_channel::bounded(6);
+            let data = VideoData {
+                width: info.width,
+                height: info.height,
+                fps: info.fps,
+                duration: info.duration,
+                frames,
+                audio: None,
+            };
+            if send
+                .send_blocking(Event::Video(seq, path.clone(), Ok(data)))
+                .is_ok()
+            {
+                animation.stream(start, &tx)?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = result {
+            let _ = send.send_blocking(Event::Video(seq, path, Err(e)));
+        }
+        return;
+    }
     let info = match info.map_or_else(|| media::video_info(&path), Ok) {
         Ok(info) => info,
         Err(e) => {
@@ -146,13 +180,24 @@ fn stream_video(
         return;
     }
     let mut buf = vec![0u8; stream.width as usize * stream.height as usize * 3];
+    let delay = 1. / info.fps.max(1.);
+    let mut index = 0u64;
     while stream.read_frame(&mut buf).unwrap_or(false) {
         // GPUI가 그리는 BGRA 순서로 바꿔 보낸다.
         let mut image = image::RgbaImage::new(stream.width, stream.height);
         for (dst, src) in image.pixels_mut().zip(buf.chunks_exact(3)) {
             dst.0 = [src[2], src[1], src[0], 255];
         }
-        if tx.send_blocking(image).is_err() {
+        index += 1;
+        if tx
+            .send_blocking(PlaybackFrame {
+                pixels: image,
+                end: start + index as f32 * delay,
+                delay,
+                restart: false,
+            })
+            .is_err()
+        {
             break;
         }
     }
@@ -182,11 +227,13 @@ impl Studio {
                     player.height = data.height;
                     player.fps = data.fps;
                     player.duration = data.duration;
-                    self.video_info = Some(player.info());
+                    if !self.source {
+                        self.video_info = Some(player.info());
+                    }
                     // 오디오는 재생 중일 때만 시작한다. 일시정지 상태면 재개할 때 연다.
                     if let Some(wav) = data.audio {
                         if player.playing {
-                            player.audio = Audio::open(player.seq, &wav, player.start);
+                            player.audio = Audio::open(player.seq, &wav, player.position);
                         }
                         player.audio_file = Some(wav);
                     }
@@ -263,6 +310,7 @@ impl Studio {
     ) {
         self.player_seq += 1;
         let seq = self.player_seq;
+        let animation = !film::is_video(&path) && animation::animated(&path);
         self.player = Some(Player {
             path: path.clone(),
             seq,
@@ -272,28 +320,30 @@ impl Studio {
             height: info.map_or(0, |i| i.height),
             fps: info.map_or(24., |i| i.fps),
             duration: info.map_or(0., |i| i.duration),
-            start,
-            index: 0,
+            position: start,
+            animation,
             playing,
             ended: false,
             audio: None,
             audio_file: None,
         });
         let send = self.events.clone();
-        thread::spawn(move || stream_video(seq, path, info, start, send));
+        thread::spawn(move || stream_video(seq, path, info, start, send, animation));
     }
     /// 프레임 간격마다 `tick`을 부르는 타이머를 시작한다.
     fn spawn_ticker(&mut self, seq: u64, cx: &mut Context<Self>) {
-        let fps = self.player.as_ref().map_or(24., |p| p.fps).max(1.);
-        let interval = Duration::from_secs_f32(1. / fps);
         // 새 타이머가 이전 타이머를 밀어낸다.
         self.tick_seq += 1;
         let tick = self.tick_seq;
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(interval).await;
+                let before = Instant::now();
                 match this.update(cx, |s, cx| s.tick(seq, tick, cx)) {
-                    Ok(true) => {}
+                    Ok(Some(interval)) => {
+                        cx.background_executor()
+                            .timer(interval.saturating_sub(before.elapsed()))
+                            .await
+                    }
                     _ => break,
                 }
             }
@@ -301,9 +351,9 @@ impl Studio {
         .detach();
     }
     /// 타이머 한 번. 다음 프레임을 꺼내 화면에 올린다. 계속 재생할지 돌려준다.
-    fn tick(&mut self, seq: u64, tick: u64, cx: &mut Context<Self>) -> bool {
+    fn tick(&mut self, seq: u64, tick: u64, cx: &mut Context<Self>) -> Option<Duration> {
         enum Next {
-            Continue,
+            Continue(f32),
             Stop,
             Loop(PathBuf, media::VideoInfo),
         }
@@ -313,16 +363,28 @@ impl Studio {
                 .as_mut()
                 .filter(|p| p.seq == seq && p.playing && self.tick_seq == tick)
             else {
-                return false;
+                return None;
             };
             let info = player.info();
             match player.frames.as_ref().map(|f| f.try_recv()) {
-                Some(Ok(frame)) => {
-                    player.frame = Some(Arc::new(RenderImage::new(vec![image::Frame::new(frame)])));
-                    player.index += 1;
-                    Next::Continue
+                Some(Ok(frame)) if frame.restart && !self.source && !self.animation_loop => {
+                    player.playing = false;
+                    player.ended = true;
+                    player.frames = None;
+                    Next::Stop
                 }
-                Some(Err(async_channel::TryRecvError::Closed)) if self.loop_play => {
+                Some(Ok(frame)) => {
+                    let image = Arc::new(RenderImage::new(vec![image::Frame::new(frame.pixels)]));
+                    if self.source && player.frame.is_none() {
+                        self.thumbs.insert(player.path.clone(), image.clone());
+                    }
+                    player.frame = Some(image);
+                    player.position = frame.end;
+                    Next::Continue(frame.delay)
+                }
+                Some(Err(async_channel::TryRecvError::Closed))
+                    if self.loop_play && !player.animation =>
+                {
                     Next::Loop(player.path.clone(), info)
                 }
                 Some(Err(async_channel::TryRecvError::Closed)) => {
@@ -331,13 +393,13 @@ impl Studio {
                     Next::Stop
                 }
                 // 아직 프레임이 없으면 이전 프레임을 유지한다.
-                _ => Next::Continue,
+                _ => return Some(Duration::from_millis(5)),
             }
         };
         match next {
-            Next::Continue => {
+            Next::Continue(delay) => {
                 cx.notify();
-                true
+                Some(Duration::from_secs_f32(delay.clamp(0.001, 86400.)))
             }
             Next::Stop => {
                 if let Some(player) = &self.player
@@ -346,12 +408,12 @@ impl Studio {
                     audio.pause();
                 }
                 cx.notify();
-                false
+                None
             }
             Next::Loop(path, info) => {
                 // 반복 재생은 처음부터 디코더를 다시 연다.
                 self.start_stream(path, Some(info), 0., true);
-                false
+                None
             }
         }
     }
@@ -379,8 +441,10 @@ impl Studio {
         };
         match frames.try_recv() {
             Ok(frame) => {
-                player.frame = Some(Arc::new(RenderImage::new(vec![image::Frame::new(frame)])));
-                player.index += 1;
+                player.frame = Some(Arc::new(RenderImage::new(vec![image::Frame::new(
+                    frame.pixels,
+                )])));
+                player.position = frame.end;
                 cx.notify();
                 false
             }
@@ -409,6 +473,33 @@ impl Studio {
         self.start_stream(path, Some(info), time, playing);
         cx.notify()
     }
+    pub(super) fn autoplay(&mut self) {
+        self.player = None;
+        let path = if self.source {
+            &self.input
+        } else {
+            &self.result
+        };
+        if let Some(path) = path.as_ref().filter(|p| animation::animated(p)) {
+            self.animation_loop = true;
+            self.start_stream(path.clone(), None, 0., true);
+        }
+    }
+
+    pub(super) fn loading_animation(&self, path: &PathBuf) -> bool {
+        self.player
+            .as_ref()
+            .is_some_and(|p| p.animation && &p.path == path && p.frame.is_none())
+    }
+
+    pub(super) fn animation_frame(&self, path: &PathBuf) -> Option<Arc<RenderImage>> {
+        self.player
+            .as_ref()
+            .filter(|p| p.animation && &p.path == path)?
+            .frame
+            .clone()
+    }
+
     /// 동영상을 열고 작업 완료 문구가 있으면 파일명 앞에 표시한다.
     pub(super) fn show_video(&mut self, path: PathBuf, prefix: &str) {
         self.error = false;
@@ -417,16 +508,20 @@ impl Studio {
         self.result = Some(path.clone());
         self.video_result = true;
         self.video_info = None;
-        self.switch_view(false);
-        self.player = None;
+        if self.source {
+            self.switch_view(false);
+        } else {
+            self.autoplay();
+        }
         self.poster = self.thumbs.get(&path).cloned();
         self.brush = None;
         self.reset_view();
         let need_poster = self.poster.is_none();
+        let animation = self.player.is_some();
         let send = self.events.clone();
         thread::spawn(move || {
             // 썸네일은 축소된 이미지이므로 원본 해상도와 FPS는 별도로 읽는다.
-            if let Ok(info) = media::video_info(&path) {
+            if !animation && let Ok(info) = media::video_info(&path) {
                 let _ = send.send_blocking(Event::VideoInfo(path.clone(), info));
             }
             if need_poster && let Ok(frame) = media::video_poster(&path) {
@@ -445,6 +540,7 @@ impl Studio {
         cx: &mut Context<Self>,
     ) -> Div {
         let player = self.player.as_ref().filter(|p| &p.path == path);
+        let animation = player.is_some_and(|p| p.animation);
         let playing = player.is_some_and(|p| p.playing);
         let duration = player.map_or(0., |p| p.duration);
         let position = player.map_or(0., |p| p.position());
@@ -530,44 +626,115 @@ impl Studio {
                 MouseButton::Left,
                 cx.listener(|s, e: &MouseDownEvent, _, cx| s.seek_at(e.position, cx)),
             );
-        column()
-            .w_full()
-            .h_full()
-            .gap(px(8.))
-            .child(area)
-            .child(
-                row()
-                    .flex_none()
-                    .w_full()
-                    .child(
-                        button("play", if playing { "⏸" } else { "▶" }, false)
-                            .w(px(42.))
-                            .px(px(0.))
-                            .font_family(ICON_FONT)
-                            .on_click(cx.listener(|s, _, _, cx| {
-                                if let Some(path) = s.result.clone().filter(|_| s.video_result) {
-                                    s.toggle_play(&path, cx);
-                                }
-                            })),
-                    )
-                    .child(
-                        label(format!("{:.1} / {:.1} s", position, duration)).whitespace_nowrap(),
-                    )
-                    .child(seek)
-                    .child(button("loop", "↻", self.loop_play).on_click(cx.listener(
-                        |s, _, _, cx| {
-                            s.loop_play ^= true;
-                            cx.notify()
+        column().w_full().h_full().gap(px(8.)).child(area).child(
+            row()
+                .flex_none()
+                .w_full()
+                .child(
+                    button("play", if playing { "⏸" } else { "▶" }, false)
+                        .w(px(42.))
+                        .px(px(0.))
+                        .font_family(ICON_FONT)
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            if let Some(path) = s.result.clone().filter(|_| s.video_result) {
+                                s.toggle_play(&path, cx);
+                            }
+                        })),
+                )
+                .child(label(format!("{:.1} / {:.1} s", position, duration)).whitespace_nowrap())
+                .child(seek)
+                .child(
+                    button(
+                        "loop",
+                        "↻",
+                        if animation {
+                            self.animation_loop
+                        } else {
+                            self.loop_play
                         },
-                    )))
-                    .child(button("video-open", "↗", false).on_click({
-                        let open_path = path.clone();
-                        move |_, _, _| {
-                            let _ = std::process::Command::new("explorer.exe")
-                                .arg(&open_path)
-                                .spawn();
+                    )
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        if s.player.as_ref().is_some_and(|p| p.animation) {
+                            s.animation_loop ^= true;
+                        } else {
+                            s.loop_play ^= true;
                         }
+                        cx.notify()
                     })),
-            )
+                )
+                .child(button("video-open", "↗", false).on_click({
+                    let open_path = path.clone();
+                    move |_, _, _| {
+                        let _ = std::process::Command::new("explorer.exe")
+                            .arg(&open_path)
+                            .spawn();
+                    }
+                })),
+        )
     }
+}
+
+#[cfg(all(test, feature = "render-tests"))]
+#[core::prelude::v1::test]
+fn autoplay_on_open_and_stop_on_replace() -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    let dir = tempfile::tempdir()?;
+    let still = dir.path().join("still.webp");
+    image::RgbImage::new(96, 64).save(&still)?;
+    let mut app = HeadlessAppContext::new(gpui_platform::current_platform(true).text_system());
+    let handle = app.open_window(size(px(1240.), px(850.)), |_, cx| {
+        cx.new(|cx| {
+            let s = Studio::new(cx);
+            s.events.close();
+            s
+        })
+    })?;
+    for ext in ["webp", "avif"] {
+        let path = dir.path().join(format!("clip.{ext}"));
+        assert!(
+            std::process::Command::new("ffmpeg")
+                .creation_flags(0x08000000)
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=96x64:rate=8:duration=1"
+                ])
+                .arg(&path)
+                .status()?
+                .success()
+        );
+        handle.update(&mut app, |s, _, cx| -> Result<()> {
+            let (tx, rx) = async_channel::unbounded();
+            let previous = std::mem::replace(&mut s.events, tx);
+            s.set_image(path.clone(), false, cx)?;
+            s.events = previous;
+            assert!(s.source && s.input.as_ref() == Some(&path));
+            assert!(s.player.as_ref().is_some_and(|p| p.playing && p.animation));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while s.animation_frame(&path).is_none() {
+                ensure!(Instant::now() < deadline, "No preview frame for {ext}");
+                while let Ok(event) = rx.try_recv() {
+                    s.event(event, cx);
+                }
+                ensure!(s.player.is_some(), "{}", s.status);
+                if s.player.as_ref().unwrap().frames.is_some() {
+                    s.tick(s.player_seq, s.tick_seq, cx);
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            let old_seq = s.player_seq;
+            s.set_image(still.clone(), false, cx)?;
+            assert!(s.tick(old_seq, s.tick_seq, cx).is_none());
+            assert!(s.player.is_none());
+            s.show_video(path.clone(), "");
+            assert!(s.player.as_ref().is_some_and(|p| p.playing && p.animation));
+            s.input(None, cx);
+            assert!(s.player.is_none());
+            Ok(())
+        })??;
+    }
+    Ok(())
 }

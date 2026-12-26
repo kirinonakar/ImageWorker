@@ -2517,6 +2517,7 @@ dependencies = [
  "gpui_platform",
  "gpui_renderer_wgpu",
  "image",
+ "image-webp",
  "libloading 0.9.1",
  "rfd",
  "serde",
