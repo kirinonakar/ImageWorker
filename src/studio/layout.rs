@@ -188,6 +188,11 @@ impl Studio {
             )
     }
 
+    pub(super) fn video_status(&self) -> Option<String> {
+        let info = self.video_info.filter(|_| self.video_result && !self.source)?;
+        Some(format!("{} × {}   ·   {} fps", info.width, info.height, info.fps))
+    }
+
     // Keep progress inline so the status bar stays one row tall.
     fn status_bar(&self) -> Div {
         row()
@@ -202,6 +207,9 @@ impl Studio {
                     .max_h(px(48.))
                     .overflow_hidden(),
             )
+            .when_some(self.video_status(), |d, status| {
+                d.child(label(status).flex_none().mx_2().whitespace_nowrap())
+            })
             .when_some(self.percent(), |d, percent| {
                 d.child(
                     row()

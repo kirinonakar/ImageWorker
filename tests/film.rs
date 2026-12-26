@@ -1,10 +1,6 @@
 use anyhow::Result;
 use imageworker::film;
-use std::{
-    path::{Path, PathBuf},
-    process::Command,
-    sync::atomic::AtomicBool,
-};
+use std::{path::Path, process::Command, sync::atomic::AtomicBool};
 
 #[test]
 fn video_extensions() {
@@ -14,9 +10,10 @@ fn video_extensions() {
 }
 
 #[test]
-#[ignore = "requires IW_FILM_ROOT, PyTorch, FILM, FFmpeg and ffprobe"]
+#[ignore = "requires IW_FILM_ROOT, native FILM DLL, weights, CUDA, FFmpeg and ffprobe"]
 fn film_audio_and_cancel() -> Result<()> {
-    let root = PathBuf::from(std::env::var_os("IW_FILM_ROOT").unwrap());
+    let root = std::path::PathBuf::from(std::env::var_os("IW_FILM_ROOT").unwrap());
+    let exe = Path::new(env!("CARGO_BIN_EXE_iw"));
     let dir = tempfile::tempdir()?;
     let src = dir.path().join("원본 영상.mp4");
     let dest = dir.path().join("film.mp4");
@@ -42,7 +39,15 @@ fn film_audio_and_cancel() -> Result<()> {
             .status()?
             .success()
     );
-    film::interpolate(&root, &src, &dest, &AtomicBool::new(false), |_| true)?;
+    film::interpolate(
+        exe,
+        &root,
+        Path::new(""),
+        &src,
+        &dest,
+        &AtomicBool::new(false),
+        |_| true,
+    )?;
     let probe = Command::new("ffprobe")
         .args(["-v", "error", "-show_streams", "-of", "json"])
         .arg(&dest)
@@ -56,7 +61,9 @@ fn film_audio_and_cancel() -> Result<()> {
     let stop = AtomicBool::new(false);
     assert!(
         film::interpolate(
+            exe,
             &root,
+            Path::new(""),
             &src,
             &dir.path().join("cancelled.mp4"),
             &stop,
@@ -66,5 +73,22 @@ fn film_audio_and_cancel() -> Result<()> {
     );
     assert!(stop.into_inner());
     assert_eq!(dir.path().read_dir()?.count(), 2);
+    Ok(())
+}
+
+#[test]
+fn film_weights_follow_the_selected_root() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("models");
+    let nested = root.join("video/weights/film_net_fp32.pt");
+    std::fs::create_dir_all(nested.parent().unwrap())?;
+    std::fs::write(dir.path().join("film_net_fp32.pt"), [])?;
+    assert!(film::find_weights(&root).is_err());
+    std::fs::write(&nested, [])?;
+    assert_eq!(film::find_weights(&root)?, nested);
+    let preferred = root.join("etcs/film_net_fp32.pt");
+    std::fs::create_dir_all(preferred.parent().unwrap())?;
+    std::fs::write(&preferred, [])?;
+    assert_eq!(film::find_weights(&root)?, preferred);
     Ok(())
 }

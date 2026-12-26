@@ -123,9 +123,14 @@ enum Cmd {
     Mcp,
     #[command(hide = true)]
     Worker,
+    #[command(hide = true)]
+    FilmWorker { weights: PathBuf, width: i32, height: i32 },
 }
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Cmd::FilmWorker { weights, width, height } = cli.cmd {
+        return film::worker(&weights, width, height);
+    }
     if matches!(cli.cmd, Cmd::Worker) {
         let lang = std::env::var("IMAGEWORKER_LANG")
             .ok()
@@ -370,7 +375,7 @@ fn main() -> Result<()> {
                 }
             }
         }
-        Cmd::Worker => unreachable!(),
+        Cmd::Worker | Cmd::FilmWorker { .. } => unreachable!(),
     }
     Ok(())
 }

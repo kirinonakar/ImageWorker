@@ -36,12 +36,13 @@ function Test-EnhanceUnderlay($base, $overlay) {
         if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp }
     }
 }
+$patchDir=Join-Path $PSScriptRoot 'patch'
 $patched=$false
-foreach ($name in 'stable-diffusion.patch','kandinsky.patch','hires-cfg.patch','video-offload.patch','sage-attention.patch','prompt-enhance.patch') {
-    $patch=Join-Path $PSScriptRoot $name
-    if (!(Test-Path $patch)) { throw "Missing $name" }
+foreach ($name in 'stable-diffusion.patch','kandinsky.patch','hires-cfg.patch','video-offload.patch','sage-attention.patch','prompt-enhance.patch','film.patch') {
+    $patch=Join-Path $patchDir $name
+    if (!(Test-Path $patch)) { throw "Missing $patch" }
     if ((Invoke-GitQuiet @('-C', $sd, 'apply', '--reverse', '--check', $patch)) -ne 0) {
-        if ($name -eq 'stable-diffusion.patch' -and (Test-EnhanceUnderlay $patch (Join-Path $PSScriptRoot 'prompt-enhance.patch'))) { continue }
+        if ($name -eq 'stable-diffusion.patch' -and (Test-EnhanceUnderlay $patch (Join-Path $patchDir 'prompt-enhance.patch'))) { continue }
         git -C $sd apply $patch
         if ($LASTEXITCODE) { throw "Failed to apply $name" }
         $patched=$true

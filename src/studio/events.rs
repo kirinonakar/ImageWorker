@@ -17,7 +17,7 @@ impl Studio {
     pub(super) fn event(&mut self, event: Event, cx: &mut Context<Self>) {
         if !matches!(
             event,
-            Event::Poster(..) | Event::Source(..) | Event::Cleared | Event::Status(..)
+            Event::VideoInfo(..) | Event::Poster(..) | Event::Source(..) | Event::Cleared | Event::Status(..)
         ) {
             self.error = false;
         }
@@ -58,6 +58,11 @@ impl Studio {
                         self.prompt_undo = None;
                         self.fail(e)
                     }
+                }
+            }
+            Event::VideoInfo(path, info) => {
+                if self.video_result && self.result.as_ref() == Some(&path) {
+                    self.video_info = Some(info);
                 }
             }
             Event::Poster(path, mut image) => {
@@ -194,28 +199,18 @@ impl Studio {
                             v["seed"],
                             path.file_name().unwrap().to_string_lossy()
                         );
-                        if video {
-                            self.status.push_str(&format!(
-                                "   ·   {} frames / {} fps",
-                                v["frames"], v["fps"]
-                            ));
-                        }
-                        self.result = Some(path.clone());
                         self.result_input = input;
-                        self.video_result = video;
-                        self.poster = None;
-                        self.player = None;
-                        self.switch_view(false);
-                        self.reset_view();
-                        self.brush = None;
                         if video {
-                            let send = self.events.clone();
-                            let target = path.clone();
-                            thread::spawn(move || {
-                                if let Ok(frame) = media::video_poster(&target) {
-                                    let _ = send.send_blocking(Event::Poster(target, frame));
-                                }
-                            });
+                            self.status.push_str(&format!("   ·   {} frames", v["frames"]));
+                            self.show_video(path.clone());
+                        } else {
+                            self.result = Some(path.clone());
+                            self.video_result = false;
+                            self.poster = None;
+                            self.player = None;
+                            self.switch_view(false);
+                            self.reset_view();
+                            self.brush = None;
                         }
                         self.remember(path, video);
                     }

@@ -1,0 +1,340 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 2b65557..4deaa8a 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -418,6 +418,13 @@ if (SD_CUDA)
+             get_target_property(CMAKE_CUDA_ARCHITECTURES ggml-cuda CUDA_ARCHITECTURES)
+         endif()
+         enable_language(CUDA)
++        if(WIN32)
++            target_sources(${SD_LIB} PRIVATE src/core/cuda/film_warp.cu)
++            target_link_libraries(${SD_LIB} PRIVATE bcrypt)
++            set_source_files_properties(src/api/film.cpp PROPERTIES
++                SKIP_PRECOMPILE_HEADERS ON COMPILE_DEFINITIONS SD_FILM_CUDA
++                INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/ggml/src")
++        endif()
+         set_target_properties(${SD_LIB} PROPERTIES
+             CUDA_STANDARD 17
+             CUDA_STANDARD_REQUIRED ON
+diff --git a/src/api/film.cpp b/src/api/film.cpp
+new file mode 100644
+index 0000000..9821cf3
+--- /dev/null
++++ b/src/api/film.cpp
+@@ -0,0 +1,287 @@
++// FILM 2x for the ImageWorker CUDA worker. Only read tensor storage from the
++// pinned archive. No Python, pickle execution or TorchScript runtime.
++#ifdef SD_FILM_CUDA
++#define NOMINMAX
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h>
++#include <bcrypt.h>
++#include <fcntl.h>
++#include <io.h>
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <filesystem>
++#include <fstream>
++#include <memory>
++#include <string>
++#include <stdexcept>
++#include <vector>
++#include "ggml-cuda.h"
++#include "ggml-alloc.h"
++#include "ggml-impl.h"
++#include "zip.h"
++
++extern "C" int film_warp(void*, const void*, const void*, int, int, int);
++
++namespace {
++    using T       = ggml_tensor*;
++    using Pyramid = std::array<T, 7>;
++
++    void require(bool ok, const char* msg) {
++        if (!ok)
++            throw std::runtime_error(msg);
++    }
++
++    std::string checkpoint(const wchar_t* path) {
++        std::ifstream file(std::filesystem::path(path), std::ios::binary | std::ios::ate);
++        constexpr size_t size = 137905674;
++        require(file && file.tellg() == std::streampos(size), "Invalid film_net_fp32.pt size");
++        std::string data(size, 0);
++        file.seekg(0);
++        require(bool(file.read(data.data(), size)), "Cannot read film_net_fp32.pt");
++        // Verify the exact bytes passed to the weight reader.
++        unsigned char digest[32];
++        require(BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0,
++                           reinterpret_cast<PUCHAR>(data.data()), ULONG(size), digest, sizeof digest) == 0,
++                "FILM SHA-256 failed");
++        std::string hex;
++        for (auto byte : digest) {
++            constexpr auto digits = "0123456789abcdef";
++            hex += digits[byte >> 4];
++            hex += digits[byte & 15];
++        }
++        require(hex == "10aadc0d25ad586e3af7dd7703f75ec1186fbfe2e11c0d219d30ecfe2db10aa3",
++                "Unexpected FILM checkpoint");
++
++        return data;
++    }
++
++    struct Film {
++        Film()                       = default;
++        Film(const Film&)            = delete;
++        Film& operator=(const Film&) = delete;
++        int w, h;
++        ggml_backend_t gpu           = ggml_backend_cuda_init(0);
++        ggml_context* weights        = ggml_init({1024 * 1024, nullptr, true});
++        ggml_context* ctx            = ggml_init({16 * 1024 * 1024, nullptr, true});
++        ggml_backend_buffer_t buffer = nullptr;
++        ggml_gallocr_t alloc         = nullptr;
++        ggml_cgraph* graph           = nullptr;
++        T kernels[41] = {}, biases[41] = {};
++        T left, right, output;
++
++        ~Film() {
++            if (alloc)
++                ggml_gallocr_free(alloc);
++            if (buffer)
++                ggml_backend_buffer_free(buffer);
++            ggml_free(ctx);
++            ggml_free(weights);
++            if (gpu)
++                ggml_backend_free(gpu);
++        }
++
++        // Each convolution has two consecutive storage entries (OIHW, bias).
++        void load(const std::string& data) {
++            std::unique_ptr<zip_t, decltype(&zip_stream_close)> archive(
++                zip_stream_open(data.data(), data.size(), 0, 'r'), zip_stream_close);
++            auto zip = archive.get();
++            require(zip, "Cannot read FILM archive");
++            auto open = [&](int id) {
++                auto name = "saved_model/data/" + std::to_string(id);
++                require(zip_entry_open(zip, name.c_str()) == 0, "Missing FILM tensor");
++                return zip_entry_size(zip) / sizeof(float);
++            };
++            for (int i = 0; i < 41; ++i) {
++                int out = int(open(2 * i + 1));
++                zip_entry_close(zip);
++                // 8 feature layers, 4 five-layer flow predictors, the RGB head,
++                // then 4 fusion blocks (2x2 up-convolution and two 3x3 layers).
++                int k  = i < 8 ? 3 : i < 28          ? ((i - 8) % 5 < 3 ? 3 : 1)
++                                 : i == 28           ? 1
++                                 : (i - 29) % 3 == 0 ? 2
++                                                     : 3;
++                int in = int(open(2 * i)) / (k * k * out);
++                zip_entry_close(zip);
++                kernels[i] = ggml_new_tensor_4d(weights, GGML_TYPE_F16, k, k, in, out);
++                biases[i]  = ggml_new_tensor_3d(weights, GGML_TYPE_F32, 1, 1, out);
++            }
++            buffer = ggml_backend_alloc_ctx_tensors(weights, gpu);
++            require(buffer, "Cannot allocate FILM weights");
++            for (int id = 0; id < 82; ++id) {
++                T t    = (id % 2 ? biases : kernels)[id / 2];
++                auto n = open(id);
++                require(n == ggml_nelements(t), "Unexpected FILM tensor shape");
++                std::vector<float> src(n);
++                require(zip_entry_noallocread(zip, src.data(), n * 4) == n * 4, "Cannot read FILM tensor");
++                zip_entry_close(zip);
++                if (id % 2) {
++                    ggml_backend_tensor_set(t, src.data(), 0, n * 4);
++                } else {
++                    std::vector<ggml_fp16_t> half(n);
++                    ggml_fp32_to_fp16_row(src.data(), half.data(), n);
++                    ggml_backend_tensor_set(t, half.data(), 0, n * 2);
++                }
++            }
++        }
++
++        T conv(T x, int i, bool activate = true) {
++            int k = int(kernels[i]->ne[0]);
++            if (k == 2)
++                x = ggml_pad(ctx, x, 1, 1, 0, 0);
++            int p  = k == 3;
++            auto y = ggml_conv_2d_direct(ctx, kernels[i], x, 1, 1, p, p, 1, 1);
++            y      = ggml_add(ctx, y, biases[i]);
++            return activate ? ggml_leaky_relu(ctx, y, 0.2f, false) : y;
++        }
++
++        T cat(T a, T b) { return ggml_concat(ctx, a, b, 2); }
++        T pool(T x) { return ggml_pool_2d(ctx, x, GGML_OP_POOL_AVG, 2, 2, 2, 2, 0, 0); }
++        T warp(T x, T flow) {
++            T args[] = {x, flow};
++            return ggml_custom_4d(ctx, GGML_TYPE_F32, x->ne[0], x->ne[1], x->ne[2], 1, args, 2, nullptr, 1, nullptr);
++        }
++
++        Pyramid extract(T image, Pyramid& images) {
++            Pyramid features{};
++            for (int i = 0; i < 7; ++i) {
++                images[i] = i ? pool(images[i - 1]) : image;
++                T x       = images[i];
++                for (int j = 0; j < 4 && i + j < 7; ++j) {
++                    if (j)
++                        x = pool(x);
++                    x       = conv(conv(x, 2 * j), 2 * j + 1);
++                    auto& f = features[i + j];
++                    f       = f ? cat(x, f) : x;
++                }
++            }
++            return features;
++        }
++
++        Pyramid predict(const Pyramid& a, const Pyramid& b) {
++            Pyramid flows{};
++            T v = nullptr;
++            for (int i = 6; i >= 0; --i) {
++                if (v)
++                    v = ggml_upscale(ctx, ggml_scale(ctx, v, 2.f), 2, GGML_SCALE_MODE_BILINEAR);
++                T x      = cat(a[i], v ? warp(b[i], v) : b[i]);
++                int base = 8 + 5 * std::max(0, 3 - i);
++                for (int j = 0; j < 5; ++j)
++                    x = conv(x, base + j, j < 4);
++                v = v ? ggml_add(ctx, x, v) : x;
++                if (i < 5)
++                    flows[i] = ggml_scale(ctx, v, 0.5f);
++            }
++            return flows;
++        }
++
++        void init(const wchar_t* path, int width, int height) {
++            require(gpu && weights && ctx, "Cannot initialize FILM CUDA");
++            w = width;
++            h = height;
++            load(checkpoint(path));
++            left  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, w, h, 3);
++            right = ggml_dup_tensor(ctx, left);
++            ggml_set_input(left);
++            ggml_set_input(right);
++            Pyramid a{}, b{};
++            auto fa       = extract(left, a);
++            auto fb       = extract(right, b);
++            auto forward  = predict(fa, fb);
++            auto backward = predict(fb, fa);
++            T x           = nullptr;
++            for (int i = 4; i >= 0; --i) {
++                T l       = warp(cat(a[i], fa[i]), backward[i]);
++                T r       = warp(cat(b[i], fb[i]), forward[i]);
++                T aligned = cat(cat(cat(l, r), backward[i]), forward[i]);
++                if (!x) {
++                    x = aligned;
++                    continue;
++                }
++                int base = 29 + 3 * (3 - i);
++                x        = conv(ggml_upscale(ctx, x, 2, GGML_SCALE_MODE_NEAREST), base, false);
++                x        = conv(conv(cat(aligned, x), base + 1), base + 2);
++            }
++            output = conv(x, 28, false);
++            ggml_set_output(output);
++            graph = ggml_new_graph_custom(ctx, 4096, false);
++            ggml_build_forward_expand(graph, output);
++            alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(gpu));
++            require(ggml_gallocr_alloc_graph(alloc, graph), "Insufficient GPU memory for FILM");
++        }
++
++        void run(const float* a, const float* b, float* dst) {
++            ggml_backend_tensor_set(left, a, 0, ggml_nbytes(left));
++            ggml_backend_tensor_set(right, b, 0, ggml_nbytes(right));
++            // Keep the allocator's liveness information for the entire graph.
++            // Run the custom warps between synchronized GGML graph slices.
++            int start = 0;
++            for (int i = 0; i <= graph->n_nodes; ++i) {
++                T node = i < graph->n_nodes ? graph->nodes[i] : nullptr;
++                if (node && node->op != GGML_OP_CUSTOM)
++                    continue;
++                if (i > start) {
++                    auto part = ggml_graph_view(graph, start, i);
++                    require(ggml_backend_graph_compute(gpu, &part) == GGML_STATUS_SUCCESS, "FILM graph failed");
++                }
++                if (node)
++                    require(!film_warp(node->data, node->src[0]->data, node->src[1]->data,
++                                       int(node->ne[0]), int(node->ne[1]), int(ggml_nelements(node))),
++                            "FILM warp failed");
++                start = i + 1;
++            }
++            ggml_backend_tensor_get(output, dst, 0, ggml_nbytes(output));
++        }
++    };
++}
++
++// Isolated iw.exe worker. stdin/stdout are tightly packed RGB24 frame streams.
++extern "C" __declspec(dllexport) int sd_film_filter(const wchar_t* path, int width, int height) try {
++    require(width > 0 && height > 0 && width <= 8192 && height <= 8192, "Invalid FILM dimensions");
++    _setmode(_fileno(stdin), _O_BINARY);
++    _setmode(_fileno(stdout), _O_BINARY);
++    const int w = (width + 63) & ~63, h = (height + 63) & ~63;
++    const int px = (w - width) / 2, py = (h - height) / 2;
++    Film film;
++    film.init(path, w, h);
++    std::vector<float> prev(w * h * 3), curr(prev.size()), mid(prev.size());
++    std::vector<unsigned char> raw(width * height * 3), rgb(raw.size());
++    auto write = [](const auto& frame) {
++        require(fwrite(frame.data(), 1, frame.size(), stdout) == frame.size(), "Video encoder closed");
++    };
++    unsigned count = 0;
++    for (;;) {
++        size_t n = fread(raw.data(), 1, raw.size(), stdin);
++        if (!n && feof(stdin))
++            break;
++        require(n == raw.size(), "Incomplete FILM frame");
++        for (int y = 0; y < height; ++y)
++            for (int x = 0; x < width; ++x)
++                for (int c = 0; c < 3; ++c)
++                    curr[(c * h + y + py) * w + x + px] = raw[(y * width + x) * 3 + c] / 255.f;
++        if (count) {
++            film.run(prev.data(), curr.data(), mid.data());
++            for (int y = 0; y < height; ++y)
++                for (int x = 0; x < width; ++x)
++                    for (int c = 0; c < 3; ++c)
++                        rgb[(y * width + x) * 3 + c] = (unsigned char)std::nearbyint(
++                            std::clamp(mid[(c * h + y + py) * w + x + px], 0.f, 1.f) * 255.f);
++            write(rgb);
++        }
++        write(raw);
++        prev.swap(curr);
++        ++count;
++        if (count == 1 || count % 5 == 0)
++            fprintf(stderr, "frame %u\n", count);
++    }
++    require(count >= 2, "FILM needs at least two frames");
++    write(raw);
++    require(fflush(stdout) == 0, "Video encoder closed");
++    if (count % 5)
++        fprintf(stderr, "frame %u\n", count);
++    return 0;
++} catch (const std::exception& e) {
++    fprintf(stderr, "FILM error: %s\n", e.what());
++    return 1;
++}
++#endif
+diff --git a/src/core/cuda/film_warp.cu b/src/core/cuda/film_warp.cu
+new file mode 100644
+index 0000000..aa07cc4
+--- /dev/null
++++ b/src/core/cuda/film_warp.cu
+@@ -0,0 +1,23 @@
++#include <cuda_runtime.h>
++
++// FILM predicts displacements in pixel units. Clamp to the nearest border
++// before bilinear sampling, matching grid_sample(..., padding_mode="border").
++__global__ static void sample_flow(float* out, const float* image, const float* flow, int w, int h, int n) {
++    int i = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i >= n)
++        return;
++    int p   = i % (w * h);
++    float x = fminf(w - 1, fmaxf(0, p % w + flow[p]));
++    float y = fminf(h - 1, fmaxf(0, p / w + flow[p + w * h]));
++    int ix = int(x), iy = int(y);
++    int dx = ix + 1 < w, dy = iy + 1 < h ? w : 0;
++    const float* a = image + i - p + iy * w + ix;
++    float top      = a[0] + (a[dx] - a[0]) * (x - ix);
++    float bottom   = a[dy] + (a[dy + dx] - a[dy]) * (x - ix);
++    out[i]         = top + (bottom - top) * (y - iy);
++}
++
++extern "C" int film_warp(void* out, const void* image, const void* flow, int w, int h, int n) {
++    sample_flow<<<(n + 255) / 256, 256>>>((float*)out, (const float*)image, (const float*)flow, w, h, n);
++    return cudaDeviceSynchronize();
++}

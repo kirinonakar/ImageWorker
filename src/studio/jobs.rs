@@ -279,7 +279,12 @@ impl Studio {
             .context(t("동영상을 열어주세요", "Open a video"))?;
         let output = unique_path(self.cfg.output_dir().join(format!("iw_{}-film2x.mp4", file_stamp())));
         self.cancel.store(false, Ordering::Relaxed);
-        self.commands.send(Command::Film(self.cfg.root.clone(), input, std::path::absolute(output)?))?;
+        self.commands.send(Command::Film {
+            root: self.cfg.root.clone(),
+            cuda: self.cfg.cuda.clone(),
+            input,
+            output: std::path::absolute(output)?,
+        })?;
         self.player = None;
         self.busy = true;
         self.warm = false;

@@ -182,6 +182,7 @@ impl Studio {
                     player.height = data.height;
                     player.fps = data.fps;
                     player.duration = data.duration;
+                    self.video_info = Some(player.info());
                     // 오디오는 재생 중일 때만 시작한다. 일시정지 상태면 재개할 때 연다.
                     if let Some(wav) = data.audio {
                         if player.playing {
@@ -218,7 +219,7 @@ impl Studio {
             None => true,
         };
         if restart {
-            self.start_stream(path.clone(), None, 0., true);
+            self.start_stream(path.clone(), self.video_info, 0., true);
             cx.notify();
             return;
         }
@@ -412,21 +413,23 @@ impl Studio {
     pub(super) fn show_video(&mut self, path: PathBuf) {
         self.result = Some(path.clone());
         self.video_result = true;
+        self.video_info = None;
         self.switch_view(false);
         self.player = None;
         self.poster = self.thumbs.get(&path).cloned();
         self.brush = None;
         self.reset_view();
-        if self.poster.is_none() {
-            // 썸네일이 아직 없으면 포스터를 새로 만든다.
-            let send = self.events.clone();
-            let target = path.clone();
-            thread::spawn(move || {
-                if let Ok(frame) = media::video_poster(&target) {
-                    let _ = send.send_blocking(Event::Poster(target, frame));
-                }
-            });
-        }
+        let need_poster = self.poster.is_none();
+        let send = self.events.clone();
+        thread::spawn(move || {
+            // 썸네일은 축소된 이미지이므로 원본 해상도와 FPS는 별도로 읽는다.
+            if let Ok(info) = media::video_info(&path) {
+                let _ = send.send_blocking(Event::VideoInfo(path.clone(), info));
+            }
+            if need_poster && let Ok(frame) = media::video_poster(&path) {
+                let _ = send.send_blocking(Event::Poster(path, frame));
+            }
+        });
     }
 
     /// 동영상 재생 화면. 프레임을 클릭하면 재생/일시정지한다.

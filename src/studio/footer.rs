@@ -89,6 +89,7 @@ impl Studio {
                     })
                     .on_click(cx.listener(move |s, e: &ClickEvent, _, cx| {
                         if video {
+                            s.status = path.display().to_string();
                             s.show_video(path.clone());
                         } else if s.reference()
                             && (e.modifiers().control || s.selected_input(&path))

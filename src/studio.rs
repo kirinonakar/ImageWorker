@@ -85,6 +85,7 @@ pub(super) struct Studio {
     /// 결과를 만들 때 쓴 원본 입력. 브러시는 현재 입력이 아니라 이 파일을 되살린다.
     result_input: Option<PathBuf>,
     video_result: bool,
+    video_info: Option<media::VideoInfo>,
     poster: Option<Arc<RenderImage>>,
     /// 동영상 재생 상태. 결과가 바뀌면 버린다.
     player: Option<Player>,
@@ -295,6 +296,7 @@ impl Studio {
             result: None,
             result_input: None,
             video_result: false,
+            video_info: None,
             poster: None,
             player: None,
             player_seq: 0,

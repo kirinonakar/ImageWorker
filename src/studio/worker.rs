@@ -19,7 +19,12 @@ pub(super) enum Command {
     /// 업스케일 작업과, 업스케일 대상이 현재 결과였는지 여부.
     Upscale(UpscaleJob, bool),
     Resize(ResizeJob),
-    Film(PathBuf, PathBuf, PathBuf),
+    Film {
+        root: PathBuf,
+        cuda: PathBuf,
+        input: PathBuf,
+        output: PathBuf,
+    },
     Cuda(PathBuf),
     Clear,
     Reset,
@@ -27,6 +32,7 @@ pub(super) enum Command {
 pub(super) enum Event {
     Loaded(Result<(Config, Catalog)>),
     Progress(String),
+    VideoInfo(PathBuf, media::VideoInfo),
     Poster(PathBuf, image::RgbaImage),
     Source(PathBuf, image::RgbaImage),
     Done(Result<(Value, bool)>, Option<PathBuf>, bool),
@@ -100,11 +106,14 @@ pub(super) fn spawn_worker(
                     });
                     let _ = send.send_blocking(Event::Upscaled(result, input, from_result));
                 }
-                Command::Film(root, input, output) => {
+                Command::Film { root, cuda, input, output } => {
                     session.clear();
-                    let result = imageworker::film::interpolate(&root, &input, &output, &stop, |s| {
-                        send.send_blocking(Event::Progress(s)).is_ok()
-                    });
+                    let result = (|| {
+                        let exe = std::env::current_exe()?.with_file_name("iw.exe");
+                        imageworker::film::interpolate(&exe, &root, &cuda, &input, &output, &stop, |s| {
+                            send.send_blocking(Event::Progress(s)).is_ok()
+                        })
+                    })();
                     let _ = send.send_blocking(Event::Interpolated(result.map(|_| output)));
                 }
                 Command::Resize(job) => {
