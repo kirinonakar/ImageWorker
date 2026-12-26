@@ -192,12 +192,7 @@ impl Studio {
                         .child(name.clone()),
                 )
                 .child(label(w.model.clone()).truncate())
-                .child(label(format!(
-                    "{} × {}   ·   LoRA {}",
-                    w.settings.width,
-                    w.settings.height,
-                    w.settings.loras.len()
-                )));
+                .child(label(format!("LoRA {}", w.settings.loras.len())));
             if confirming {
                 card = card.child(label(t(
                     "이 워크플로우를 삭제할까요?",
