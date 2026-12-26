@@ -414,11 +414,6 @@ fn composite_patch(
     let orig = image::imageops::crop_imm(src, x, y, w, h);
     let low_orig = image::imageops::resize(&*orig, gw, gh, FilterType::Triangle);
     let low_made = image::imageops::resize(patch, gw, gh, FilterType::Triangle);
-    let registration = seam::Registration::new(
-        &*orig,
-        patch,
-        [x > 0, x + w < src.width(), y > 0, y + h < src.height()],
-    );
     for (j, &(fy, by)) in wy.iter().enumerate() {
         let j = j as u32;
         let v = (j as f32 + 0.5) / h as f32;
@@ -432,29 +427,21 @@ fn composite_patch(
                 *dst = patch.get_pixel(i, j);
                 continue;
             }
-            let (sx, sy) = registration.sample_at(i, j, w, h, bx, by);
-            let made = if sx == i as f32 && sy == j as f32 {
-                patch.get_pixel(i, j)
-            } else {
-                image::imageops::interpolate_bilinear(patch, sx, sy).unwrap()
-            };
+            // The mandatory crop-to-canvas resize has already placed the edit.
+            // Never offset individual samples to chase nearby source contours:
+            // even a good local match can bend a straight line in the collar.
+            let made = patch.get_pixel(i, j);
             if made == *dst {
                 continue;
             }
             // Interpolate the coarse tone at the native pixel centre.
             let u = (i as f32 + 0.5) / w as f32;
             let a = image::imageops::sample_bilinear(&low_orig, u, v).unwrap();
-            let b = image::imageops::sample_bilinear(
-                &low_made,
-                (sx + 0.5) / w as f32,
-                (sy + 0.5) / h as f32,
-            )
-            .unwrap();
+            let b = image::imageops::sample_bilinear(&low_made, u, v).unwrap();
             let (grain, stroke) = if w.min(h) >= 24 {
-                let (p, q) = (sx.round() as u32, sy.round() as u32);
                 (
-                    seam::texture_delta(&*orig, patch, i, j, p, q, made),
-                    seam::stroke_hold(&*orig, patch, (i, j), (p, q), bx <= by),
+                    seam::texture_delta(&*orig, patch, i, j, made),
+                    seam::stroke_hold(&*orig, patch, (i, j), bx <= by),
                 )
             } else {
                 ([0.; 3], 0.)
@@ -1210,44 +1197,52 @@ mod region_tests {
     }
 
     #[test]
-    fn seam_reconnects_displaced_crossing_strokes_without_moving_the_edit() {
-        // Two strokes cross the left/right crop boundary. The decoder shifts them
-        // in opposite directions and paints a new object in the centre.
-        let stroke = |x: u32, y: u32| {
-            let y = y as i32;
-            let top = 44 + x as i32 / 12;
-            let bottom = 112 - x as i32 / 14;
-            if (y - top).abs() <= 1 || (y - bottom).abs() <= 1 {
-                40
-            } else {
-                205
+    fn crop_edge_blend_preserves_independent_straight_lines_and_corners() {
+        // Each bar has a different decoder offset. Bending a good centre line
+        // towards its old location can look locally accurate but buckle a grid.
+        let frame = |edit: bool| RgbImage::from_fn(176, 160, |x, y| {
+            if edit && (66..92).contains(&x) && (68..84).contains(&y) {
+                return Rgb([188, 74, 54]);
             }
-        };
-        let src = RgbImage::from_fn(176, 160, |x, y| Rgb([stroke(x, y); 3]));
-        let mut edited = RgbImage::from_fn(176, 160, |x, y| {
-            if (64..106).contains(&x) && (69..90).contains(&y) {
-                Rgb([180, 70, 80])
-            } else {
-                let v = stroke(x, if y < 80 { y.saturating_sub(3) } else { y + 4 });
-                Rgb([v; 3])
-            }
+            let (x, y) = (x as i32, y as i32);
+            let rows = if edit { [47, 73, 109] } else { [44, 77, 107] };
+            let cols = if edit { [51, 84, 121] } else { [48, 87, 120] };
+            let (cx, cy) = if edit { (148, 27) } else { (151, 24) };
+            let r2 = (x - cx).pow(2) + (y - cy).pow(2);
+            let ink = rows.iter().any(|r| (y - r).abs() <= 1)
+                || cols.iter().any(|c| (x - c).abs() <= 1)
+                || (113..=174).contains(&r2)
+                || y == 53; // an unchanged neighbouring stroke
+            Rgb([if ink { 40 } else { 208 }; 3])
         });
-        blend_region(&src, &mut edited, [20, 16, 136, 128]);
-        let err: u32 = (22..28)
-            .chain(148..154)
-            .flat_map(|x| (34..120).map(move |y| (x, y)))
-            .map(|p| u32::from(edited[p][0].abs_diff(src[p][0])))
-            .sum();
-        // Integral of the line error in native 2..7 px collars (zero is ideal).
-        eprintln!("crossing strokes: collar error {err}");
-        assert!(err < 1600, "lost or doubled a crossing stroke: {err}");
-        assert_eq!(edited[(84, 81)].0, [180, 70, 80]);
-        assert_eq!(edited[(84, 44 + 84 / 12 + 3)][0], 40); // preserve shifted centre
-        for (x, y, p) in edited.enumerate_pixels() {
-            if !(20..156).contains(&x) || !(16..144).contains(&y) {
-                assert_eq!(*p, src[(x, y)]);
+        let src = frame(false);
+        let made = frame(true);
+        let (left, top, w, h) = (20, 16, 136, 128);
+        let mut out = made.clone();
+        blend_region(&src, &mut out, [left, top, w, h]);
+
+        let (mut changed_agreements, mut misplaced_ink) = (0, 0);
+        for (x, y, &pixel) in out.enumerate_pixels() {
+            let pos = (x, y);
+            if !(left..left + w).contains(&x) || !(top..top + h).contains(&y) {
+                assert_eq!(pixel, src[pos], "outside the selection at {pos:?}");
+                continue;
+            }
+            let depth = (x - left).min(left + w - 1 - x).min(y - top).min(top + h - 1 - y);
+            if src[pos] == made[pos] && pixel != made[pos] {
+                changed_agreements += 1;
+            }
+            if depth >= 4 && depth < 22 && (pixel[0] < 124) != (made[pos][0] < 124) {
+                misplaced_ink += 1;
+            }
+            if depth >= 22 {
+                assert_eq!(pixel, made[pos], "edited interior at {pos:?}");
             }
         }
+        assert_eq!(
+            (changed_agreements, misplaced_ink), (0, 0),
+            "altered coordinates on which both inputs agree / misplaced line pixels in the collar"
+        );
     }
 
     #[test]
