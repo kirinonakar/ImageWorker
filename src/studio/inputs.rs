@@ -38,6 +38,27 @@ impl Studio {
             self.autoplay();
         }
     }
+    /// Only user navigation changes the caption: internal switches must not replace
+    /// a mask message, generation progress, or a worker's error.
+    pub(super) fn select_preview_tab(&mut self, source: bool) {
+        if self.source == source {
+            return;
+        }
+        self.switch_view(source);
+        if self.busy || self.error {
+            return;
+        }
+        if source {
+            if self.showing_references() {
+                self.show_reference_status();
+            } else if let Some(path) = &self.input {
+                self.status = size_status("", path);
+            }
+        } else {
+            self.status.clone_from(&self.result_status);
+        }
+    }
+
     pub(super) fn input(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
         self.refs.clear();
         self.source_paint = None;
@@ -51,6 +72,7 @@ impl Studio {
             None => {
                 // 입력을 제거하면 미리보기도 닫아 결과 이미지가 남지 않게 한다.
                 self.result = None;
+                self.result_status.clear();
                 self.result_input = None;
                 self.video_result = false;
                 self.poster = None;

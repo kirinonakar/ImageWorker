@@ -41,7 +41,7 @@ impl Studio {
                 if has_src {
                     let tab = segment("src", t("원본", "Source"), self.source).on_click(
                         cx.listener(|s, _, _, cx| {
-                            s.switch_view(true);
+                            s.select_preview_tab(true);
                             cx.notify()
                         }),
                     );
@@ -54,7 +54,7 @@ impl Studio {
                 if has_result {
                     let tab = segment("result", t("결과", "Result"), !self.source).on_click(
                         cx.listener(|s, _, _, cx| {
-                            s.switch_view(false);
+                            s.select_preview_tab(false);
                             cx.notify()
                         }),
                     );

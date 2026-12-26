@@ -7,6 +7,9 @@ mod orientation_fixture;
 #[path = "studio/dropdown_tests.rs"]
 mod dropdown_tests;
 
+#[path = "studio/status_tests.rs"]
+mod status_tests;
+
 #[core::prelude::v1::test]
 fn oriented_source_fits_window_and_brush_paints_displayed_corner() -> Result<()> {
     let tmp = tempfile::tempdir()?;

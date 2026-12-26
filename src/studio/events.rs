@@ -13,6 +13,20 @@ impl Studio {
             let _ = send.send_blocking(Event::Loaded(result));
         });
     }
+    /// Read the final saved image once, not the sampler size or the preview thumbnail.
+    fn show_image_result(&mut self, path: PathBuf, prefix: &str) {
+        self.result_status = size_status(prefix, &path);
+        self.status.clone_from(&self.result_status);
+        self.result = Some(path.clone());
+        self.video_result = false;
+        self.poster = None;
+        self.player = None;
+        self.switch_view(false);
+        self.reset_view();
+        self.brush = None;
+        self.remember(path, false);
+    }
+
     pub(super) fn event(&mut self, event: Event, cx: &mut Context<Self>) {
         if !matches!(
             event,
@@ -194,18 +208,10 @@ impl Studio {
                         if video {
                             prefix.push_str(&format!("{} frames   ·   ", v["frames"]));
                             self.show_video(path.clone(), &prefix);
+                            self.remember(path, true);
                         } else {
-                            let name = path.file_name().unwrap_or_default().to_string_lossy();
-                            self.status = format!("{prefix}{name}");
-                            self.result = Some(path.clone());
-                            self.video_result = false;
-                            self.poster = None;
-                            self.player = None;
-                            self.switch_view(false);
-                            self.reset_view();
-                            self.brush = None;
+                            self.show_image_result(path, &prefix);
                         }
-                        self.remember(path, video);
                     }
                     Err(e) => self.fail(e),
                 }
@@ -223,26 +229,16 @@ impl Studio {
                 match result {
                     Ok(v) => {
                         let path = PathBuf::from(v["path"].as_str().unwrap_or_default());
-                        self.status = tr!(
-                            "업스케일 완료   ·   {}×{}   ·   {:.2}초   ·   {}",
-                            "Upscale done   ·   {}×{}   ·   {:.2}s   ·   {}",
-                            v["width"],
-                            v["height"],
-                            v["seconds"].as_f64().unwrap_or_default(),
-                            path.file_name().unwrap().to_string_lossy()
+                        let prefix = tr!(
+                            "업스케일 완료   ·   {:.2}초   ·   ",
+                            "Upscale done   ·   {:.2}s   ·   ",
+                            v["seconds"].as_f64().unwrap_or_default()
                         );
-                        self.result = Some(path.clone());
                         // 현재 결과를 업스케일한 경우에는 브러시가 되살릴 원본을 그대로 둔다.
                         if !from_result {
                             self.result_input = Some(input);
                         }
-                        self.video_result = false;
-                        self.poster = None;
-                        self.player = None;
-                        self.switch_view(false);
-                        self.reset_view();
-                        self.brush = None;
-                        self.remember(path, false);
+                        self.show_image_result(path, &prefix);
                     }
                     Err(e) => self.fail(e),
                 }
@@ -265,24 +261,10 @@ impl Studio {
                                 size_status(t("리사이즈 완료   ·   ", "Resize done   ·   "), &path);
                             self.remember(path, false);
                         } else {
-                            self.status = tr!(
-                                "리사이즈 완료   ·   {}×{}   ·   {}",
-                                "Resize done   ·   {}×{}   ·   {}",
-                                v["width"],
-                                v["height"],
-                                path.file_name().unwrap().to_string_lossy()
-                            );
-                            self.result = Some(path.clone());
                             if !job.from_result {
                                 self.result_input = Some(job.input.clone());
                             }
-                            self.video_result = false;
-                            self.poster = None;
-                            self.player = None;
-                            self.switch_view(false);
-                            self.reset_view();
-                            self.brush = None;
-                            self.remember(path, false);
+                            self.show_image_result(path, t("리사이즈 완료   ·   ", "Resize done   ·   "));
                         }
                     }
                     Err(e) => self.fail(e),

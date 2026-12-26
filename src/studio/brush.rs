@@ -647,6 +647,7 @@ impl Studio {
         if let BrushImages::Restore { original, .. } = &state.images {
             media::save_image(&path, &format, view.clone())?;
             self.brush = Some(BrushState::restore(view.into_rgb8(), original.clone()));
+            self.result_status = size_status("", &path);
             self.result = Some(path.clone());
             self.poster = None;
             self.player = None;

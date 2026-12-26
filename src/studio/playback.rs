@@ -504,7 +504,8 @@ impl Studio {
     pub(super) fn show_video(&mut self, path: PathBuf, prefix: &str) {
         self.error = false;
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        self.status = format!("{prefix}{name}");
+        self.result_status = format!("{prefix}{name}");
+        self.status.clone_from(&self.result_status);
         self.result = Some(path.clone());
         self.video_result = true;
         self.video_info = None;

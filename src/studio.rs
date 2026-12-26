@@ -89,6 +89,8 @@ pub(super) struct Studio {
     refs: Vec<PathBuf>,
     mask: Option<PathBuf>,
     result: Option<PathBuf>,
+    /// Last result file caption, restored on explicit tab changes (keeps generation seed/time).
+    result_status: String,
     /// 결과를 만들 때 쓴 원본 입력. 브러시는 현재 입력이 아니라 이 파일을 되살린다.
     result_input: Option<PathBuf>,
     video_result: bool,
@@ -315,6 +317,7 @@ impl Studio {
             refs: Vec::new(),
             mask: None,
             result: None,
+            result_status: String::new(),
             result_input: None,
             video_result: false,
             video_info: None,
