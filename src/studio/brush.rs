@@ -1,4 +1,6 @@
 mod controls;
+#[cfg(all(test, feature = "render-tests"))]
+mod reset_tests;
 
 use super::*;
 
@@ -222,6 +224,9 @@ pub(super) struct BrushState {
     /// 우측 패널에 보여 줄 복원 마스크 흑백 썸네일.
     mask_preview: Option<Arc<RenderImage>>,
     strokes: Vec<Stroke>,
+    // Each reset is an undo boundary, not a full-resolution image snapshot.
+    // Only strokes after the most recent boundary contribute to this brush.
+    resets: Vec<usize>,
     current: Option<Stroke>,
     shown: Instant,
 }
@@ -231,7 +236,15 @@ impl BrushState {
     }
 
     pub(super) fn stroke_count(&self) -> usize {
-        self.strokes.len()
+        self.strokes.len() - self.resets.last().copied().unwrap_or(0)
+    }
+
+    fn can_reset(&self) -> bool {
+        self.stroke_count() != 0 || self.drawing()
+    }
+
+    fn can_undo(&self) -> bool {
+        !self.strokes.is_empty()
     }
 
     pub(super) fn restore(base: image::RgbImage, original: image::RgbImage) -> Self {
@@ -278,6 +291,7 @@ impl BrushState {
             frame,
             mask_preview,
             strokes: vec![],
+            resets: vec![],
             current: None,
             shown: Instant::now(),
         }
@@ -332,21 +346,37 @@ impl BrushState {
         self.coverage.fill(0);
         self.refresh(true);
     }
-    /// 마지막 획을 취소하고 남은 획을 처음부터 다시 그린다.
+    fn reset(&mut self) -> bool {
+        if !self.can_reset() {
+            return false;
+        }
+        if let Some(stroke) = self.current.take() {
+            self.strokes.push(stroke);
+        }
+        self.resets.push(self.strokes.len());
+        self.mask.fill(0);
+        self.coverage.fill(0);
+        self.refresh(true);
+        true
+    }
+
+    /// Undo one stroke, or restore all strokes cleared by the latest reset.
     pub(super) fn undo(&mut self) -> bool {
-        if self.strokes.pop().is_none() {
+        if self.resets.last() == Some(&self.strokes.len()) {
+            self.resets.pop();
+        } else if self.strokes.pop().is_none() {
             return false;
         }
         self.replay();
         true
     }
     fn replay(&mut self) {
-        let strokes = std::mem::take(&mut self.strokes);
+        let start = self.resets.last().copied().unwrap_or(0);
         let (w, h) = self.images.dimensions();
         self.mask.fill(0);
         self.coverage.fill(0);
         self.current = None;
-        for stroke in &strokes {
+        for stroke in &self.strokes[start..] {
             self.coverage.fill(0);
             if let Some(&first) = stroke.points.first() {
                 media::brush_stamp(&mut self.coverage, w, h, first.0, first.1, stroke.radius);
@@ -363,7 +393,6 @@ impl BrushState {
                 stroke.opacity,
             );
         }
-        self.strokes = strokes;
         self.coverage.fill(0);
         self.refresh(true);
     }
@@ -442,7 +471,7 @@ impl Studio {
             return Ok(self.input.clone());
         };
         paint.end();
-        if paint.strokes.is_empty() {
+        if paint.stroke_count() == 0 {
             return Ok(self.input.clone());
         }
         if let Some(path) = &self.paint_snapshot {
@@ -488,7 +517,7 @@ impl Studio {
                 if self
                     .source_paint
                     .as_ref()
-                    .is_some_and(|p| p.strokes.is_empty())
+                    .is_some_and(|p| !p.can_undo())
                 {
                     self.source_paint = None;
                 }
@@ -572,6 +601,11 @@ impl Studio {
     }
     pub(super) fn brush_undo(&mut self) {
         if self.active_brush_mut().is_some_and(|state| state.undo()) && self.source {
+            self.paint_snapshot = None;
+        }
+    }
+    fn brush_reset(&mut self) {
+        if self.active_brush_mut().is_some_and(BrushState::reset) && self.source {
             self.paint_snapshot = None;
         }
     }

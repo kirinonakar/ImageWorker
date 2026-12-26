@@ -44,7 +44,7 @@ Turn on **Brush** to paint black on the opened image before editing. Its default
 
 - Turn the brush off to select a crop; generation, Enhance, resize and upscale use the painted input without a manual save.
 - With multiple references the brush edits only the first one. The original file is never overwritten.
-- Use **Undo** for the last stroke, or **Save result** to keep a separate copy before closing the input.
+- **Reset** clears all brush strokes on the current tab. The curved arrow **Undo** reverses the last stroke or reset. The disk icon **Save result** writes a separate copy.
 
 ### Brush on Result
 
@@ -52,7 +52,7 @@ After an edit, **Brush** on the **Result** tab restores pixels from the input us
 
 - While the result brush is on, the right panel shows the restore mask cropped to the selection: white is the result, black is the original, and a semi-transparent original image is overlaid to show where you are. **Mask only** below it shows the same mask without the overlay.
 - The restore mask is also visible on **Source** unless you turn on the black brush.
-- Adjust **Size** and **Opacity**, then **Save result** to write the blend to a new file.
+- **Reset** removes the current restoration strokes and shows the unbrushed result again. **Save result** writes the blend to a new file.
 
 ## Models and Settings
 

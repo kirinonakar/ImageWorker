@@ -3,12 +3,24 @@ use super::*;
 fn brush_fraction(size: f32) -> f32 {
     (size.clamp(BRUSH_MIN, BRUSH_MAX) / BRUSH_MIN).ln() / (BRUSH_MAX / BRUSH_MIN).ln()
 }
+fn brush_icon(id: &'static str, glyph: &'static str, name: &'static str) -> Stateful<Div> {
+    button(id, glyph, false)
+        .role(Role::Button)
+        .accessibility_id(id)
+        .aria_label(name)
+        .tooltip(tip(name))
+        .font_family("Segoe MDL2 Assets")
+        .text_size(px(16.))
+        .w(px(34.))
+        .px(px(0.))
+}
 /// 브러시 크기·불투명도 슬라이더. 확대 슬라이더와 같은 모양이다.
 fn brush_slider(
     id: &'static str,
     fraction: f32,
     track: Rc<Cell<Bounds<Pixels>>>,
     which: u8,
+    width: f32,
     cx: &mut Context<Studio>,
 ) -> Stateful<Div> {
     let f = fraction.clamp(0., 1.);
@@ -16,7 +28,7 @@ fn brush_slider(
         .id(id)
         .relative()
         .flex_none()
-        .w(px(110.))
+        .w(px(width))
         .h(px(22.))
         .cursor_pointer()
         .child(
@@ -148,11 +160,15 @@ impl Studio {
     pub(in crate::studio) fn brush_bar(&self, cx: &mut Context<Self>) -> Div {
         let radius = self.brush_radius().round() as u32;
         let opacity = self.brush_opacity();
-        let strokes = self.active_brush().map_or(0, |b| b.strokes.len());
+        let brush = self.active_brush();
+        let can_reset = brush.is_some_and(BrushState::can_reset);
+        let can_undo = brush.is_some_and(BrushState::can_undo);
+        let compact = self.area.get().0 < 700.;
+        let slider_width = if compact { 76. } else { 110. };
         let dragging = self.overlay_drag.is_some_and(|(which, ..)| which == 0);
         row()
             .flex_none()
-            .gap(px(10.))
+            .gap(px(if compact { 6. } else { 10. }))
             .child(
                 row()
                     .id("brush-drag")
@@ -180,6 +196,7 @@ impl Studio {
                 brush_fraction(self.brush_size),
                 self.brush_size_track.clone(),
                 0,
+                slider_width,
                 cx,
             ))
             .child(label(format!("{radius} px")).min_w(px(48.)))
@@ -189,26 +206,43 @@ impl Studio {
                 opacity,
                 self.brush_opacity_track.clone(),
                 1,
+                slider_width,
                 cx,
             ))
             .child(label(format!("{:.0}%", opacity * 100.)).min_w(px(40.)))
             .child(
-                button("brush-undo", t("실행 취소", "Undo"), false)
-                    .opacity(if strokes > 0 { 1. } else { 0.45 })
-                    .on_click(cx.listener(|s, _, _, cx| {
-                        s.brush_undo();
-                        cx.notify()
-                    })),
+                button("brush-reset", t("리셋", "Reset"), false)
+                    .role(Role::Button)
+                    .accessibility_id("brush-reset")
+                    .aria_label(t("브러시 작업 초기화", "Reset brush strokes"))
+                    .tooltip(tip(t("브러시 작업 초기화", "Reset brush strokes")))
+                    .when(!can_reset, |b| b.opacity(0.45).cursor(CursorStyle::Arrow))
+                    .when(can_reset, |b| {
+                        b.on_click(cx.listener(|s, _, _, cx| {
+                            s.brush_reset();
+                            cx.notify()
+                        }))
+                    }),
             )
             .child(
-                button("brush-save", t("결과 저장", "Save result"), false).on_click(cx.listener(
-                    |s, _, _, cx| {
+                brush_icon("brush-undo", "\u{E7A7}", t("실행 취소", "Undo"))
+                    .when(!can_undo, |b| b.opacity(0.45).cursor(CursorStyle::Arrow))
+                    .when(can_undo, |b| {
+                        b.on_click(cx.listener(|s, _, _, cx| {
+                            s.brush_undo();
+                            cx.notify()
+                        }))
+                    }),
+            )
+            .child(
+                brush_icon("brush-save", "\u{E74E}", t("결과 저장", "Save result")).on_click(
+                    cx.listener(|s, _, _, cx| {
                         if let Err(e) = s.save_brush() {
                             s.fail(e)
                         }
                         cx.notify()
-                    },
-                )),
+                    }),
+                ),
             )
     }
 }
