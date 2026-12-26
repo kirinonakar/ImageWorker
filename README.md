@@ -55,17 +55,21 @@ The P-H3 and two Pika workflow models appear as separate entries when their LoRA
 
 Both Pika presets use `p-h3-image_text_encoder_int8_convrot.safetensors` with its built-in H3 connector. The bundled engine cannot load the block scales in the original Qwen3-VL 32B NVFP4-AWQ encoder. Prompt interpretation can differ from ComfyUI.
 
+Video encoding requires FFmpeg on `PATH`. FFmpeg also decodes AVIF input images; PNG, JPEG, GIF, and WebP are read in-process. MP4 uses H.264 with AAC when available; animated WebP and AVIF are silent. MiniMax-H3 defaults to 1056×608, 56 frames, 24 fps, and standard Wan to 832×480, 81 frames, 16 fps. The actual frame count may vary to match the lengths a model supports. For Wan, T2V runs without input and I2V opens a first frame; for MiniMax, FL2VA uses text or a first frame and REF2VA is for reference images.
+
 SDXL defaults to 832×1216, Euler Ancestral (`euler_a`), Normal (`normal`) and CLIP skip 2. Saved dimensions and presets take precedence. SD 1.5 uses 512×512. Most other image models use 1024×1024. SDXL, MOSS, Z-Image, Krea 2, FLUX.1, and similar models use a base image and denoise strength. Dedicated inpaint models require a mask. Ideogram, Qwen, FLUX.3, and MiniMax-H3 Image pass the input as a reference image; denoise strength is unused in that case, and drawing a rectangle adds an instruction to match its position, lighting, perspective, and texture. Strict region masking is applied during the final compositing step. Edit capability and required LoRAs differ by model.
 
 Kandinsky ImageSR 2.0 reads official weights and ComfyUI BF16/FP8 files without conversion, and requires the FLUX VAE (`ae.safetensors`). Models with only 19 saved timesteps use the lowest usable noise value (0.07) for 1× refinement; 2× and 4× keep their existing settings.
+
+For SDXL, Anima, MOSS, Z-Image, and Krea 2, drag a rectangle on the source or use `--region x,y,width,height` in output pixels. ImageWorker takes the crop and its surrounding context directly from the full-resolution original, enlarges small crops toward 1024×1024 pixels of working area, and samples with a mask. Inside the border it lines up slightly displaced outlines when a match is clear and eases the change in surface grain. The center keeps the generated detail. Describe the desired local detail and use Strength to control how much it changes. The result is composited back at the source image's resolution, so the saved file keeps the source size and aspect ratio. For exact preservation outside the selection, save as PNG without upscaling. Full-frame selections and file masks use the regular canvas.
+
+Enable **Hires fix 1.5×** in the SDXL or SD 1.5 settings, pass `--hires-fix` to `generate`, or set `"hires_fix": true` in JSON settings. It defaults to off. The second pass uses nearest-exact latent upscaling, 20 steps, CFG 5 and denoising strength 0.6 with the selected sampler and scheduler.
 
 ### FILM frame interpolation
 
 Open or drop a video (MP4, MOV, MKV, WebM, AVI and others), or select a generated video from history. Click **Interpolate 2× (FILM)** in the preview toolbar. The new MP4 appears in the output folder and history. The output has twice the frame count, twice the average frame rate, and the first audio track encoded as AAC when present. Variable-rate clips are converted to constant frame rate.
 
 ImageWorker runs FILM in the patched `stable-diffusion.dll` using GGML CUDA. It requires FFmpeg and ffprobe on PATH and the original [`film_net_fp32.pt`](https://github.com/dajes/frame-interpolation-pytorch/releases/download/v1.0.0/film_net_fp32.pt). ImageWorker searches the selected **Model Folder**, checking `etcs`, `vfi`, `film`, `checkpoints/film` and the root first, then all subfolders.
-
-Video encoding requires FFmpeg on `PATH`. FFmpeg also decodes AVIF input images; PNG, JPEG, GIF, and WebP are read in-process. MP4 uses H.264 with AAC when available; animated WebP and AVIF are silent. MiniMax-H3 defaults to 1056×608, 56 frames, 24 fps, and standard Wan to 832×480, 81 frames, 16 fps. The actual frame count may vary to match the lengths a model supports. For Wan, T2V runs without input and I2V opens a first frame; for MiniMax, FL2VA uses text or a first frame and REF2VA is for reference images.
 
 ## Memory and Speed
 
@@ -75,10 +79,6 @@ Video encoding requires FFmpeg on `PATH`. FFmpeg also decodes AVIF input images;
 - Flash Attention is the default. On supported Blackwell GPUs, **Sage 3** limits temporary memory on long videos; speedups depend on the model and resolution. Its output can differ from Flash. Set `IMAGEWORKER_SAGE_TRACE=1` to log which shapes actually run NVFP4 attention and their temporary GPU memory. Try CFG parallelism when VRAM is ample and CFG is greater than 1; speed gains vary by model.
 - To time Pika Ref2VA at 0.98 MP (1344×768), run `.\tests\benchmark-ref2v.ps1 -ModelRoot 'D:\ComfyUI\models'` in PowerShell 7. Add `-Warm` to measure a second generation in the same worker. The report separates wall time from sampling time per step after the first; compare with the same seed, input, weights, VRAM cap and other GPU apps closed.
 - The GUI, a one-shot CLI run, and an MCP connection are separate sessions. Running them concurrently may load models more than once. A one-shot CLI run exits right after saving; use `--count`, `batch`, or MCP to keep the cache warm.
-
-For SDXL, Anima, MOSS, Z-Image, and Krea 2, drag a rectangle on the source or use `--region x,y,width,height` in output pixels. ImageWorker takes the crop and its surrounding context directly from the full-resolution original, enlarges small crops toward 1024×1024 pixels of working area, and samples with a mask. Inside the border it lines up slightly displaced outlines when a match is clear and eases the change in surface grain. The center keeps the generated detail. Describe the desired local detail and use Strength to control how much it changes. The result is composited back at the source image's resolution, so the saved file keeps the source size and aspect ratio. For exact preservation outside the selection, save as PNG without upscaling. Full-frame selections and file masks use the regular canvas.
-
-Enable **Hires fix 1.5×** in the SDXL or SD 1.5 settings, pass `--hires-fix` to `generate`, or set `"hires_fix": true` in JSON settings. It defaults to off. The second pass uses nearest-exact latent upscaling, 20 steps, CFG 5 and denoising strength 0.6 with the selected sampler and scheduler.
 
 ## CLI
 
