@@ -14,18 +14,45 @@ An image and video generation app for Windows x64, built with Rust + GPUI. Infer
 3. Click a model name on the left to search for models. **Save Model Settings** and **Restore Defaults** apply only to the current model. Enter `auto` for the sampler or scheduler to let the engine choose. A seed of `-1` is random. In sequential generation, the seed increments by 1 per image.
 4. Enter a prompt and press **Generate** or `Ctrl+Enter`. Enable **Enhance** to rewrite the prompt locally with Qwen3.5-9B before generation (from MOSS-Image textencoder), or click **Enhance now** to review it first. With an input image selected, Enhance reads its pixels and the active model's additional references, in order; a region selection also supplies a close-up. Previews are limited to 448 px on the long edge (up to 16 views total).
 5. Outputs are saved to `output` next to the executable by default; change this with **Output Folder**. Click a thumbnail at the bottom to use it as the input for the next edit.
-6. Enter the image size in megapixels and pick an aspect ratio from the list. **Landscape** shows landscape ratios when on and portrait ratios when off (1:1 is always shown). Each ratio displays its shape and pixel size, with pixels rounded to a multiple of 32. Enter custom ratios directly, such as `16:9` or `2.35`.
-   - **Open image or video** loads PNG, JPEG, WebP, or AVIF, or drag a file onto the window.
-   - **Match Input Size** applies the closest supported resolution to the source image.
-   - Edit the whole image, or drag a rectangle in the original view. For precise selection, use **Open Mask** with a grayscale image: white is replaced, black is preserved, and gray is blended proportionally.
-   - The diffusion canvas uses the configured output size rounded to a multiple of 32; rectangle coordinates refer to this canvas. Region and mask edits are composited back onto the source image at its original resolution, so the saved file keeps the source pixel size and aspect ratio. Matching the output size to the input keeps the canvas aligned with it.
-   - Outside the selection, the original RGB pixels are preserved. Rectangular edits blend color and brightness gradually inside the edge, while fine lines and texture transition over a shorter distance. Leaving a small margin around the target reduces edge overlap with the original. Use PNG or lossless WebP to preserve pixels; JPEG is lossy.
-   - On the **Source** tab, turn on **Brush** to paint black on the opened image before editing. Opacity starts at **100%**. Turn the brush off to select a crop; generation, Enhance, resize and upscale use the painted input without a manual save. With multiple references the brush edits only the first one. The original file is never overwritten. Use **Undo** for the last stroke, or **Save result** to keep a separate copy before closing the input.
-   - After an edit, **Brush** on the **Result** tab restores pixels from the input used for that edit instead of painting black. Adjust **Size** and **Opacity**, then **Save result** to write the blend to a new file.
-   - While the result brush is on, the right panel shows the restore mask cropped to the selection: white is the result, black is the original, and a semi-transparent original image is overlaid to show where you are. **Mask only** below it shows the same mask without the overlay.
-   - **Source** and **Result** keep the same zoom level and pan position when you switch. **☑ Frame** hides or shows the selection rectangle. The restore mask is also visible on **Source** unless you turn on the black brush.
-   - Right-click drag pans the image, and the mouse wheel zooms around the cursor.
+6. Enter the image size in megapixels and pick an aspect ratio from the list. **Landscape** shows landscape ratios when on and portrait ratios when off (1:1 is always shown). Each ratio displays its shape and pixel size, with pixels rounded to a multiple of 32. Enter custom ratios directly, such as `16:9` or `2.35`. See [Image Edit](#image-edit) for inputs, regions, masks, and brushes.
 7. Add multiple LoRAs and set individual strengths. For Wan 2.2, enable **High** for high-noise LoRAs. Pick LoRAs that match the model; weights from other families or special adapters may not work.
+
+## Image Edit
+
+Editing works on the whole image, a rectangle, or a painted mask.
+
+### Input
+
+- **Open image or video** loads PNG, JPEG, WebP, or AVIF, or drag a file onto the window.
+- **Match Input Size** applies the closest supported resolution to the source image.
+- **Source** and **Result** keep the same zoom level and pan position when you switch. **☑ Frame** hides or shows the selection rectangle.
+- Right-click drag pans the image, and the mouse wheel zooms around the cursor.
+
+### Canvas and resolution
+
+The diffusion canvas uses the configured output size rounded to a multiple of 32; rectangle coordinates refer to this canvas. Region and mask edits are composited back onto the source image at its original resolution, so the saved file keeps the source pixel size and aspect ratio. Matching the output size to the input keeps the canvas aligned with it.
+
+### Region and mask edits
+
+- Edit the whole image, or drag a rectangle in the original view. For precise selection, use **Open Mask** with a grayscale image: white is replaced, black is preserved, and gray is blended proportionally.
+- Outside the selection, the original RGB pixels are preserved. Rectangular edits blend color and brightness gradually inside the edge, while fine lines and texture transition over a shorter distance. Leaving a small margin around the target reduces edge overlap with the original. Use PNG or lossless WebP to preserve pixels; JPEG is lossy.
+- For SDXL, Anima, MOSS, Z-Image, and Krea 2, drag a rectangle on the source or use `--region x,y,width,height` in output pixels. ImageWorker takes the crop and its surrounding context directly from the full-resolution original, enlarges small crops toward 1024×1024 pixels of working area, and samples with a mask. Inside the border it lines up slightly displaced outlines when a match is clear and eases the change in surface grain. The center keeps the generated detail. Describe the desired local detail and use Strength to control how much it changes. The result is composited back at the source image's resolution, so the saved file keeps the source size and aspect ratio. For exact preservation outside the selection, save as PNG without upscaling. Full-frame selections and file masks use the regular canvas.
+
+### Brush on Source
+
+Turn on **Brush** to paint black on the opened image before editing.
+
+- Turn the brush off to select a crop; generation, Enhance, resize and upscale use the painted input without a manual save.
+- With multiple references the brush edits only the first one. The original file is never overwritten.
+- Use **Undo** for the last stroke, or **Save result** to keep a separate copy before closing the input.
+
+### Brush on Result
+
+After an edit, **Brush** on the **Result** tab restores pixels from the input used for that edit instead of painting black.
+
+- While the result brush is on, the right panel shows the restore mask cropped to the selection: white is the result, black is the original, and a semi-transparent original image is overlaid to show where you are. **Mask only** below it shows the same mask without the overlay.
+- The restore mask is also visible on **Source** unless you turn on the black brush.
+- Adjust **Size** and **Opacity**, then **Save result** to write the blend to a new file.
 
 ## Models and Settings
 
@@ -60,8 +87,6 @@ Video encoding requires FFmpeg on `PATH`. FFmpeg also decodes AVIF input images;
 SDXL defaults to 832×1216, Euler Ancestral (`euler_a`), Normal (`normal`) and CLIP skip 2. Saved dimensions and presets take precedence. SD 1.5 uses 512×512. Most other image models use 1024×1024. SDXL, MOSS, Z-Image, Krea 2, FLUX.1, and similar models use a base image and denoise strength. Dedicated inpaint models require a mask. Ideogram, Qwen, FLUX.3, and MiniMax-H3 Image pass the input as a reference image; denoise strength is unused in that case, and drawing a rectangle adds an instruction to match its position, lighting, perspective, and texture. Strict region masking is applied during the final compositing step. Edit capability and required LoRAs differ by model.
 
 Kandinsky ImageSR 2.0 reads official weights and ComfyUI BF16/FP8 files without conversion, and requires the FLUX VAE (`ae.safetensors`). Models with only 19 saved timesteps use the lowest usable noise value (0.07) for 1× refinement; 2× and 4× keep their existing settings.
-
-For SDXL, Anima, MOSS, Z-Image, and Krea 2, drag a rectangle on the source or use `--region x,y,width,height` in output pixels. ImageWorker takes the crop and its surrounding context directly from the full-resolution original, enlarges small crops toward 1024×1024 pixels of working area, and samples with a mask. Inside the border it lines up slightly displaced outlines when a match is clear and eases the change in surface grain. The center keeps the generated detail. Describe the desired local detail and use Strength to control how much it changes. The result is composited back at the source image's resolution, so the saved file keeps the source size and aspect ratio. For exact preservation outside the selection, save as PNG without upscaling. Full-frame selections and file masks use the regular canvas.
 
 Enable **Hires fix 1.5×** in the SDXL or SD 1.5 settings, pass `--hires-fix` to `generate`, or set `"hires_fix": true` in JSON settings. It defaults to off. The second pass uses nearest-exact latent upscaling, 20 steps, CFG 5 and denoising strength 0.6 with the selected sampler and scheduler.
 
