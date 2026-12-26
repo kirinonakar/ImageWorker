@@ -19,7 +19,7 @@ An image and video generation app for Windows x64, built with Rust + GPUI. Infer
 
 ## Image Edit
 
-Editing works on the whole image, a rectangle, or a painted mask.
+Editing works on the whole image, a rectangle, or a painted mask. For edit models, a prompt rewritten by **Enhance** works better than a short, simple prompt.
 
 ### Input
 
