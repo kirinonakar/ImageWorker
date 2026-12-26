@@ -38,11 +38,11 @@ An image and video generation app for Windows x64, built with Rust + GPUI. Infer
 | FLUX.1 dev | 20 / 1 | CLIP L + T5 XXL + ae |
 | FLUX.3 Image Klein | 16 / 1 | Qwen3-VL 4B + FLUX.2 VAE |
 | Krea 2 Turbo | 8 / 1 | Qwen3-VL 4B + Wan 2.1 VAE |
+| MiniMax-H3 Image | 6 / 1 | P-H3 encoder + MiniMax-H3 Image VAE |
 | `p_h3_image` | 8 / 1 | FL2VA + P-H3 Image LoRA, er_sde, 3360×2496 |
+| MiniMax-H3 FL2VA / REF2VA | 20 / 1 | P-H3 encoder + video/audio VAE |
 | `pika_h3_flex_fl2va` | 6 / 1 | FL2VA + Pika Flex LoRA, lcm, 1056×608 (0.6 MP relative to the first frame) |
 | `pika_h3_flex_ref2va` | 6 / 1 | REF2VA + Pika Flex LoRA, lcm, 1056×608 |
-| MiniMax-H3 Image | 6 / 1 | P-H3 encoder + MiniMax-H3 Image VAE |
-| MiniMax-H3 FL2VA / REF2VA | 20 / 1 | P-H3 encoder + video/audio VAE |
 | Wan 2.2 A14B | 20 / 3.5 | High/Low T2V or I2V pair + UMT5 XXL + Wan 2.1 VAE |
 | `wan2.2_t2v_turbo` | 4 / 1 | Wan A14B Q4_K_M + Lightx2v T2V v2 rank 256, 1280×720, 33 frames |
 | `wan2.2_i2v_turbo` | 4 / 1 | Wan A14B Q4_K_M + Lightx2v I2V 480p rank 256, 1280×720, 49 frames |
