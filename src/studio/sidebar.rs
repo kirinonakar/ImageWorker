@@ -273,7 +273,7 @@ impl Studio {
                                     .children(model_badge(m))
                                     .when(!ready, |r| r.child(label(t("· 누락", "· missing")))),
                             )
-                            .child(row().child(model_files::availability(ready))
+                            .child(row().when(!ready, |r| r.child(model_files::availability(false)))
                                 .child(div().flex_1().min_w_0().text_size(px(12.)).child(m.id.clone())))
                             .on_click(cx.listener(move |s, _, _, cx| {
                                 s.select(i, cx);
@@ -384,7 +384,9 @@ impl Studio {
                     .when_some(model, |d, m| {
                         d.tooltip(tip(m.id.clone()))
                             .children(model_badge(m))
-                            .child(model_files::availability(self.cfg.missing_count(&self.cat, &m.id) == 0))
+                            .when(self.cfg.missing_count(&self.cat, &m.id) > 0, |d| {
+                                d.child(model_files::availability(false))
+                            })
                     })
                     .child(
                         div().flex_1().truncate().child(
