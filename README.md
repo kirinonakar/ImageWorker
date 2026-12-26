@@ -57,6 +57,8 @@ Both Pika presets use `p-h3-image_text_encoder_int8_convrot.safetensors` with it
 
 SDXL defaults to 832×1216, Euler Ancestral (`euler_a`), Normal (`normal`) and CLIP skip 2. Saved dimensions and presets take precedence. SD 1.5 uses 512×512. Most other image models use 1024×1024. SDXL, MOSS, Z-Image, Krea 2, FLUX.1, and similar models use a base image and denoise strength. Dedicated inpaint models require a mask. Ideogram, Qwen, FLUX.3, and MiniMax-H3 Image pass the input as a reference image; denoise strength is unused in that case, and drawing a rectangle adds an instruction to match its position, lighting, perspective, and texture. Strict region masking is applied during the final compositing step. Edit capability and required LoRAs differ by model.
 
+Kandinsky ImageSR 2.0 reads official weights and ComfyUI BF16/FP8 files without conversion, and requires the FLUX VAE (`ae.safetensors`). Models with only 19 saved timesteps use the lowest usable noise value (0.07) for 1× refinement; 2× and 4× keep their existing settings.
+
 ### FILM frame interpolation
 
 Open or drop a video (MP4, MOV, MKV, WebM, AVI and others), or select a generated video from history. Click **Interpolate 2× (FILM)** in the preview toolbar. The new MP4 appears in the output folder and history. The output has twice the frame count, twice the average frame rate, and the first audio track encoded as AAC when present. Variable-rate clips are converted to constant frame rate.
@@ -100,9 +102,7 @@ Run from the distribution folder in PowerShell. `--root` temporarily overrides t
 
 Model names can be a full ID or any unique substring. Existing files are never overwritten. Without `-o`, a unique filename is generated. When a path has no format, its extension decides the format. With `--count`, the first image resolves the seed (saved setting, `--seed`, or random for `-1`) and each following image increments it by 1, like the GUI. `--sage`, `--batched-cfg`, `--tile`, and `--vram 12` are also supported.
 
-The upscaler scan covers the `upscale_models`, `upscalers`, and `esrgan` folders (RealESRGAN, MoSR) and Kandinsky ImageSR in `diffusion_models`. Use `--upscale <id>` and `--upscale-scale <factor>` (0 keeps the model's native scale) with `generate`, or run `iw.exe upscale -i input -m <id> --scale <factor>` standalone. Files that are not a supported architecture do not appear in the list (for example DAT, SwinIR, and HAT).
-
-Kandinsky ImageSR 2.0 reads official weights and ComfyUI BF16/FP8 files without conversion, and requires the FLUX VAE (`ae.safetensors`). Models with only 19 saved timesteps use the lowest usable noise value (0.07) for 1× refinement; 2× and 4× keep their existing settings.
+The upscaler scan covers the `upscale_models`, `upscalers`, and `esrgan` folders (RealESRGAN, MoSR) and Kandinsky ImageSR in `diffusion_models`. Use `--upscale <id>` and `--upscale-scale <factor>` (0 keeps the model's native scale) with `generate`, or run `iw.exe upscale -i input -m <id> --scale <factor>` standalone.
 
 ### Batch Mode
 
