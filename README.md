@@ -61,9 +61,9 @@ Open or drop a video (MP4, MOV, MKV, WebM, AVI and others), or select a generate
 
 ImageWorker runs FILM in the patched `stable-diffusion.dll` using GGML CUDA. It requires FFmpeg and ffprobe on PATH and the original `film_net_fp32.pt` (SHA-256 `10aadc0d25ad586e3af7dd7703f75ec1186fbfe2e11c0d219d30ecfe2db10aa3`). ImageWorker searches the selected **Model Folder**, checking `etcs`, `vfi`, `film`, `checkpoints/film` and the root first, then all subfolders. The worker reads the weights directly and never copies them. No ComfyUI, Python or LibTorch installation is needed.
 
-Animated WebP and AVIF files play automatically on open and loop in the preview. Editing and generation use the first frame. AVIF playback requires both FFmpeg and ffprobe on `PATH`.
+Animated GIF, WebP and AVIF files play automatically on open and loop in the preview. Editing and generation use the first frame. AVIF playback requires both FFmpeg and ffprobe on `PATH`.
 
-Video encoding requires FFmpeg on `PATH`. FFmpeg also decodes AVIF input images; PNG, JPEG, and WebP are read in-process. MP4 uses H.264 with AAC when available; animated WebP and AVIF are silent. MiniMax-H3 defaults to 1056×608, 56 frames, 24 fps, and standard Wan to 832×480, 81 frames, 16 fps. The actual frame count may vary to match the lengths a model supports. For Wan, T2V runs without input and I2V opens a first frame; for MiniMax, FL2VA uses text or a first frame and REF2VA is for reference images.
+Video encoding requires FFmpeg on `PATH`. FFmpeg also decodes AVIF input images; PNG, JPEG, GIF, and WebP are read in-process. MP4 uses H.264 with AAC when available; animated WebP and AVIF are silent. MiniMax-H3 defaults to 1056×608, 56 frames, 24 fps, and standard Wan to 832×480, 81 frames, 16 fps. The actual frame count may vary to match the lengths a model supports. For Wan, T2V runs without input and I2V opens a first frame; for MiniMax, FL2VA uses text or a first frame and REF2VA is for reference images.
 
 ## Memory and Speed
 

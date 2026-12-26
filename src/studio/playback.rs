@@ -689,7 +689,7 @@ fn autoplay_on_open_and_stop_on_replace() -> Result<()> {
             s
         })
     })?;
-    for ext in ["webp", "avif"] {
+    for ext in ["webp", "avif", "gif"] {
         let path = dir.path().join(format!("clip.{ext}"));
         assert!(
             std::process::Command::new("ffmpeg")

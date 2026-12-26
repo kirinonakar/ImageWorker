@@ -90,7 +90,7 @@ impl Studio {
             .map(|x| x.to_ascii_lowercase())
             .unwrap_or_default();
         ensure!(
-            matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "avif"),
+            matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "avif" | "gif"),
             "{}",
             tr!(
                 "이미지 파일이 아닙니다 {}",

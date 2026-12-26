@@ -2513,6 +2513,7 @@ dependencies = [
  "anyhow",
  "async-channel",
  "clap",
+ "gif",
  "gpui",
  "gpui_platform",
  "gpui_renderer_wgpu",

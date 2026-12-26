@@ -7,7 +7,25 @@ use std::{
     process::Command,
 };
 
+fn is_gif(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|x| x.eq_ignore_ascii_case("gif"))
+}
+
+// Skip compressed pixels when checking for a second frame or reading timings.
+fn gif_metadata(path: &Path) -> Result<gif::Decoder<BufReader<File>>> {
+    let mut options = gif::DecodeOptions::new();
+    options.skip_frame_decoding(true);
+    Ok(options.read_info(BufReader::new(File::open(path)?))?)
+}
+
 pub(super) fn animated(path: &Path) -> bool {
+    if is_gif(path) {
+        return gif_metadata(path).is_ok_and(|mut reader| {
+            matches!(reader.next_frame_info(), Ok(Some(_)))
+                && matches!(reader.next_frame_info(), Ok(Some(_)))
+        });
+    }
     let webp = path
         .extension()
         .is_some_and(|x| x.eq_ignore_ascii_case("webp"));
@@ -49,6 +67,9 @@ pub(super) struct Animation {
 
 impl Animation {
     pub fn open(path: &Path) -> Result<Self> {
+        if is_gif(path) {
+            return Self::gif(path);
+        }
         if media::is_avif(path) {
             return Self::avif(path);
         }
@@ -96,6 +117,58 @@ impl Animation {
         Ok(Self {
             info,
             count: count as usize,
+            frames: Box::new(frames),
+        })
+    }
+
+    fn gif(path: &Path) -> Result<Self> {
+        use image::{AnimationDecoder, ImageDecoder, codecs::gif::GifDecoder};
+        let mut metadata = gif_metadata(path)?;
+        let (width, height) = (u32::from(metadata.width()), u32::from(metadata.height()));
+        let mut delays = Vec::new();
+        while let Some(frame) = metadata.next_frame_info()? {
+            // GIF stores centiseconds. Treat missing/very short delays like browsers.
+            delays.push(if frame.delay < 2 {
+                0.1
+            } else {
+                f32::from(frame.delay) / 100.
+            });
+        }
+        let count = delays.len();
+        ensure!(count > 1, "Missing GIF animation frames");
+        let duration = delays.iter().sum::<f32>();
+        let info = media::VideoInfo {
+            width,
+            height,
+            fps: count as f32 / duration,
+            duration,
+        };
+        let path = path.to_owned();
+        let mut decoded = None;
+        // The image decoder composites partial frames and applies GIF disposal rules.
+        let frames = (0..count).cycle().map(move |i| {
+            if i == 0 {
+                let mut decoder = GifDecoder::new(BufReader::new(File::open(&path)?))?;
+                decoder.set_limits(image::Limits::default())?;
+                decoded = Some(decoder.into_frames());
+            }
+            let frame = decoded
+                .as_mut()
+                .and_then(Iterator::next)
+                .context("Incomplete GIF sequence")??;
+            let pixels = frame.into_buffer();
+            let pixels = if width.max(height) > PLAY_MAX {
+                image::DynamicImage::ImageRgba8(pixels)
+                    .thumbnail(PLAY_MAX, PLAY_MAX)
+                    .into_rgba8()
+            } else {
+                pixels
+            };
+            Ok((pixels, delays[i]))
+        });
+        Ok(Self {
+            info,
+            count,
             frames: Box::new(frames),
         })
     }
@@ -214,6 +287,36 @@ impl Animation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[core::prelude::v1::test]
+    fn gif_still_and_variable_delays() -> Result<()> {
+        use image::{Delay, Frame, Rgba, RgbaImage, codecs::gif::GifEncoder};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("preview.GIF");
+        let red = RgbaImage::from_pixel(16, 16, Rgba([255, 0, 0, 255]));
+        let blue = RgbaImage::from_pixel(16, 16, Rgba([0, 0, 255, 255]));
+        red.save(&path)?;
+        assert!(!animated(&path));
+        {
+            let mut encoder = GifEncoder::new(File::create(&path)?);
+            for (pixels, ms) in [(red.clone(), 40), (blue.clone(), 180)] {
+                encoder.encode_frame(Frame::from_parts(
+                    pixels,
+                    0,
+                    0,
+                    Delay::from_numer_denom_ms(ms, 1),
+                ))?;
+            }
+        }
+        assert!(animated(&path));
+        assert_eq!(media::load_image(&path)?.into_rgba8(), red);
+        let mut animation = Animation::open(&path)?;
+        assert_eq!(animation.count, 2);
+        for expected in [(red.clone(), 0.04), (blue, 0.18), (red, 0.04)] {
+            assert_eq!(animation.frames.next().unwrap()?, expected);
+        }
+        Ok(())
+    }
 
     #[core::prelude::v1::test]
     fn animated_and_static_previews() -> Result<()> {

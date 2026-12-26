@@ -61,7 +61,7 @@ impl Studio {
                         p.extension().and_then(|x| x.to_str()).is_some_and(|x| {
                             matches!(
                                 x.to_ascii_lowercase().as_str(),
-                                "jpg" | "jpeg" | "png" | "webp" | "avif"
+                                "jpg" | "jpeg" | "png" | "webp" | "avif" | "gif"
                             )
                         })
                     })
