@@ -170,10 +170,9 @@ impl Studio {
                 self.progress = None;
                 match result {
                     Ok(path) => {
-                        self.status = tr!("FILM 2× 완료   ·   {}", "FILM 2× done   ·   {}", path.display());
                         self.remember(path.clone(), true);
                         self.result_input = None;
-                        self.show_video(path);
+                        self.show_video(path, t("FILM 2× 완료   ·   ", "FILM 2× done   ·   "));
                     }
                     Err(_) if self.cancel.load(Ordering::Relaxed) => {
                         self.status = t("취소됨", "Cancelled").into();
@@ -192,18 +191,19 @@ impl Studio {
                 match result {
                     Ok((v, video)) => {
                         let path = PathBuf::from(v["path"].as_str().unwrap_or_default());
-                        self.status = tr!(
-                            "완료   ·   {:.2}초   ·   Seed {}   ·   {}",
-                            "Done   ·   {:.2}s   ·   Seed {}   ·   {}",
+                        let mut prefix = tr!(
+                            "완료   ·   {:.2}초   ·   Seed {}   ·   ",
+                            "Done   ·   {:.2}s   ·   Seed {}   ·   ",
                             v["seconds"].as_f64().unwrap_or_default(),
-                            v["seed"],
-                            path.file_name().unwrap().to_string_lossy()
+                            v["seed"]
                         );
                         self.result_input = input;
                         if video {
-                            self.status.push_str(&format!("   ·   {} frames", v["frames"]));
-                            self.show_video(path.clone());
+                            prefix.push_str(&format!("{} frames   ·   ", v["frames"]));
+                            self.show_video(path.clone(), &prefix);
                         } else {
+                            let name = path.file_name().unwrap_or_default().to_string_lossy();
+                            self.status = format!("{prefix}{name}");
                             self.result = Some(path.clone());
                             self.video_result = false;
                             self.poster = None;

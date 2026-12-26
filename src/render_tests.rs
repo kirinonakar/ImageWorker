@@ -365,13 +365,16 @@ fn video_open_and_close() -> Result<()> {
             duration: 1.,
         };
         s.event(Event::VideoInfo(dir.path().join("old.mp4"), info), cx);
-        assert_eq!(s.video_status(), None);
+        assert_eq!(s.status_text(), "clip.MP4");
         s.event(Event::VideoInfo(clip.clone(), info), cx);
-        assert_eq!(s.video_status().as_deref(), Some("3840 × 2160   ·   29.97 fps"));
+        assert_eq!(s.status_text(), "clip.MP4   ·   3840 × 2160 (7.91MP)   ·   29.97 fps");
+        let square = media::VideoInfo { width: 1024, height: 1024, ..info };
+        s.event(Event::VideoInfo(clip.clone(), square), cx);
+        assert_eq!(s.status_text(), "clip.MP4   ·   1024 × 1024 (1MP)   ·   29.97 fps");
         let _ = s.toolbar(cx);
         s.input(None, cx);
         assert!(!s.video_result && s.result.is_none());
-        assert_eq!(s.video_status(), None);
+        assert_eq!(s.status_text(), s.status);
         assert!(s.interpolate().is_err());
         Ok(())
     })??;

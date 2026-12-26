@@ -2,8 +2,8 @@ use super::*;
 
 /// 앱 안 재생 시 프레임의 최대 변 길이.
 const PLAY_MAX: u32 = 720;
-/// 재생 컨트롤 줄과 경로 표시가 차지하는 높이.
-const PLAYER_CONTROLS: f32 = 70.;
+/// 재생 컨트롤 줄(34px)과 위쪽 간격(8px).
+const PLAYER_CONTROLS: f32 = 42.;
 /// 영역을 넘지 않으면서 비율을 유지하는 영상 표시 크기.
 fn fit_video(image: &RenderImage, width: f32, height: f32) -> (f32, f32) {
     let size = image.size(0);
@@ -409,8 +409,11 @@ impl Studio {
         self.start_stream(path, Some(info), time, playing);
         cx.notify()
     }
-    /// 히스토리에서 동영상을 골라 재생 화면으로 연다.
-    pub(super) fn show_video(&mut self, path: PathBuf) {
+    /// 동영상을 열고 작업 완료 문구가 있으면 파일명 앞에 표시한다.
+    pub(super) fn show_video(&mut self, path: PathBuf, prefix: &str) {
+        self.error = false;
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        self.status = format!("{prefix}{name}");
         self.result = Some(path.clone());
         self.video_result = true;
         self.video_info = None;
@@ -566,6 +569,5 @@ impl Studio {
                         }
                     })),
             )
-            .child(label(path.display().to_string()).truncate())
     }
 }

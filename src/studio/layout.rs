@@ -188,9 +188,18 @@ impl Studio {
             )
     }
 
-    pub(super) fn video_status(&self) -> Option<String> {
-        let info = self.video_info.filter(|_| self.video_result && !self.source)?;
-        Some(format!("{} × {}   ·   {} fps", info.width, info.height, info.fps))
+    pub(super) fn status_text(&self) -> String {
+        if self.video_result && !self.source && !self.error
+            && let Some(info) = self.video_info
+            && let Some(name) = self.result.as_ref().and_then(|path| path.file_name())
+            && self.status.ends_with(name.to_string_lossy().as_ref())
+        {
+            return format!(
+                "{}   ·   {} × {} ({}MP)   ·   {} fps",
+                self.status, info.width, info.height, mp_text(info.width, info.height), info.fps
+            );
+        }
+        self.status.clone()
     }
 
     // Keep progress inline so the status bar stays one row tall.
@@ -200,16 +209,13 @@ impl Studio {
             .gap_0()
             .items_center()
             .child(
-                label(self.status.clone())
+                label(self.status_text())
                     .flex_1()
                     .min_w_0()
                     .text_color(rgb(if self.error { 0xff927e } else { SOFT }))
                     .max_h(px(48.))
                     .overflow_hidden(),
             )
-            .when_some(self.video_status(), |d, status| {
-                d.child(label(status).flex_none().mx_2().whitespace_nowrap())
-            })
             .when_some(self.percent(), |d, percent| {
                 d.child(
                     row()
