@@ -222,7 +222,7 @@ impl Studio {
                         t("LoRA 추가", "Add LoRA")
                     })
                     .child(
-                        button("back", t("돌아가기", "Back"), false).on_click(cx.listener(
+                        icon_button("back", "\u{E72B}", t("돌아가기", "Back")).on_click(cx.listener(
                             |s, _, _, cx| {
                                 s.deleting_workflow = None;
                                 s.page = Page::Controls;

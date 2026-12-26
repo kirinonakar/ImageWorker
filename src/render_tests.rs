@@ -290,6 +290,22 @@ fn layout() -> Result<()> {
         cx.notify()
     })?;
     capture(&mut test, "models")?;
+    test.update_window(handle.into(), |_, w, cx| {
+        let scale = w.scale_factor();
+        let back = w.painted_quads().iter().find(|q|
+            q.background == solid_background(rgb(0x293240))
+                && q.bounds.size.width.0 == 34. * scale
+                && q.bounds.size.height.0 == 34. * scale
+                && q.bounds.right().0 < 322. * scale
+        ).expect("square Back icon in the model picker").bounds.center();
+        let position = point(px(back.x.0 / scale), px(back.y.0 / scale));
+        for e in [
+            PlatformInput::MouseMove(MouseMoveEvent { position, ..Default::default() }),
+            PlatformInput::MouseDown(MouseDownEvent { position, button: MouseButton::Left, click_count: 1, ..Default::default() }),
+            PlatformInput::MouseUp(MouseUpEvent { position, button: MouseButton::Left, click_count: 1, ..Default::default() }),
+        ] { w.dispatch_event(e, cx); }
+    })?;
+    assert!(handle.update(&mut test, |s, _, _| s.page == Page::Controls)?);
     let temp = tempfile::tempdir()?;
     let file = temp.path().join("preview.png");
     image::RgbImage::from_fn(512, 512, |x, y| {
@@ -297,7 +313,6 @@ fn layout() -> Result<()> {
     })
     .save(&file)?;
     handle.update(&mut test, |s, w, cx| {
-        s.page = Page::Controls;
         s.settings.format = "webp".into();
         assert_eq!(s.read(cx).unwrap().format, "webp");
         s.input(Some(file), cx);

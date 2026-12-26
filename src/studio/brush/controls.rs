@@ -3,17 +3,6 @@ use super::*;
 fn brush_fraction(size: f32) -> f32 {
     (size.clamp(BRUSH_MIN, BRUSH_MAX) / BRUSH_MIN).ln() / (BRUSH_MAX / BRUSH_MIN).ln()
 }
-fn brush_icon(id: &'static str, glyph: &'static str, name: &'static str) -> Stateful<Div> {
-    button(id, glyph, false)
-        .role(Role::Button)
-        .accessibility_id(id)
-        .aria_label(name)
-        .tooltip(tip(name))
-        .font_family("Segoe MDL2 Assets")
-        .text_size(px(16.))
-        .w(px(34.))
-        .px(px(0.))
-}
 /// 브러시 크기·불투명도 슬라이더. 확대 슬라이더와 같은 모양이다.
 fn brush_slider(
     id: &'static str,
@@ -294,7 +283,7 @@ impl Studio {
                     }),
             )
             .child(
-                brush_icon("brush-undo", "\u{E7A7}", t("실행 취소", "Undo"))
+                icon_button("brush-undo", "\u{E7A7}", t("실행 취소", "Undo"))
                     .when(!can_undo, |b| b.opacity(0.45).cursor(CursorStyle::Arrow))
                     .when(can_undo, |b| {
                         b.on_click(cx.listener(|s, _, _, cx| {
@@ -304,7 +293,7 @@ impl Studio {
                     }),
             )
             .child(
-                brush_icon("brush-save", "\u{E74E}", t("결과 저장", "Save result")).on_click(
+                icon_button("brush-save", "\u{E74E}", t("결과 저장", "Save result")).on_click(
                     cx.listener(|s, _, _, cx| {
                         if let Err(e) = s.save_brush() {
                             s.fail(e)

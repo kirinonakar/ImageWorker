@@ -50,7 +50,7 @@ use std::{
 };
 use widgets::{
     ACCENT, BG, BORDER, FONT, Field, GREEN, ICON_FONT, PANEL, SOFT, TEXT, button, column, field,
-    fit_button, label, menu_item, row, segment, stop_button, tip,
+    fit_button, icon_button, label, menu_item, row, segment, stop_button, tip,
 };
 use worker::{Command, Event, spawn_monitor, spawn_worker};
 

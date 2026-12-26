@@ -34,6 +34,21 @@ pub(super) fn button(
 ) -> Stateful<Div> {
     button_style(id, active).child(text.into())
 }
+pub(super) fn icon_button(
+    id: &'static str,
+    glyph: &'static str,
+    name: &'static str,
+) -> Stateful<Div> {
+    button(id, glyph, false)
+        .role(Role::Button)
+        .accessibility_id(id)
+        .aria_label(name)
+        .tooltip(tip(name))
+        .font_family("Segoe MDL2 Assets")
+        .text_size(px(16.))
+        .w(px(34.))
+        .px(px(0.))
+}
 /// 폭이 정해진 버튼. 긴 텍스트는 말줄임표로 줄인다.
 pub(super) fn fit_button(
     id: impl Into<ElementId>,
