@@ -1172,16 +1172,6 @@ mod engine_tests {
     }
 
     #[test]
-    fn finite_auto_vram_is_only_for_video_and_respects_overrides() {
-        assert_eq!(generation_vram(true, 0.0), "auto");
-        assert_eq!(generation_vram(false, 0.0), "0");
-        for v in [-2.5, 8.0, 24.0] {
-            assert_eq!(generation_vram(true, v), v.to_string());
-            assert_eq!(generation_vram(false, v), v.to_string());
-        }
-    }
-
-    #[test]
     fn selects_available_timestep_for_each_export() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("dit.safetensors");

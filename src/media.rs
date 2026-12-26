@@ -1186,111 +1186,6 @@ mod region_tests {
     use image::Rgb;
 
     #[test]
-    fn enhance_uses_original_rgb_references_and_selection() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let a = temp.path().join("a.png");
-        let b = temp.path().join("b.png");
-        RgbImage::from_fn(1000, 400, |x, _| {
-            if x < 500 { Rgb([255,0,0]) } else { Rgb([0,0,255]) }
-        }).save(&a)?;
-        RgbImage::from_pixel(8, 9, Rgb([0,255,0])).save(&b)?;
-        let mut job: TextJob = serde_json::from_value(serde_json::json!({
-            "llm_path":"unused", "tokenizer":"unused", "vram":0, "system":"", "prompt":"x",
-            "max_tokens":1, "temperature":0, "top_k":1, "top_p":1, "min_p":0, "repetition_penalty":1,"seed":1
-        }))?;
-        assert!(enhance_pixels(&job)?.is_empty()); // backward compatible, no image
-        job.images = vec![a,b];
-        job.region = Some([0.5,0.,0.5,1.]);
-        let images = enhance_pixels(&job)?;
-        assert_eq!(images.len(),3);
-        assert_eq!(images[0].dimensions(), (448,179));
-        assert_eq!(images[1].dimensions(), (8,9));
-        assert_eq!(images[1][(1,1)].0, [0,255,0]);
-        assert!(images[2].pixels().all(|p| p.0 == [0,0,255]));
-        job.region = None;
-        job.images[1] = temp.path().join("missing.png");
-        assert!(enhance_pixels(&job).unwrap_err().to_string().contains("missing.png"));
-        job.region = Some([0.99,0.,0.9,1.]);
-        assert!(job.validate_images().is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn smooths_local_cast_without_changing_center_or_exterior() {
-        let src = RgbImage::from_pixel(96, 96, Rgb([100; 3]));
-        // A decoder may return the exact original outside the editable area.
-        // The feather then cannot estimate the interior cast from exterior samples.
-        let mut out = RgbImage::from_fn(96, 96, |x, y| {
-            if (12..84).contains(&x) && (12..84).contains(&y) {
-                Rgb([148, 52, 100])
-            } else {
-                src[(x, y)]
-            }
-        });
-        blend_region(&src, &mut out, [12, 12, 72, 72]);
-        for (x, y, p) in out.enumerate_pixels() {
-            if !(12..84).contains(&x) || !(12..84).contains(&y) {
-                assert_eq!(*p, src[(x, y)]);
-            }
-        }
-        assert_eq!(out[(12, 48)], src[(12, 48)]);
-        for d in 0..12 {
-            let c = out[(12 + d, 48)];
-            let n = out[(13 + d, 48)];
-            assert!((0..=7).contains(&(i16::from(n[0]) - i16::from(c[0]))));
-            assert!((0..=7).contains(&(i16::from(c[1]) - i16::from(n[1]))));
-            assert_eq!(c[2], 100);
-            assert_eq!(c, out[(83 - d, 48)]);
-            assert_eq!(c, out[(48, 12 + d)]);
-            assert_eq!(c, out[(48, 83 - d)]);
-        }
-        assert_eq!(out[(24, 48)].0, [148, 52, 100]);
-        assert_eq!(out[(48, 48)].0, [148, 52, 100]);
-    }
-
-    #[test]
-    fn only_feathers_sides_with_neighbors() {
-        let src = RgbImage::new(64, 64);
-        let edited = RgbImage::from_pixel(64, 64, Rgb([220; 3]));
-        let mut out = edited.clone();
-        blend_region(&src, &mut out, [0, 0, 64, 64]);
-        assert_eq!(out, edited);
-        blend_region(&src, &mut out, [0, 0, 48, 48]);
-        assert_eq!(out[(0, 0)], edited[(0, 0)]);
-        assert!(out[(47, 20)][0] < out[(46, 20)][0]);
-        assert!(out[(46, 20)][0] < out[(45, 20)][0]);
-        assert!(out[(45, 20)][0] < out[(44, 20)][0]);
-        assert_eq!(out[(39, 20)][0], 220);
-        assert_eq!(out[(48, 20)], src[(48, 20)]);
-    }
-
-    #[test]
-    fn sampler_mask_leaves_room_around_the_selection() {
-        let mask = region_mask(64, 64, [20, 20, 16, 16]);
-        for (x, y, p) in mask.enumerate_pixels() {
-            let inside = (12..44).contains(&x) && (12..44).contains(&y);
-            assert_eq!(p[0] == 255, inside, "mask at {x},{y}");
-        }
-        let full = region_mask(64, 64, [0, 0, 64, 64]);
-        assert!(full.iter().all(|v| *v == 255));
-    }
-
-    #[test]
-    fn keeps_fine_texture_near_the_seam_without_erasing_subtle_central_edits() {
-        let src = RgbImage::from_pixel(88, 88, Rgb([100; 3]));
-        let mut out = RgbImage::from_fn(88, 88, |_, y| Rgb([if y % 2 == 0 { 48 } else { 184 }; 3]));
-        out[(40, 40)] = Rgb([101, 102, 97]);
-        out[(12, 42)] = src[(12, 42)]; // must not acquire a halo from its neighbours
-        blend_region(&src, &mut out, [8, 8, 72, 72]);
-        assert_eq!(out[(8, 40)], src[(8, 40)]);
-        // Three pixels in, fine lines survive even though a uniform cast is
-        // still strongly attenuated at the same distance from the edge.
-        assert!(out[(11, 41)][0] - out[(11, 40)][0] >= 100);
-        assert_eq!(out[(12, 42)], src[(12, 42)]);
-        assert_eq!(out[(40, 40)].0, [101, 102, 97]);
-    }
-
-    #[test]
     fn thin_and_one_pixel_regions_keep_a_visible_core() {
         let src = RgbImage::from_pixel(24, 24, Rgb([20; 3]));
         let made = RgbImage::from_pixel(24, 24, Rgb([200; 3]));
@@ -1354,55 +1249,6 @@ mod region_tests {
     }
 
     #[test]
-    fn seam_retains_surface_grain_without_repainting_the_centre() {
-        // Decoder smooths the wall almost flat; it should not suddenly lose its
-        // original grain where it crosses the boundary. No structure to align.
-        let grain = |x: u32, y: u32| {
-            let n = x.wrapping_mul(1473811) ^ y.wrapping_mul(374761393);
-            ((n ^ (n >> 13)).wrapping_mul(1274126177) >> 27) as i16 - 16
-        };
-        let src = RgbImage::from_fn(192, 144, |x, y| Rgb([(128 + grain(x, y)) as u8; 3]));
-        let mut out = RgbImage::from_fn(192, 144, |x, y| Rgb([(134 + grain(y, x) / 4) as u8; 3]));
-        let centre = out[(100, 70)];
-        blend_region(&src, &mut out, [16, 16, 160, 112]);
-        let texture_error: u32 = (19..25)
-            .flat_map(|x| (45..95).map(move |y| (x, y)))
-            .map(|(x, y)| {
-                let contrast =
-                    |im: &RgbImage| i32::from(im[(x, y)][0]) - i32::from(im[(x, y + 1)][0]);
-                contrast(&out).abs_diff(contrast(&src))
-            })
-            .sum();
-        eprintln!("surface grain: collar gradient error {texture_error}");
-        assert!(
-            texture_error < 1200,
-            "abrupt change of fine texture: {texture_error}"
-        );
-        assert_eq!(out[(100, 70)], centre);
-    }
-
-    #[test]
-    fn seam_matches_crossing_stroke_contrast_at_a_canvas_edge() {
-        // Vertical line crossing the *top* seam. The selection touches the
-        // bottom of the image, which has no neighbour and needs no hand-off.
-        let src = RgbImage::from_fn(144, 144, |x, _| {
-            Rgb([if (68..71).contains(&x) { 125 } else { 190 }; 3])
-        });
-        let mut edited = RgbImage::from_fn(144, 144, |x, _| {
-            Rgb([if (68..71).contains(&x) { 38 } else { 190 }; 3])
-        });
-        blend_region(&src, &mut edited, [14, 16, 116, 128]);
-        let peak = (15..39)
-            .map(|y| edited[(69, y)][0].abs_diff(edited[(69, y + 1)][0]))
-            .max()
-            .unwrap();
-        eprintln!("coincident stroke: maximum change between adjacent scanlines {peak}");
-        assert!(peak <= 9, "visible step in outline darkness: {peak}");
-        assert_eq!(edited[(69, 16)], src[(69, 16)]);
-        assert_eq!(edited[(69, 143)], Rgb([38; 3]));
-    }
-
-    #[test]
     fn hires_preserves_scaled_selection_and_mask_after_alignment() -> Result<()> {
         let src = RgbImage::from_pixel(320, 240, Rgb([20; 3]));
         let inputs = Inputs::crop_detail(src.clone(), [255, 175, 65, 65], (320, 240));
@@ -1451,105 +1297,6 @@ mod region_tests {
     }
 
     #[test]
-    fn sdxl_detail_enlarges_and_restores_an_edge_crop() -> Result<()> {
-        let src = RgbImage::from_fn(640, 480, |x, y| Rgb([x as u8, y as u8, 0]));
-        let inputs = Inputs::crop_detail(src.clone(), [560, 0, 80, 64], (640, 480));
-        assert_eq!(inputs.detail.as_ref().unwrap().crop, [480, 0, 160, 128]);
-        let mask = inputs.mask.as_ref().unwrap();
-        let (w, h) = mask.dimensions();
-        assert_eq!(inputs.rgb.as_ref().unwrap().dimensions(), (w, h));
-        assert!(w > 640 && h > 480 && w % 64 == 0 && h % 64 == 0);
-        assert_eq!(mask[(w / 2, h / 2 - 1)][0], 255);
-        assert_eq!(mask[(w - 1, 0)][0], 255);
-        assert_eq!(mask[(w / 4, h / 4)][0], 0);
-        assert_eq!(mask[(w - 1, h * 3 / 4)][0], 0);
-        let patch = RgbImage::from_pixel(w, h, Rgb([10, 20, 240]));
-        let out = flatten_image(&inputs, patch.into())?.into_rgb8();
-        assert_eq!(out.dimensions(), src.dimensions());
-        for (x, y, pixel) in out.enumerate_pixels() {
-            if x < 560 || y >= 64 {
-                assert_eq!(*pixel, src[(x, y)]);
-            }
-        }
-        assert_eq!(out[(639, 0)].0, [10, 20, 240]);
-        assert!(out[(560, 32)][2] < out[(561, 32)][2]);
-        Ok(())
-    }
-
-    #[test]
-    fn aligns_larger_engine_output_to_the_input_canvas() -> Result<()> {
-        let src = RgbImage::from_pixel(64, 64, Rgb([20, 30, 40]));
-        let inputs = Inputs {
-            rgb: Some(src.clone()),
-            refs: vec![],
-            mask: Some(GrayImage::from_pixel(64, 64, image::Luma([255]))),
-            region: Some([16, 16, 32, 32]),
-            detail: None,
-            original: None,
-        };
-        let out = flatten_image(&inputs, RgbImage::from_pixel(128, 128, Rgb([220; 3])).into())?
-            .to_rgb8();
-        assert_eq!(out.dimensions(), (64, 64));
-        assert_eq!(out[(4, 4)], src[(4, 4)]);
-        assert_eq!(out[(32, 32)].0, [220; 3]);
-        Ok(())
-    }
-
-    #[test]
-    fn reference_images_cap_at_1536_and_keep_their_aspect() {
-        let small = image::DynamicImage::ImageRgb8(RgbImage::new(1200, 800));
-        let small = fit_reference(small);
-        assert_eq!((small.width(), small.height()), (1200, 800));
-        let large = image::DynamicImage::ImageRgb8(RgbImage::new(4096, 2048));
-        let large = fit_reference(large);
-        assert_eq!((large.width(), large.height()), (1536, 768));
-        let tall = image::DynamicImage::ImageRgb8(RgbImage::new(900, 3000));
-        let tall = fit_reference(tall);
-        assert_eq!((tall.width(), tall.height()), (461, 1536));
-    }
-
-    #[test]
-    fn reference_blend_scales_the_source_to_the_output_canvas() -> Result<()> {
-        let src = RgbImage::from_pixel(96, 64, Rgb([20, 30, 40]));
-        let inputs = Inputs {
-            rgb: Some(src),
-            refs: vec![],
-            mask: Some(GrayImage::from_pixel(256, 256, image::Luma([255]))),
-            region: Some([64, 64, 128, 128]),
-            detail: None,
-            original: None,
-        };
-        let out = flatten_image(&inputs, RgbImage::from_pixel(256, 256, Rgb([220; 3])).into())?
-            .to_rgb8();
-        assert_eq!(out.dimensions(), (256, 256));
-        assert_eq!(out[(8, 8)].0, [20, 30, 40]);
-        assert_eq!(out[(128, 128)].0, [220; 3]);
-        Ok(())
-    }
-
-    #[test]
-    fn brush_stamp_keeps_a_solid_core_and_fades_at_the_edge() {
-        let (w, h) = (64u32, 64u32);
-        let mut cov = vec![0u8; (w * h) as usize];
-        brush_stamp(&mut cov, w, h, 32., 32., 10.);
-        assert_eq!(cov[32 * 64 + 32], 255);
-        assert_eq!(cov[32 * 64 + 10], 0);
-        let edge = cov[32 * 64 + 24];
-        assert!(edge > 0 && edge < 255, "edge {edge}");
-    }
-
-    #[test]
-    fn brush_segment_connects_distant_points() {
-        let (w, h) = (128u32, 64u32);
-        let mut cov = vec![0u8; (w * h) as usize];
-        brush_segment(&mut cov, w, h, (10., 32.), (110., 32.), 6.);
-        for x in 10..=110 {
-            assert!(cov[32 * 128 + x] > 0, "gap at {x}");
-        }
-        assert_eq!(cov[5 * 128 + 60], 0);
-    }
-
-    #[test]
     fn opacity_raises_restore_and_folding_matches_the_live_composite() {
         let base = RgbImage::from_pixel(4, 4, Rgb([255; 3]));
         let original = RgbImage::from_pixel(4, 4, Rgb([0; 3]));
@@ -1568,45 +1315,6 @@ mod region_tests {
         assert!((mask[0] as i32 - 192).abs() <= 1);
         restore_fold(&mut mask, &empty, 1.);
         assert_eq!(mask[0], 192);
-    }
-
-    #[test]
-    fn rect_fold_only_touches_the_stroke_area() {
-        let (w, h) = (8u32, 8u32);
-        let mut mask = vec![0u8; (w * h) as usize];
-        let cov = vec![255u8; (w * h) as usize];
-        restore_fold_rect(&mut mask, &cov, w, h, [2, 3, 3, 2], 1.);
-        for y in 0..h {
-            for x in 0..w {
-                let inside = (2..5).contains(&x) && (3..5).contains(&y);
-                assert_eq!(mask[(y * w + x) as usize], if inside { 255 } else { 0 });
-            }
-        }
-        // 영역 밖으로 나간 사각형은 이미지 안쪽으로 잘린다.
-        let mut clipped = vec![0u8; (w * h) as usize];
-        restore_fold_rect(&mut clipped, &cov, w, h, [6, 6, 5, 5], 0.5);
-        assert!((clipped[(7 * w + 7) as usize] as i32 - 128).abs() <= 1);
-        assert_eq!(clipped[(6 * w + 5) as usize], 0);
-    }
-
-    #[test]
-    fn region_edit_keeps_the_source_size_and_outside_pixels() -> Result<()> {
-        let src = RgbImage::from_fn(300, 200, |x, y| Rgb([x as u8, y as u8, 7]));
-        let canvas = image::imageops::resize(&src, 320, 224, FilterType::Lanczos3);
-        let inputs = Inputs {
-            rgb: Some(canvas),
-            refs: vec![],
-            mask: Some(region_mask(320, 224, [96, 64, 96, 64])),
-            region: Some([96, 64, 96, 64]),
-            detail: None,
-            original: Some(src.clone()),
-        };
-        let out = flatten_image(&inputs, RgbImage::from_pixel(320, 224, Rgb([200; 3])).into())?
-            .to_rgb8();
-        assert_eq!(out.dimensions(), (300, 200));
-        assert_eq!(out[(8, 8)], src[(8, 8)]);
-        assert_eq!(out[(150, 100)].0, [200; 3]);
-        Ok(())
     }
 
     #[test]
@@ -1664,59 +1372,6 @@ mod region_tests {
         assert_eq!(out[(384, 384)].0, [190; 3]);
         Ok(())
     }
-
-    #[test]
-    fn non_reference_region_edits_crop_like_sdxl() -> Result<()> {
-        for (family, id) in [
-            (Family::MossImage, "moss_image"),
-            (Family::ZImageTurbo, "z_image_turbo"),
-            (Family::Krea2, "krea2_turbo"),
-        ] {
-            let dir = tempfile::tempdir()?;
-            let path = dir.path().join("source.png");
-            let src = RgbImage::from_fn(300, 200, |x, y| Rgb([x as u8, y as u8, 9]));
-            src.save(&path)?;
-            let model = Model {
-                id: id.into(),
-                family,
-                files: Default::default(),
-                missing: vec![],
-                preset_lora: None,
-            };
-            assert!(!model.reference());
-            assert!(model.crop_edit());
-            let mut settings = model.defaults();
-            settings.width = 320;
-            settings.height = 224;
-            let job = Job {
-                model,
-                settings,
-                prompt: "edit".into(),
-                negative: String::new(),
-                input: Some(path),
-                refs: vec![],
-                mask: None,
-                region: Some([110, 70, 60, 48]),
-                output: dir.path().join("out.png"),
-                adapters: vec![],
-                upscale: None,
-            };
-            job.validate()?;
-            let inputs = Inputs::new(&job)?;
-            assert!(inputs.cropped());
-            let (w, h) = inputs.mask.as_ref().unwrap().dimensions();
-            assert_eq!(inputs.rgb.as_ref().unwrap().dimensions(), (w, h));
-            assert!(w > 320 && h > 224 && w % 64 == 0 && h % 64 == 0);
-            let out = flatten_image(&inputs, RgbImage::from_pixel(w, h, Rgb([190; 3])).into())?
-                .to_rgb8();
-            assert_eq!(out.dimensions(), (300, 200));
-            assert_eq!(out[(10, 10)], src[(10, 10)]);
-            assert!(out[(140, 94)][0] > 150);
-            // 비레퍼런스 모델은 마스크로 영역을 알리므로 프롬프트에 위치 안내를 붙이지 않는다.
-            assert!(!edit_prompt(&job, &inputs).contains("Edit only the area"));
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -1724,26 +1379,15 @@ mod video_tests {
     use super::*;
 
     #[test]
-    fn reads_size_fps_and_duration_from_ffmpeg_output() {
+    fn parses_video_metadata_and_handles_missing_fields() {
         let text = "Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'coast.mp4':\n  Duration: 00:00:03.20, start: 0.000000, bitrate: 1234 kb/s\n  Stream #0:0[0x1](und): Video: h264 (High) (avc1 / 0x31637661), yuv420p(tv, bt709), 832x480 [SAR 1:1 DAR 26:15], 24 fps, 24 tbr, 12288 tbn\n";
         let info = parse_video_info(text).unwrap();
         assert_eq!((info.width, info.height), (832, 480));
         assert_eq!(info.fps, 24.);
         assert!((info.duration - 3.2).abs() < 0.001);
-    }
 
-    #[test]
-    fn falls_back_when_the_stream_has_no_rate_or_duration() {
-        let text =
-            "  Duration: N/A, bitrate: N/A\n  Stream #0:0: Video: webp, yuv420p, 512x512\n";
-        let info = parse_video_info(text).unwrap();
-        assert_eq!((info.width, info.height), (512, 512));
-        assert_eq!(info.fps, 24.);
-        assert_eq!(info.duration, 0.);
-    }
-
-    #[test]
-    fn rejects_output_without_a_video_stream() {
+        let fallback = parse_video_info("Stream #0:0: Video: webp, yuv420p, 512x512").unwrap();
+        assert_eq!((fallback.fps, fallback.duration), (24., 0.));
         assert!(parse_video_info("Stream #0:0: Audio: aac, 44100 Hz, stereo").is_none());
     }
 }

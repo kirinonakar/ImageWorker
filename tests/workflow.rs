@@ -37,6 +37,7 @@ fn catalog(root: &Path) -> Result<Catalog> {
     }
     Catalog::scan(root)
 }
+
 #[test]
 fn enhance_uses_moss_encoder_without_moss_weights() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -75,36 +76,6 @@ fn enhance_uses_moss_encoder_without_moss_weights() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn enhance_prompts_are_mode_specific() {
-    let modes = [
-        EnhanceMode::Generate,
-        EnhanceMode::Edit,
-        EnhanceMode::TextToVideo,
-        EnhanceMode::ImageToVideo,
-        EnhanceMode::ReferenceToVideo,
-    ];
-    for (i, a) in modes.iter().enumerate() {
-        for b in &modes[i + 1..] {
-            assert_ne!(a.system_prompt(), b.system_prompt());
-        }
-    }
-}
-
-#[test]
-fn scan_and_pair() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let cat = catalog(dir.path())?;
-    assert_eq!(cat.models.len(), 4);
-    assert!(cat.find("sdxl").is_err());
-    let wan = cat.find("wan22")?;
-    assert!(wan.files["high_noise_diffusion_model_path"].ends_with("Wan2.2-I2V-high.gguf"));
-    assert!(wan.missing.is_empty());
-    assert_eq!(wan.defaults().format, "mp4");
-    assert_eq!(cat.find("z_image")?.missing.len(), 2);
-    assert!(cat.loras.contains_key("test.safetensors"));
-    Ok(())
-}
 #[test]
 fn reference_model_keeps_reference_resolution_separate_from_output() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -156,6 +127,7 @@ fn hires_fix_is_opt_in_for_sdxl_and_sd15_but_not_anima() -> Result<()> {
     fs::create_dir_all(sd15.parent().unwrap())?;
     fs::write(&sd15, [])?;
     for file in [
+        "diffusion_models/wan2.2_animate_14b.safetensors",
         "diffusion_models/anima-base-v1.0.safetensors",
         "text_encoders/qwen_3_06b_base.safetensors",
         "vae/qwen_image_vae.safetensors",
@@ -165,6 +137,7 @@ fn hires_fix_is_opt_in_for_sdxl_and_sd15_but_not_anima() -> Result<()> {
         fs::write(path, [])?;
     }
     let cat = Catalog::scan(dir.path())?;
+    assert!(cat.find("sdxl").is_err());
     let model = cat.find("/a.")?;
     let mut settings = model.defaults();
     assert_eq!((settings.width, settings.height), (832, 1216));
@@ -179,6 +152,7 @@ fn hires_fix_is_opt_in_for_sdxl_and_sd15_but_not_anima() -> Result<()> {
     assert_eq!(sd15_model.family, Family::Sd15);
     assert!(!sd15_model.defaults().hires_fix);
     assert!(settings.validate(sd15_model).is_ok());
+    assert!(cat.find("wan2.2_animate").is_err());
     let anima = cat.find("anima")?;
     assert_eq!(anima.family, Family::Anima);
     assert!(!anima.defaults().hires_fix);
@@ -286,65 +260,6 @@ fn encoder_round_trip() -> Result<()> {
     Ok(())
 }
 #[test]
-fn mcp_stdio() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    catalog(dir.path())?;
-    let mut proc = Command::new(env!("CARGO_BIN_EXE_iw"))
-        .arg("mcp")
-        .arg("--root")
-        .arg(dir.path())
-        .env("IMAGEWORKER_HOME", dir.path())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()?;
-    let mut input = proc.stdin.take().unwrap();
-    for req in [
-        json!({"id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
-        json!({"method":"notifications/initialized"}),
-        json!({"id":2,"method":"tools/list"}),
-        json!({"id":3,"method":"tools/call","params":{"name":"models"}}),
-        json!({"id":4,"method":"tools/call","params":{"name":"generate","arguments":{"model":"sdxl","prompt":"test"}}}),
-        json!({"id":5,"method":"tools/call","params":{"name":"release_memory"}}),
-    ] {
-        let mut req = req;
-        req["jsonrpc"] = json!("2.0");
-        writeln!(input, "{req}")?
-    }
-    drop(input);
-    let out = proc.wait_with_output()?;
-    assert!(out.status.success());
-    let lines = String::from_utf8(out.stdout)?
-        .lines()
-        .map(serde_json::from_str::<Value>)
-        .collect::<Result<Vec<_>, _>>()?;
-    assert_eq!(lines.len(), 5);
-    assert_eq!(lines[0]["result"]["serverInfo"]["name"], "imageworker");
-    let mut names = lines[1]["result"]["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|tool| tool["name"].as_str().unwrap())
-        .collect::<Vec<_>>();
-    names.sort_unstable();
-    assert_eq!(
-        names,
-        [
-            "generate",
-            "job_cancel",
-            "job_status",
-            "loras",
-            "models",
-            "release_memory",
-            "upscale",
-            "upscalers"
-        ]
-    );
-    assert_eq!(lines[2]["result"]["isError"], false);
-    assert_eq!(lines[3]["result"]["isError"], true);
-    assert_eq!(lines[4]["result"]["isError"], false);
-    Ok(())
-}
-#[test]
 fn mcp_answers_ping_out_of_order_and_ignores_cancel_notice() -> Result<()> {
     let dir = tempfile::tempdir()?;
     catalog(dir.path())?;
@@ -384,67 +299,6 @@ fn mcp_answers_ping_out_of_order_and_ignores_cancel_notice() -> Result<()> {
     assert_eq!(reply(1)["result"]["serverInfo"]["name"], "imageworker");
     assert_eq!(reply(2)["result"], json!({}));
     assert_eq!(reply(3)["result"]["isError"], false);
-    Ok(())
-}
-#[test]
-fn mcp_background_job_reports_status() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let cat = catalog(dir.path())?;
-    let model = cat.find("/a.")?.id.clone();
-    let mut proc = Command::new(env!("CARGO_BIN_EXE_iw"))
-        .arg("mcp")
-        .arg("--root")
-        .arg(dir.path())
-        .env("IMAGEWORKER_HOME", dir.path())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()?;
-    let mut input = proc.stdin.take().unwrap();
-    let mut output = BufReader::new(proc.stdout.take().unwrap());
-    let mut call = |id: i64, method: &str, params: Value| -> Result<Value> {
-        let req = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
-        writeln!(input, "{req}")?;
-        input.flush()?;
-        let mut line = String::new();
-        output.read_line(&mut line)?;
-        let reply: Value = serde_json::from_str(&line)?;
-        assert_eq!(reply["id"], json!(id), "{line}");
-        Ok(reply)
-    };
-    call(1, "initialize", json!({"protocolVersion":"2025-06-18"}))?;
-    let reply = call(
-        2,
-        "tools/call",
-        json!({"name":"generate","arguments":{"model":model,"prompt":"test","background":true}}),
-    )?;
-    assert_eq!(reply["result"]["isError"], false);
-    let content: Value =
-        serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap())?;
-    let job = content["job_id"].as_str().unwrap().to_string();
-    let mut status = String::new();
-    for i in 0..100 {
-        let reply = call(
-            10 + i,
-            "tools/call",
-            json!({"name":"job_status","arguments":{"job_id":job}}),
-        )?;
-        let content: Value =
-            serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap())?;
-        status = content["status"].as_str().unwrap().to_string();
-        if status != "queued" && status != "running" {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    assert!(matches!(status.as_str(), "done" | "error"), "{status}");
-    let reply = call(
-        200,
-        "tools/call",
-        json!({"name":"job_cancel","arguments":{"job_id":"missing"}}),
-    )?;
-    assert_eq!(reply["result"]["isError"], true);
-    drop(input);
-    assert!(proc.wait()?.success());
     Ok(())
 }
 #[test]

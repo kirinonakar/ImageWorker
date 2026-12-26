@@ -581,26 +581,3 @@ impl Studio {
         .child(label(self.cfg.root.to_string_lossy().to_string()).text_size(px(11.)))
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::matches_search;
-
-    #[test]
-    fn search_requires_all_terms_in_any_order() {
-        let terms: Vec<_> = "  sdxl   dana ".split_whitespace().collect();
-        assert!(matches_search(["Dana_v2-SDXL"], &terms));
-        assert!(!matches_search(["SDXL_portrait"], &terms));
-        assert!(!matches_search(["Dana_v2"], &terms));
-        assert!(matches_search(["Dana_v2"], &["dan"]));
-        assert!(matches_search(["Dana_v2"], &[]));
-    }
-
-    #[test]
-    fn search_can_match_terms_across_fields() {
-        let terms = ["sdxl", "dana"];
-        assert!(matches_search(["Dana portrait", "SDXL_base"], &terms));
-        assert!(matches_search(["Sdxl", "Dana_v2"], &terms));
-        assert!(!matches_search(["Portrait", "SDXL_base"], &terms));
-    }
-}

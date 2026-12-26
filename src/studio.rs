@@ -51,8 +51,6 @@ use widgets::{
     ACCENT, BG, BORDER, FONT, Field, GREEN, ICON_FONT, PANEL, SOFT, TEXT, button, column, field,
     fit_button, label, menu_item, row, segment, stop_button, tip,
 };
-#[cfg(all(test, feature = "render-tests"))]
-use widgets::{STOP_HOVER, STOP_RED};
 use worker::{Command, Event, spawn_monitor, spawn_worker};
 
 #[derive(Clone, Copy, PartialEq)]

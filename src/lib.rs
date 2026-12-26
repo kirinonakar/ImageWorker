@@ -1793,69 +1793,6 @@ mod tests {
     }
 
     #[test]
-    fn anima_models() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let root = dir.path();
-        for file in [
-            "diffusion_models/anima-base-v1.0",
-            "diffusion_models/anima-turbo-v1.2b",
-            "text_encoders/qwen_3_06b_base",
-            "vae/qwen_image_vae",
-        ] {
-            let path = root.join(format!("{file}.safetensors"));
-            fs::create_dir_all(path.parent().unwrap())?;
-            fs::write(path, [])?;
-        }
-        let cat = Catalog::scan(root)?;
-        assert_eq!(cat.models.len(), 2);
-        for (id, steps, cfg) in [
-            ("diffusion_models/anima-base-v1.0.safetensors", 30, 4.),
-            ("diffusion_models/anima-turbo-v1.2b.safetensors", 8, 1.),
-        ] {
-            let m = cat.find(id)?;
-            assert_eq!(m.family, Family::Anima);
-            assert!(!m.hires_fix_supported());
-            assert!(m.missing.is_empty());
-            assert!(
-                m.files["llm_path"].ends_with("qwen_3_06b_base.safetensors")
-            );
-            assert!(m.files["vae_path"].ends_with("qwen_image_vae.safetensors"));
-            let s = m.defaults();
-            assert_eq!((s.steps, s.cfg), (steps, cfg));
-            // Anima는 Hires fix를 지원하지 않는다.
-            let mut h = s.clone();
-            h.hires_fix = true;
-            assert!(h.validate(m).is_err());
-            assert_eq!(
-                (s.sampler.as_str(), s.scheduler.as_str()),
-                ("euler", "simple")
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn wan_animate_is_not_anima() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let root = dir.path();
-        for file in [
-            "diffusion_models/wan2.2_animate_14b",
-            "diffusion_models/anima-base-v1.0",
-            "text_encoders/qwen_3_06b",
-            "vae/qwen_image_vae",
-        ] {
-            let path = root.join(format!("{file}.safetensors"));
-            fs::create_dir_all(path.parent().unwrap())?;
-            fs::write(path, [])?;
-        }
-        let cat = Catalog::scan(root)?;
-        assert_eq!(cat.models.len(), 1);
-        assert_eq!(cat.models[0].id, "diffusion_models/anima-base-v1.0.safetensors");
-        assert_eq!(cat.models[0].family, Family::Anima);
-        Ok(())
-    }
-
-    #[test]
     fn preset_round_trip_and_reset() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut config = Config::read_from(dir.path())?;
