@@ -1,0 +1,327 @@
+use super::*;
+
+/// 편집 툴바의 Lanczos 리사이즈 작업.
+#[derive(Clone, Debug)]
+pub(super) struct ResizeJob {
+    pub(super) input: PathBuf,
+    pub(super) output: PathBuf,
+    pub(super) format: String,
+    /// 목표 크기. 32의 배수로 맞춘다.
+    pub(super) width: u32,
+    pub(super) height: u32,
+    /// 리사이즈 대상이 현재 결과였는지.
+    pub(super) from_result: bool,
+    /// 결과를 새 결과 이미지 대신 입력 이미지로 삼는다(동영상 입력).
+    pub(super) replace_input: bool,
+}
+/// 예약 큐에 넣는 작업. 생성과 업스케일을 같은 줄에 세운다.
+pub(super) enum Queued {
+    Render(Job),
+    Upscale {
+        job: UpscaleJob,
+        /// 업스케일 대상이 누른 시점의 결과 이미지였는지.
+        from_result: bool,
+        /// 진행 표시에 쓸 업스케일 모델 이름.
+        name: String,
+    },
+}
+impl Queued {
+    pub(super) fn output(&self) -> &PathBuf {
+        match self {
+            Self::Render(job) => &job.output,
+            Self::Upscale { job, .. } => &job.output,
+        }
+    }
+}
+
+impl Studio {
+    pub(super) fn run(&mut self, cx: &mut Context<Self>) -> Result<()> {
+        ensure!(!self.busy, t("이미 생성 중입니다", "Already generating"));
+        if self.enhance && !self.prompt.read(cx).text().trim().is_empty() {
+            return self.enhance_now(cx, true);
+        }
+        self.start(cx)
+    }
+    /// 프롬프트를 확장한다. `generate`가 참이면 확장 후 바로 생성을 시작한다.
+    pub(super) fn enhance_now(&mut self, cx: &mut Context<Self>, generate: bool) -> Result<()> {
+        ensure!(!self.busy, t("이미 생성 중입니다", "Already generating"));
+        let prompt = self.prompt.read(cx).text();
+        ensure!(
+            !prompt.trim().is_empty(),
+            t("프롬프트를 입력하세요", "Enter a prompt")
+        );
+        let s = self.read(cx)?;
+        let input = self.effective_input()?;
+        let model = self
+            .cat
+            .models
+            .get(self.current)
+            .context(t("모델을 선택하세요", "Select a model"))?;
+        let job = self.cat.enhance_with_input(
+            &prompt,
+            s.vram,
+            model,
+            input.as_deref(),
+            &self.refs,
+            self.region.filter(|_| self.mask.is_none()),
+        )?;
+        self.prompt_undo = Some(prompt);
+        self.enhance_generate = generate;
+        self.loading = job
+            .llm_path
+            .file_name()
+            .map(|n| {
+                n.to_string_lossy()
+                    .trim_end_matches(".safetensors")
+                    .to_string()
+            })
+            .unwrap_or_else(|| "MOSS".into());
+        self.cancel.store(false, Ordering::Relaxed);
+        self.commands.send(Command::Enhance(job))?;
+        self.busy = true;
+        self.error = false;
+        self.started = Some(Instant::now());
+        self.progress = None;
+        self.diffusion_upscale = false;
+        self.status = t("프롬프트 확장 중…", "Enhancing prompt…").into();
+        Ok(())
+    }
+    /// 현재 설정으로 실행할 작업 묶음을 만든다.
+    pub(super) fn jobs(&mut self, cx: &mut Context<Self>) -> Result<Vec<Job>> {
+        let mut s = self.read(cx)?;
+        // 업스케일은 편집 모드 툴바에서 독립 실행한다.
+        s.upscale.clear();
+        let input = self.effective_input()?;
+        let model = self
+            .cat
+            .models
+            .get(self.current)
+            .context(t("모델을 선택하세요", "Select a model"))?;
+        let region = self.region.map(|[x, y, w, h]| {
+            let x0 = (x * s.width as f32) as u32;
+            let y0 = (y * s.height as f32) as u32;
+            [
+                x0,
+                y0,
+                (((x + w) * s.width as f32).ceil() as u32)
+                    .min(s.width)
+                    .saturating_sub(x0),
+                (((y + h) * s.height as f32).ceil() as u32)
+                    .min(s.height)
+                    .saturating_sub(y0),
+            ]
+        });
+        let prompt = self.prompt.read(cx).text();
+        let refs = if model.reference() {
+            self.refs.clone()
+        } else {
+            Vec::new()
+        };
+        let req = Request {
+            model: model.id.clone(),
+            prompt,
+            negative: self.negative.read(cx).text(),
+            input,
+            refs,
+            mask: self.mask.clone(),
+            region,
+            settings: serde_json::from_value(json!(s))?,
+            output: None,
+            output_dir: None,
+        };
+        let job = req.job(&self.cat, &self.cfg)?;
+        let mut jobs = vec![];
+        for i in 0..self.count {
+            let mut next = job.clone();
+            if self.count > 1 {
+                next.settings.seed = job
+                    .settings
+                    .seed
+                    .checked_add(i as i64)
+                    .context(t("시드 범위 초과", "Seed out of range"))?;
+                let stem = job.output.file_stem().unwrap_or_default().to_string_lossy();
+                next.output = unique_path(job.output.with_file_name(format!(
+                    "{stem}_{:02}.{}",
+                    i + 1,
+                    next.settings.format
+                )));
+            }
+            jobs.push(next);
+        }
+        Ok(jobs)
+    }
+    /// 실행 중일 때 현재 설정을 예약 큐에 넣는다.
+    pub(super) fn enqueue(&mut self, cx: &mut Context<Self>) -> Result<()> {
+        let jobs = self.jobs(cx)?;
+        let queued = jobs.len();
+        self.queue.extend(jobs.into_iter().map(Queued::Render));
+        self.status = tr!("예약 {}개", "{} queued", queued);
+        Ok(())
+    }
+    /// 작업 하나를 워커로 보내 실행을 시작한다. 나머지는 큐 맨 앞에 되돌려 둔다.
+    pub(super) fn dispatch(&mut self, mut jobs: Vec<Job>) -> Result<()> {
+        // 예약해 둔 작업은 실행 시점에 다른 작업이 같은 이름을 이미 썼을 수 있으므로
+        // 빈 이름(`_01`, `_02` …)으로 다시 맞춘 뒤 보낸다.
+        let mut taken: Vec<PathBuf> = self.queue.iter().map(|j| j.output().clone()).collect();
+        for job in &mut jobs {
+            job.output = unique_path_avoiding(job.output.clone(), &taken);
+            taken.push(job.output.clone());
+        }
+        let mut rest = VecDeque::from(jobs);
+        let first = rest
+            .pop_front()
+            .context(t("실행할 작업이 없습니다", "No job to run"))?;
+        for job in rest.into_iter().rev() {
+            self.queue.push_front(Queued::Render(job));
+        }
+        self.loading = display_name(&first.model.id);
+        self.diffusion_upscale = false;
+        self.cancel.store(false, Ordering::Relaxed);
+        self.commands.send(Command::Render(vec![first]))?;
+        self.busy = true;
+        self.error = false;
+        self.started = Some(Instant::now());
+        self.progress = None;
+        self.status = t("CUDA 준비 중…", "Preparing CUDA…").into();
+        Ok(())
+    }
+    pub(super) fn start(&mut self, cx: &mut Context<Self>) -> Result<()> {
+        let jobs = self.jobs(cx)?;
+        self.dispatch(jobs)
+    }
+    /// 편집 모드 툴바에서 선택한 이미지를 업스케일한다. 작업 중이면 예약한다.
+    pub(super) fn upscale(&mut self, cx: &mut Context<Self>) -> Result<()> {
+        ensure!(
+            !self.settings.upscale.trim().is_empty(),
+            t("업스케일 모델을 선택하세요", "Select an upscale model")
+        );
+        // 누른 시점에 보고 있는 이미지를 그대로 작업에 담아 둔다.
+        let from_result = !self.source && self.result.is_some();
+        let source = self
+            .displayed_file()?
+            .context(t("업스케일할 이미지가 없습니다", "No image to upscale"))?;
+        let settings = self.read(cx)?;
+        let upscaler = self.cat.upscaler(&self.settings.upscale)?;
+        let name = display_name(&self.settings.upscale);
+        let format = if matches!(settings.format.as_str(), "png" | "jpeg" | "webp") {
+            settings.format.clone()
+        } else {
+            "png".into()
+        };
+        let taken: Vec<PathBuf> = self.queue.iter().map(|j| j.output().clone()).collect();
+        let output = unique_path_avoiding(
+            self.cfg
+                .output_dir()
+                .join(format!("iw_{}-up.{format}", file_stamp())),
+            &taken,
+        );
+        let job = UpscaleJob {
+            input: source,
+            output: std::path::absolute(output)?,
+            format,
+            upscale: Upscale {
+                path: upscaler.path.clone(),
+                diffusion: upscaler.diffusion(),
+                vae: upscaler.vae.clone(),
+                scale: settings.upscale_scale,
+            },
+            vram: settings.vram,
+        };
+        job.validate()?;
+        if self.busy {
+            self.queue.push_back(Queued::Upscale {
+                job,
+                from_result,
+                name,
+            });
+            self.status = tr!("업스케일 예약 {}개", "{} upscale queued", self.queue.len());
+            return Ok(());
+        }
+        self.dispatch_upscale(job, from_result, name)
+    }
+    /// 업스케일 작업 하나를 워커로 보내 실행한다.
+    fn dispatch_upscale(
+        &mut self,
+        mut job: UpscaleJob,
+        from_result: bool,
+        name: String,
+    ) -> Result<()> {
+        // 예약해 둔 작업이 같은 이름을 쓸 수 있으므로 빈 이름으로 다시 맞춘다.
+        let taken: Vec<PathBuf> = self.queue.iter().map(|j| j.output().clone()).collect();
+        job.output = unique_path_avoiding(job.output.clone(), &taken);
+        job.validate()?;
+        self.loading = name;
+        self.diffusion_upscale = job.upscale.diffusion;
+        self.cancel.store(false, Ordering::Relaxed);
+        self.commands.send(Command::Upscale(job, from_result))?;
+        self.busy = true;
+        self.error = false;
+        self.started = Some(Instant::now());
+        self.progress = None;
+        self.status = t("업스케일 준비 중…", "Preparing upscale…").into();
+        Ok(())
+    }
+    /// 예약 큐에서 작업 하나를 꺼내 이어서 실행한다.
+    pub(super) fn advance(&mut self) -> Result<()> {
+        match self.queue.pop_front() {
+            Some(Queued::Render(job)) => self.dispatch(vec![job]),
+            Some(Queued::Upscale {
+                job,
+                from_result,
+                name,
+            }) => self.dispatch_upscale(job, from_result, name),
+            None => Ok(()),
+        }
+    }
+    /// 편집 툴바에서 현재 이미지를 입력한 MP 크기로 Lanczos 리사이즈한다.
+    pub(super) fn resize(&mut self, cx: &mut Context<Self>) -> Result<()> {
+        ensure!(!self.busy, t("이미 작업 중입니다", "Already working"));
+        let video = self.cat.models.get(self.current).is_some_and(Model::video);
+        ensure!(
+            !video || self.source,
+            t(
+                "동영상은 입력 이미지만 리사이즈할 수 있습니다",
+                "Only the video input image can be resized"
+            )
+        );
+        let from_result = !self.source && self.result.is_some();
+        let source = self
+            .displayed_file()?
+            .context(t("리사이즈할 이미지가 없습니다", "No image to resize"))?;
+        let mp = parse_mp(&self.resize_mp.read(cx).text()).context(t(
+            "리사이즈 크기를 MP로 입력하세요 (예: 2)",
+            "Enter the resize size in MP (e.g. 2)",
+        ))?;
+        let (iw, ih) = media::dimensions(&source)?;
+        // 목표 크기는 32의 배수로 맞춘다.
+        let (width, height) = size_from(mp, iw as f32, ih as f32);
+        let format = if matches!(self.settings.format.as_str(), "png" | "jpeg" | "webp") {
+            self.settings.format.clone()
+        } else {
+            "png".into()
+        };
+        let output = unique_path(
+            self.cfg
+                .output_dir()
+                .join(format!("iw_{}-resize.{format}", file_stamp())),
+        );
+        let output = std::path::absolute(output)?;
+        std::fs::create_dir_all(output.parent().unwrap())?;
+        let job = ResizeJob {
+            input: source,
+            output,
+            format,
+            width,
+            height,
+            from_result,
+            replace_input: video,
+        };
+        self.commands.send(Command::Resize(job))?;
+        self.busy = true;
+        self.error = false;
+        self.started = Some(Instant::now());
+        self.progress = None;
+        self.status = t("리사이즈 중…", "Resizing…").into();
+        Ok(())
+    }
+}

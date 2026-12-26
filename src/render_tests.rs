@@ -71,7 +71,7 @@ fn oriented_source_fits_window_and_brush_paints_displayed_corner() -> Result<()>
     app.run_until_parked();
     let target = handle.update(&mut app, |s, _, _| {
         let brush = s.active_brush().unwrap();
-        assert_eq!(brush.images.dimensions(), (96, 160));
+        assert_eq!(brush.size(), (96., 160.));
         assert_eq!(brush.composite().into_rgb8()[(0, 0)], raw[(0, 95)]);
         let frame = brush.frame.as_bytes(0).unwrap();
         assert_eq!(&frame[..4], &[raw[(0, 95)][2], raw[(0, 95)][1], raw[(0, 95)][0], 255]);
@@ -81,7 +81,7 @@ fn oriented_source_fits_window_and_brush_paints_displayed_corner() -> Result<()>
     })?;
     click(&mut app, target)?;
     handle.update(&mut app, |s, _, cx| -> Result<()> {
-        assert_eq!(s.source_paint.as_ref().unwrap().strokes.len(), 1);
+        assert_eq!(s.source_paint.as_ref().unwrap().stroke_count(), 1);
         let path = s.jobs(cx)?.remove(0).input.unwrap();
         let painted = image::open(&path)?.into_rgb8();
         assert_eq!(painted.dimensions(), (96, 160));
@@ -258,7 +258,7 @@ fn source_brush_click_drag_and_job_pixels() -> Result<()> {
     let first = handle.update(&mut app, |s, _, cx| -> Result<PathBuf> {
         assert!(s.region.is_none(), "brush drag must not start a crop");
         let p = s.active_brush().unwrap();
-        assert_eq!(p.strokes.len(), 1);
+        assert_eq!(p.stroke_count(), 1);
         let i = (65 * 100 + 50) * 4;
         assert_eq!(&p.frame.as_bytes(0).unwrap()[i..i + 4], &[0, 0, 0, 255]);
         let path = s.jobs(cx)?.remove(0).input.unwrap();

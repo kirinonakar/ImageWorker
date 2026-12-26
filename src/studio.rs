@@ -1,0 +1,366 @@
+//! Studio는 창 상태와 초기화를 담당한다. 각 기능의 동작과 화면은 하위 모듈에서 구현한다.
+//! 작업은 jobs에서 구성하고 worker에서 실행한 뒤 events에서 결과를 반영한다.
+
+mod brush;
+mod dialogs;
+mod dimensions;
+mod events;
+mod footer;
+mod header;
+mod inputs;
+mod jobs;
+mod layout;
+mod playback;
+mod preview;
+mod settings;
+mod sidebar;
+mod toolbar;
+mod viewport;
+mod widgets;
+mod worker;
+
+use crate::editor::BlockEditor;
+use anyhow::{Context as _, Result, ensure};
+use async_channel::Sender;
+use brush::{BrushState, MASK_PANEL, PREVIEW_MAX};
+use dialogs::app_icon;
+use dimensions::{RATIOS, fmt_num, gcd, mp_text, parse_mp, parse_ratio, size_from, size_status};
+use gpui::{Context, prelude::*, *};
+use imageworker::{tr, *};
+use inputs::Pick;
+use jobs::Queued;
+use playback::Player;
+use serde_json::json;
+use settings::{SAMPLERS, SCHEDULERS, display_name};
+use std::{
+    cell::Cell,
+    collections::{BTreeMap, HashMap, VecDeque},
+    path::PathBuf,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use widgets::{
+    ACCENT, BG, BORDER, FONT, Field, GREEN, ICON_FONT, PANEL, SOFT, TEXT, button, column, field,
+    fit_button, label, menu_item, row, segment, stop_button, tip,
+};
+#[cfg(all(test, feature = "render-tests"))]
+use widgets::{STOP_HOVER, STOP_RED};
+use worker::{Command, Event, spawn_monitor, spawn_worker};
+
+#[derive(Clone, Copy, PartialEq)]
+enum Page {
+    Controls,
+    Models,
+    Loras,
+    Upscalers,
+}
+
+pub(super) struct Studio {
+    cfg: Config,
+    cat: Catalog,
+    current: usize,
+    page: Page,
+    settings: Settings,
+    fields: BTreeMap<String, Field>,
+    prompt: Field,
+    negative: Field,
+    search: Field,
+    input: Option<PathBuf>,
+    /// 현재 레퍼런스 모델에서 함께 선택한 추가 이미지. input이 첫 장이다.
+    refs: Vec<PathBuf>,
+    mask: Option<PathBuf>,
+    result: Option<PathBuf>,
+    /// 결과를 만들 때 쓴 원본 입력. 브러시는 현재 입력이 아니라 이 파일을 되살린다.
+    result_input: Option<PathBuf>,
+    video_result: bool,
+    poster: Option<Arc<RenderImage>>,
+    /// 동영상 재생 상태. 결과가 바뀌면 버린다.
+    player: Option<Player>,
+    /// 재생 세션 번호.
+    player_seq: u64,
+    /// 타이머 번호. 일시정지/재개가 겹쳐 타이머가 둘로 늘지 않게 한다.
+    tick_seq: u64,
+    /// 반복 재생 여부.
+    loop_play: bool,
+    /// 재생 막대 위치를 재는 데 쓴다.
+    seek_track: Rc<Cell<Bounds<Pixels>>>,
+    /// 동영상 히스토리 썸네일.
+    thumbs: HashMap<PathBuf, Arc<RenderImage>>,
+    /// AVIF 입력은 gpui가 직접 디코딩하지 못해 FFmpeg로 만든 미리보기를 쓴다.
+    source_frame: Option<(PathBuf, Arc<RenderImage>)>,
+    icon: Option<Arc<RenderImage>>,
+    /// (경로, 동영상 여부)
+    history: Vec<(PathBuf, bool)>,
+    source: bool,
+    bounds: Rc<Cell<Bounds<Pixels>>>,
+    start: Option<(f32, f32)>,
+    region: Option<[f32; 4]>,
+    /// Result restoration and source painting have independent lifetimes across tabs.
+    brush: Option<BrushState>,
+    source_paint: Option<BrushState>,
+    painting: bool,
+    /// Workers take immutable paths, not live brush buffers. Keep their PNGs through
+    /// queueing, changing inputs and result restoration; TempDir cleans up on exit.
+    paint_dir: Option<tempfile::TempDir>,
+    paint_snapshot: Option<PathBuf>,
+    brush_size: f32,
+    brush_opacity: f32,
+    brush_size_track: Rc<Cell<Bounds<Pixels>>>,
+    brush_opacity_track: Rc<Cell<Bounds<Pixels>>>,
+    /// 드래그 중인 브러시 슬라이더(0=크기, 1=불투명도).
+    brush_slider: Option<u8>,
+    /// 브러시 커서 원을 그릴 위치(이미지 영역 0~1).
+    brush_hover: Option<(f32, f32)>,
+    /// 오버레이의 왼쪽 위 위치(미리보기 기준 px). 옮기기 전에는 기본 위치를 쓴다.
+    brush_pos: Option<(f32, f32)>,
+    mask_pos: Option<(f32, f32)>,
+    /// 드래그 중인 오버레이(0=브러시 막대, 1=마스크), 시작 커서, 시작 위치.
+    overlay_drag: Option<(u8, Point<Pixels>, (f32, f32))>,
+    /// 오버레이의 실제 크기. 미리보기 밖으로 나가지 않게 제한할 때 쓴다.
+    brush_panel_size: Rc<Cell<(f32, f32)>>,
+    mask_panel_size: Rc<Cell<(f32, f32)>>,
+    /// 선택 영역 프레임 표시 여부.
+    frame_show: bool,
+    zoom: f32,
+    center: (f32, f32),
+    pan: Option<(Point<Pixels>, (f32, f32))>,
+    zoom_track: Rc<Cell<Bounds<Pixels>>>,
+    zoom_drag: bool,
+    /// 스크롤 막대 드래그: 축(0=가로, 1=세로), 시작 커서, 시작 중심.
+    scroll_drag: Option<(u8, Point<Pixels>, (f32, f32))>,
+    fit: Rc<Cell<(f32, f32)>>,
+    area: Rc<Cell<(f32, f32)>>,
+    status: String,
+    busy: bool,
+    queue: VecDeque<Queued>,
+    count: u32,
+    warm: bool,
+    error: bool,
+    stats: sysmon::Status,
+    mp: Field,
+    /// 편집 툴바 리사이즈 크기(MP) 입력.
+    resize_mp: Field,
+    ratio: Field,
+    aspect: (f32, f32),
+    landscape: bool,
+    ratio_open: bool,
+    /// 펼쳐 둔 선택지 항목(샘플러·스케줄러). 한 번에 하나만 연다.
+    open_choice: Option<&'static str>,
+    mp_synced: String,
+    ratio_synced: String,
+    /// 동영상 길이(초) 필드. 프레임·FPS와 서로 맞춘다.
+    duration: Field,
+    duration_synced: String,
+    frames_synced: String,
+    fps_synced: String,
+    title_dark: bool,
+    mcp_open: bool,
+    settings_open: bool,
+    about_open: bool,
+    enhance: bool,
+    /// 확장 후 바로 생성을 이어갈지 여부.
+    enhance_generate: bool,
+    /// 확장으로 덮어쓰기 전 프롬프트. 되돌리기에 사용한다.
+    prompt_undo: Option<String>,
+    started: Option<Instant>,
+    progress: Option<(&'static str, u32, u32)>,
+    loading: String,
+    diffusion_upscale: bool,
+    commands: mpsc::Sender<Command>,
+    events: Sender<Event>,
+    cancel: Arc<AtomicBool>,
+}
+impl Studio {
+    pub(super) fn new(cx: &mut Context<Self>) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let (events, inbox) = async_channel::unbounded();
+        let cancel = Arc::new(AtomicBool::new(false));
+        spawn_worker(rx, events.clone(), cancel.clone());
+        cx.spawn(async move |this, cx| {
+            while let Ok(event) = inbox.recv().await {
+                if this.update(cx, |s, cx| s.event(event, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        let cfg = Config::default();
+        let settings = Model {
+            id: String::new(),
+            family: Family::ZImageTurbo,
+            missing: vec![],
+            preset_lora: None,
+            files: BTreeMap::new(),
+        }
+        .defaults();
+        let search = field("", cx);
+        cx.observe(&search, |_, _, cx| cx.notify()).detach();
+        let mp = field("1", cx);
+        let resize_mp = field("2", cx);
+        cx.observe(&resize_mp, |s, ev, cx| {
+            let Some(mp) = parse_mp(&ev.read(cx).text()) else {
+                return;
+            };
+            if s.cfg.resize_mp.is_some_and(|v| (v - mp).abs() < 0.005) {
+                return;
+            }
+            let mut updated = s.cfg.clone();
+            updated.resize_mp = Some(mp);
+            match updated.save() {
+                Ok(()) => s.cfg = updated,
+                Err(e) => s.fail(e),
+            }
+        })
+        .detach();
+        let ratio = field("", cx);
+        cx.observe(&mp, |s, e, cx| {
+            let text = e.read(cx).text().trim().to_string();
+            if text == s.mp_synced {
+                return;
+            }
+            s.mp_synced = text.clone();
+            let value = text.parse::<f32>().unwrap_or(1.);
+            s.sync_size(value.max(0.05), cx);
+            cx.notify()
+        })
+        .detach();
+        cx.observe(&ratio, |s, e, cx| {
+            let text = e.read(cx).text().trim().to_string();
+            if text == s.ratio_synced {
+                return;
+            }
+            s.ratio_synced = text.clone();
+            if let Some(aspect) = parse_ratio(&text) {
+                s.aspect = aspect;
+                let value = s.mp.read(cx).text().trim().parse::<f32>().unwrap_or(1.);
+                s.sync_size(value.max(0.05), cx);
+                cx.notify()
+            }
+        })
+        .detach();
+        let duration = field("", cx);
+        cx.observe(&duration, |s, e, cx| {
+            let text = e.read(cx).text().trim().to_string();
+            if text == s.duration_synced || !s.is_video() {
+                return;
+            }
+            s.duration_synced = text.clone();
+            if let Some(frames) = s.frames_from_duration(&text, cx) {
+                s.set_frames(frames, cx);
+            }
+            cx.notify()
+        })
+        .detach();
+        spawn_monitor(events.clone());
+        let mut s = Self {
+            search,
+            mp,
+            resize_mp,
+            ratio,
+            duration,
+            cfg,
+            cat: Catalog::default(),
+            current: 0,
+            page: Page::Controls,
+            settings: settings.clone(),
+            fields: BTreeMap::new(),
+            prompt: cx.new(|cx| {
+                BlockEditor::new(String::new(), font(FONT), cx)
+                    .min_height(px(66.))
+                    .max_height(px(66.))
+            }),
+            negative: cx.new(|cx| {
+                BlockEditor::new(DEFAULT_NEGATIVE.to_string(), font(FONT), cx)
+                    .min_height(px(34.))
+                    .max_height(px(34.))
+            }),
+            input: None,
+            refs: Vec::new(),
+            mask: None,
+            result: None,
+            result_input: None,
+            video_result: false,
+            poster: None,
+            player: None,
+            player_seq: 0,
+            tick_seq: 0,
+            loop_play: false,
+            seek_track: Default::default(),
+            thumbs: HashMap::new(),
+            source_frame: None,
+            icon: app_icon(),
+            history: vec![],
+            source: false,
+            bounds: Default::default(),
+            start: None,
+            region: None,
+            brush: None,
+            source_paint: None,
+            painting: false,
+            paint_dir: None,
+            paint_snapshot: None,
+            brush_size: 0.05,
+            brush_opacity: 1.,
+            brush_size_track: Default::default(),
+            brush_opacity_track: Default::default(),
+            brush_slider: None,
+            brush_hover: None,
+            brush_pos: None,
+            mask_pos: None,
+            overlay_drag: None,
+            brush_panel_size: Default::default(),
+            mask_panel_size: Default::default(),
+            frame_show: true,
+            zoom: 1.,
+            center: (0.5, 0.5),
+            pan: None,
+            zoom_track: Default::default(),
+            zoom_drag: false,
+            scroll_drag: None,
+            fit: Default::default(),
+            area: Default::default(),
+            status: t("모델 목록을 읽는 중…", "Reading model list…").into(),
+            busy: false,
+            queue: VecDeque::new(),
+            count: 1,
+            warm: false,
+            error: false,
+            stats: sysmon::Status::default(),
+            aspect: (1., 1.),
+            landscape: false,
+            ratio_open: false,
+            open_choice: None,
+            mp_synced: String::new(),
+            ratio_synced: String::new(),
+            duration_synced: String::new(),
+            frames_synced: String::new(),
+            fps_synced: String::new(),
+            title_dark: false,
+            mcp_open: false,
+            settings_open: false,
+            about_open: false,
+            enhance: false,
+            enhance_generate: false,
+            prompt_undo: None,
+            started: None,
+            progress: None,
+            loading: String::new(),
+            diffusion_upscale: false,
+            commands: tx,
+            events,
+            cancel,
+        };
+        s.load(settings, cx);
+        s.scan(None);
+        s
+    }
+}
+#[cfg(all(test, feature = "render-tests"))]
+#[path = "render_tests.rs"]
+mod render_tests;

@@ -1,0 +1,286 @@
+use super::*;
+
+fn fmt_duration(d: Duration) -> String {
+    let secs = d.as_secs();
+    let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
+impl Studio {
+    pub(super) fn timing(&self) -> Option<String> {
+        let started = self.started?;
+        let elapsed = started.elapsed();
+        let (remain, total) = match self.progress {
+            Some((_, done, total)) if done > 0 && total > 0 => {
+                let steps = total.saturating_sub(done);
+                let remain = elapsed.mul_f64(steps as f64 / done as f64);
+                (Some(remain), Some(elapsed + remain))
+            }
+            _ => (None, None),
+        };
+        Some(tr!(
+            "경과 {}   ·   남음 {}   ·   총 {}",
+            "Elapsed {}   ·   Left {}   ·   Total {}",
+            fmt_duration(elapsed),
+            remain.map_or_else(|| "–".to_string(), fmt_duration),
+            total.map_or_else(|| "–".to_string(), fmt_duration),
+        ))
+    }
+    pub(super) fn percent(&self) -> Option<f32> {
+        self.started?;
+        Some(match self.progress {
+            Some((_, done, total)) if total > 0 => {
+                (done as f32 / total as f32 * 100.).clamp(0., 100.)
+            }
+            _ => 0.,
+        })
+    }
+
+    pub(super) fn history_strip(&self, cx: &mut Context<Self>) -> Div {
+        row()
+            .flex_none()
+            .overflow_hidden()
+            .children(self.history.iter().enumerate().map(|(i, (p, video))| {
+                let path = p.clone();
+                let video = *video;
+                // 선택한 입력과 레퍼런스 이미지 썸네일을 모두 강조한다.
+                let active = self.selected_input(p);
+                div()
+                    .id(("history", i))
+                    .relative()
+                    .size(px(46.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .when(active, |d| d.border_3().border_color(rgb(ACCENT)))
+                    .hover(|d| d.border_color(rgb(ACCENT)))
+                    .child({
+                        let style = |e: Img| e.size_full().object_fit(ObjectFit::Cover);
+                        match self.source_frame.as_ref().filter(|(f, _)| f == p) {
+                            Some((_, frame)) => style(img(frame.clone())).into_any_element(),
+                            None if video => match self.thumbs.get(p) {
+                                Some(frame) => style(img(frame.clone())).into_any_element(),
+                                None => row()
+                                    .justify_center()
+                                    .size_full()
+                                    .text_size(px(16.))
+                                    .child("▶")
+                                    .into_any_element(),
+                            },
+                            None => style(img(path.clone())).into_any_element(),
+                        }
+                    })
+                    .when(video, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .bottom(px(1.))
+                                .right(px(3.))
+                                .text_size(px(10.))
+                                .text_color(rgb(TEXT))
+                                .child("▶"),
+                        )
+                    })
+                    .on_click(cx.listener(move |s, e: &ClickEvent, _, cx| {
+                        if video {
+                            s.show_video(path.clone());
+                        } else if s.reference()
+                            && (e.modifiers().control || s.selected_input(&path))
+                        {
+                            s.toggle_reference(path.clone(), cx);
+                        } else if s.selected_input(&path) {
+                            s.input(None, cx);
+                        } else {
+                            s.input(Some(path.clone()), cx);
+                        }
+                        cx.notify()
+                    }))
+            }))
+            .child(label(t(
+                "클릭: 선택/해제 · Ctrl+클릭: 여러 장 선택",
+                "Click to select/deselect · Ctrl-click for multiple images",
+            )))
+    }
+
+    pub(super) fn footer(&self, cx: &mut Context<Self>) -> Div {
+        let video = self.is_video();
+        let editing = !video && self.input.is_some();
+        column()
+            .flex_none()
+            .p(px(14.))
+            .rounded(px(12.))
+            .bg(rgb(PANEL))
+            .child(
+                row()
+                    .justify_between()
+                    .child(
+                        row()
+                            .child(label(t(
+                                "프롬프트   ·   Ctrl + Enter",
+                                "Prompt   ·   Ctrl + Enter",
+                            )))
+                            .child(
+                                button(
+                                    "enhance",
+                                    if self.enhance {
+                                        "☑ Enhance"
+                                    } else {
+                                        "☐ Enhance"
+                                    },
+                                    self.enhance,
+                                )
+                                .h(px(24.))
+                                .w(px(96.))
+                                .on_click(cx.listener(
+                                    |s, _, _, cx| {
+                                        s.enhance ^= true;
+                                        cx.notify()
+                                    },
+                                )),
+                            )
+                            .child(
+                                button("enhance-now", t("지금 확장", "Enhance now"), false)
+                                    .h(px(24.))
+                                    .text_size(px(12.))
+                                    .on_click(cx.listener(|s, _, _, cx| {
+                                        if let Err(e) = s.enhance_now(cx, false) {
+                                            s.fail(e)
+                                        }
+                                        cx.notify()
+                                    })),
+                            )
+                            .when_some(self.prompt_undo.clone().filter(|_| !self.busy), |r, _| {
+                                r.child(
+                                    button("enhance-undo", t("되돌리기", "Undo"), false)
+                                        .h(px(24.))
+                                        .text_size(px(12.))
+                                        .on_click(cx.listener(|s, _, _, cx| {
+                                            if let Some(text) = s.prompt_undo.take() {
+                                                s.prompt.update(cx, |field, cx| {
+                                                    field.set_text(text, cx)
+                                                });
+                                            }
+                                            cx.notify()
+                                        })),
+                                )
+                            }),
+                    )
+                    .child(row().child(label(t("연속 생성", "Batch count"))).children(
+                        [1u32, 2, 4, 8].into_iter().map(|n| {
+                            button(("count", n as usize), n.to_string(), self.count == n)
+                                .h(px(24.))
+                                .on_click(cx.listener(move |s, _, _, cx| {
+                                    s.count = n;
+                                    cx.notify()
+                                }))
+                        }),
+                    ))
+                    .child(
+                        label(if video {
+                            t("동영상", "Video")
+                        } else if self.input.is_some() {
+                            t("이미지 편집", "Image edit")
+                        } else {
+                            t("이미지 생성", "Image generation")
+                        })
+                        .text_color(rgb(if editing {
+                            GREEN
+                        } else {
+                            ACCENT
+                        })),
+                    ),
+            )
+            .child(
+                row()
+                    .items_end()
+                    .child(
+                        column()
+                            .flex_1()
+                            .min_w_0()
+                            .child(self.prompt.clone())
+                            .child(label(t("제외할 내용", "Negative prompt")))
+                            .child(self.negative.clone()),
+                    )
+                    .child(if self.busy {
+                        let queued = self.queue.len();
+                        column()
+                            .w(px(124.))
+                            .h(px(88.))
+                            .gap(px(6.))
+                            .child(
+                                button(
+                                    "queue",
+                                    if queued > 0 {
+                                        tr!("＋ 예약  {}", "＋ Queue  {}", queued)
+                                    } else {
+                                        t("＋ 예약", "＋ Queue").to_string()
+                                    },
+                                    true,
+                                )
+                                .w_full()
+                                .h(px(41.))
+                                .font_weight(FontWeight::BOLD)
+                                .on_click(cx.listener(
+                                    |s, _, _, cx| {
+                                        if let Err(e) = s.enqueue(cx) {
+                                            s.fail(e)
+                                        }
+                                        cx.notify()
+                                    },
+                                )),
+                            )
+                            .child(
+                                row()
+                                    .w_full()
+                                    .flex_1()
+                                    .gap(px(6.))
+                                    .child(
+                                        stop_button("generate", t("중지", "Stop"))
+                                            .flex_1()
+                                            .h_full()
+                                            .px(px(2.))
+                                            .on_click(cx.listener(|s, _, _, cx| {
+                                                s.cancel.store(true, Ordering::Relaxed);
+                                                s.status = t("취소 요청 중…", "Cancelling…").into();
+                                                cx.notify()
+                                            })),
+                                    )
+                                    .child(
+                                        stop_button("stop-all", t("전체 중지", "Stop all"))
+                                            .flex_1()
+                                            .h_full()
+                                            .px(px(2.))
+                                            .text_size(px(11.))
+                                            .on_click(cx.listener(|s, _, _, cx| {
+                                                s.queue.clear();
+                                                s.cancel.store(true, Ordering::Relaxed);
+                                                s.status =
+                                                    t("전체 취소 요청 중…", "Cancelling all…")
+                                                        .into();
+                                                cx.notify()
+                                            })),
+                                    ),
+                            )
+                    } else {
+                        div().w(px(124.)).h(px(88.)).child(
+                            widgets::generate_button(video, editing)
+                                .w_full()
+                                .h_full()
+                                .font_weight(FontWeight::BOLD)
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    if let Err(e) = s.run(cx) {
+                                        s.fail(e)
+                                    }
+                                    cx.notify()
+                                })),
+                        )
+                    }),
+            )
+    }
+}

@@ -1,0 +1,548 @@
+use super::*;
+
+impl Studio {
+    pub(super) fn pair(&self, a: (&str, &str), b: (&str, &str)) -> Div {
+        let item = |(k, label_text): (&str, &str)| {
+            column()
+                .gap(px(3.))
+                .flex_1()
+                .min_w_0()
+                .child(label(label_text.to_string()))
+                .child(self.fields[k].clone())
+        };
+        row().child(item(a)).child(item(b))
+    }
+    /// 샘플러·스케줄러처럼 정해진 값만 쓰는 항목을 드롭다운으로 표시한다.
+    /// 값은 기존 입력 필드에 넣어 두어 `read`가 그대로 읽는다.
+    fn choice_cell(
+        &self,
+        key: &'static str,
+        title: &str,
+        options: &'static [&'static str],
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let current = self
+            .fields
+            .get(key)
+            .map(|f| f.read(cx).text().trim().to_string())
+            .unwrap_or_default();
+        let open = self.open_choice == Some(key);
+        let cell = column()
+            .gap(px(3.))
+            .flex_1()
+            .min_w_0()
+            .child(label(title.to_string()));
+        let mut anchor = div().relative().child(
+            row()
+                .id(format!("{key}-choice"))
+                .cursor_pointer()
+                .justify_between()
+                .rounded(px(8.))
+                .px(px(9.))
+                .h(px(34.))
+                .bg(rgb(0x2b3544))
+                .hover(|d| d.bg(rgb(0x364457)))
+                .child(
+                    div()
+                        .min_w(px(0.))
+                        .truncate()
+                        .text_size(px(13.))
+                        .child(current.clone()),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .font_family(ICON_FONT)
+                        .text_size(px(11.))
+                        .child(if open { "▴" } else { "▾" }),
+                )
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    s.open_choice = if s.open_choice == Some(key) {
+                        None
+                    } else {
+                        Some(key)
+                    };
+                    cx.notify()
+                })),
+        );
+        if open {
+            // 목록이 길어 사이드바가 무한정 길어지지 않도록 높이를 제한하고 안에서 스크롤한다.
+            // 아래 내용을 밀지 않도록 트리거 바로 아래에 겹쳐서 펼친다.
+            // 휠을 먹은 뒤 전파를 막아 바깥 사이드바가 같이 움직이지 않게 한다.
+            let mut list = column()
+                .id(format!("{key}-options"))
+                .absolute()
+                .top(px(34.))
+                .left(px(0.))
+                .right(px(0.))
+                .gap(px(4.))
+                .p(px(4.))
+                .max_h(px(224.))
+                .overflow_y_scroll()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(rgb(BORDER))
+                .bg(rgb(0x1b212b))
+                .on_scroll(cx.listener(|_, _, _, cx| cx.stop_propagation()));
+            for (i, option) in options.iter().enumerate() {
+                let option = *option;
+                let selected = current == option;
+                list = list.child(
+                    row()
+                        .id((key, i))
+                        .flex_none()
+                        .cursor_pointer()
+                        .rounded(px(7.))
+                        .px(px(8.))
+                        .h(px(28.))
+                        .text_size(px(12.))
+                        .bg(rgb(if selected { 0x1d3a57 } else { 0x232b36 }))
+                        .hover(|d| d.bg(rgb(0x354455)))
+                        .child(div().min_w(px(0.)).truncate().child(option))
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            if let Some(f) = s.fields.get(key) {
+                                f.update(cx, |f, cx| f.set_text(option, cx));
+                            }
+                            s.open_choice = None;
+                            cx.notify()
+                        })),
+                );
+            }
+            // 뒤따르는 사이드바 항목들에 가리지 않도록 최상단에 그린다.
+            anchor = anchor.child(deferred(list));
+        }
+        cell.child(anchor)
+    }
+    /// 길이·프레임·FPS처럼 한 줄에 나란히 놓는 입력 칸.
+    fn video_cell(&self, title: &str, input: Field) -> Div {
+        column()
+            .gap(px(3.))
+            .flex_1()
+            .min_w_0()
+            .child(label(title.to_string()))
+            .child(input)
+    }
+
+    pub(super) fn sidebar(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let model = self.cat.models.get(self.current);
+        let video = model.is_some_and(Model::video);
+        let mut col = column()
+            .id(match self.page {
+                Page::Controls => "properties",
+                Page::Models => "catalog",
+                Page::Loras => "loras",
+                Page::Upscalers => "upscalers",
+            })
+            .w(px(322.))
+            .flex_none()
+            .h_full()
+            .p(px(16.))
+            .gap(px(13.))
+            .bg(rgb(PANEL));
+        if self.page != Page::Controls {
+            let models = self.page == Page::Models;
+            let upscalers = self.page == Page::Upscalers;
+            col = col.child(
+                row()
+                    .justify_between()
+                    .child(if models {
+                        t("모델 선택", "Select model")
+                    } else if upscalers {
+                        t("업스케일 모델 선택", "Select upscaler")
+                    } else {
+                        t("LoRA 추가", "Add LoRA")
+                    })
+                    .child(
+                        button("back", t("돌아가기", "Back"), false).on_click(cx.listener(
+                            |s, _, _, cx| {
+                                s.page = Page::Controls;
+                                cx.notify()
+                            },
+                        )),
+                    ),
+            );
+            let query = self.search.read(cx).text().trim().to_lowercase();
+            col = col
+                .child(label(t("이름 검색", "Search by name")))
+                .child(self.search.clone());
+            // Keep the search box pinned; only the list scrolls.
+            let mut list = column()
+                .id(if models {
+                    "model-list"
+                } else if upscalers {
+                    "upscaler-list"
+                } else {
+                    "lora-list"
+                })
+                .gap(px(6.))
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll();
+            if models {
+                for (i, m) in self.cat.models.iter().enumerate() {
+                    if !format!("{:?} {}", m.family, m.id)
+                        .to_lowercase()
+                        .contains(&query)
+                    {
+                        continue;
+                    }
+                    list = list.child(
+                        column()
+                            .id(("model", i))
+                            .flex_none()
+                            .cursor_pointer()
+                            .rounded(px(8.))
+                            .p(px(9.))
+                            .bg(rgb(if i == self.current {
+                                0x1d3a57
+                            } else {
+                                0x232b36
+                            }))
+                            .hover(|d| d.bg(rgb(0x354455)))
+                            .child(
+                                label(format!(
+                                    "{:?}  {}",
+                                    m.family,
+                                    if m.missing.is_empty() {
+                                        ""
+                                    } else {
+                                        t("· 누락", "· missing")
+                                    }
+                                ))
+                                .text_color(rgb(ACCENT)),
+                            )
+                            .child(div().text_size(px(12.)).child(m.id.clone()))
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                s.select(i, cx);
+                                cx.notify()
+                            })),
+                    )
+                }
+            } else if upscalers {
+                if query.is_empty() {
+                    list = list.child(
+                        div()
+                            .id("upscaler-none")
+                            .flex_none()
+                            .cursor_pointer()
+                            .rounded(px(8.))
+                            .p(px(9.))
+                            .text_size(px(12.))
+                            .bg(rgb(if self.settings.upscale.is_empty() {
+                                0x1d3a57
+                            } else {
+                                0x232b36
+                            }))
+                            .hover(|d| d.bg(rgb(0x354455)))
+                            .child(t("사용 안 함", "None"))
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.remember_upscale(String::new());
+                                s.page = Page::Controls;
+                                cx.notify()
+                            })),
+                    );
+                }
+                for (i, (id, u)) in self.cat.upscalers.iter().enumerate() {
+                    if !id.to_lowercase().contains(&query) {
+                        continue;
+                    }
+                    let name = id.clone();
+                    let selected = self.settings.upscale == name;
+                    list = list.child(
+                        column()
+                            .id(("upscaler", i))
+                            .flex_none()
+                            .cursor_pointer()
+                            .rounded(px(8.))
+                            .p(px(9.))
+                            .gap(px(2.))
+                            .bg(rgb(if selected { 0x1d3a57 } else { 0x232b36 }))
+                            .hover(|d| d.bg(rgb(0x354455)))
+                            .child(label(u.arch.clone()).text_color(rgb(ACCENT)))
+                            .child(div().text_size(px(12.)).child(name.clone()))
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                s.remember_upscale(name.clone());
+                                s.page = Page::Controls;
+                                cx.notify()
+                            })),
+                    )
+                }
+            } else {
+                for (i, name) in self.cat.loras.keys().enumerate() {
+                    if !name.to_lowercase().contains(&query) {
+                        continue;
+                    }
+                    let name = name.clone();
+                    list = list.child(
+                        div()
+                            .id(("adapter", i))
+                            .cursor_pointer()
+                            .p(px(9.))
+                            .rounded(px(6.))
+                            .text_size(px(12.))
+                            .bg(rgb(0x232b36))
+                            .hover(|d| d.bg(rgb(0x354455)))
+                            .child(name.clone())
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                let i = s.settings.loras.len();
+                                s.fields.insert(format!("l{i}"), field("1", cx));
+                                s.settings.loras.push(Lora {
+                                    name: name.clone(),
+                                    weight: 1.,
+                                    high: false,
+                                });
+                                s.page = Page::Controls;
+                                cx.notify()
+                            })),
+                    )
+                }
+            }
+            return col.child(list);
+        }
+        let mut col = col.overflow_y_scroll();
+        let desc = model
+            .map(|m| format!("{:?}", m.family))
+            .unwrap_or_else(|| t("폴더 선택", "Select folder").into());
+        col = col
+            .child(
+                row()
+                    .justify_between()
+                    .child(label(t("모델", "Model")))
+                    .child(label(desc).text_color(rgb(ACCENT))),
+            )
+            .child(
+                row()
+                    .id("models")
+                    .cursor_pointer()
+                    .rounded(px(8.))
+                    .p(px(10.))
+                    .bg(rgb(0x2b3544))
+                    .hover(|d| d.bg(rgb(0x364457)))
+                    .when_some(model, |d, m| d.tooltip(tip(m.id.clone())))
+                    .child(
+                        div().flex_1().truncate().child(
+                            model
+                                .map(|m| m.id.rsplit('/').next().unwrap().to_string())
+                                .unwrap_or_else(|| t("모델 없음", "No model").into()),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_family(ICON_FONT)
+                            .text_size(px(11.))
+                            .child("▾"),
+                    )
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.page = Page::Models;
+                        s.search.update(cx, |field, cx| field.clear(cx));
+                        cx.notify()
+                    })),
+            )
+            .child(self.size_controls(cx))
+            .when(self.input.is_some(), |d| {
+                d.child(
+                    button("match", t("입력 크기에 맞추기", "Match input size"), false).on_click(
+                        cx.listener(|s, _, _, cx| {
+                            s.match_input_size(cx);
+                            cx.notify()
+                        }),
+                    ),
+                )
+            })
+            .when(model.is_some_and(Model::hires_fix_supported), |c| {
+                c.child(row().justify_between().child(label("Hires fix")).child(
+                    button("hires-fix", "1.5×", self.settings.hires_fix).on_click(cx.listener(
+                        |s, _, _, cx| {
+                            s.settings.hires_fix ^= true;
+                            cx.notify()
+                        },
+                    )),
+                ))
+            })
+            .child(self.pair(("steps", t("스텝", "Steps")), ("cfg", "CFG")))
+            .child(
+                row()
+                    .items_start()
+                    .child(self.choice_cell("sampler", t("샘플러", "Sampler"), &SAMPLERS, cx))
+                    .child(self.choice_cell(
+                        "scheduler",
+                        t("스케줄러", "Scheduler"),
+                        &SCHEDULERS,
+                        cx,
+                    )),
+            )
+            .child(self.pair(
+                ("seed", t("시드  ·  -1 무작위", "Seed  ·  -1 random")),
+                ("strength", t("변경 강도", "Strength")),
+            ))
+            .when(video, |c| {
+                c.child(
+                    row()
+                        .child(
+                            self.video_cell(t("길이 (초)", "Duration (s)"), self.duration.clone()),
+                        )
+                        .child(
+                            self.video_cell(t("프레임", "Frames"), self.fields["frames"].clone()),
+                        )
+                        .child(self.video_cell("FPS", self.fields["fps"].clone())),
+                )
+            })
+            .child(
+                row()
+                    .justify_between()
+                    .child(label(t("출력 형식", "Output format")))
+                    .child(
+                        row().gap(px(4.)).children(
+                            (if video {
+                                ["mp4", "webp", "avif"]
+                            } else {
+                                ["png", "jpeg", "webp"]
+                            })
+                            .into_iter()
+                            .map(|f| {
+                                button(f, f.to_uppercase(), self.settings.format == f).on_click(
+                                    cx.listener(move |s, _, _, cx| {
+                                        s.settings.format = f.into();
+                                        cx.notify()
+                                    }),
+                                )
+                            }),
+                        ),
+                    ),
+            )
+            .child(div().h(px(1.)).bg(rgb(BORDER)))
+            .child(row().justify_between().child(label("LoRA")).child(
+                button("lora", t("+ 추가", "+ Add"), false).on_click(cx.listener(|s, _, _, cx| {
+                    s.page = Page::Loras;
+                    s.search.update(cx, |field, cx| field.clear(cx));
+                    cx.notify()
+                })),
+            ));
+        for (i, l) in self.settings.loras.iter().enumerate() {
+            col = col.child(
+                column().child(label(l.name.clone()).truncate()).child(
+                    row()
+                        .child(div().flex_1().child(self.fields[&format!("l{i}")].clone()))
+                        .when(model.is_some_and(|m| m.family == Family::Wan22), |r| {
+                            r.child(button(("high", i), "High", l.high).on_click(cx.listener(
+                                move |s, _, _, cx| {
+                                    s.settings.loras[i].high ^= true;
+                                    cx.notify()
+                                },
+                            )))
+                        })
+                        .child(button(("remove", i), t("삭제", "Remove"), false).on_click(
+                            cx.listener(move |s, _, _, cx| {
+                                s.settings.loras.remove(i);
+                                for n in i..s.settings.loras.len() {
+                                    let f = s.fields[&format!("l{}", n + 1)].clone();
+                                    s.fields.insert(format!("l{n}"), f);
+                                }
+                                s.fields.remove(&format!("l{}", s.settings.loras.len()));
+                                cx.notify()
+                            }),
+                        )),
+                ),
+            );
+        }
+        col.child(label(t(
+            "VRAM (GiB)  ·  음수는 여유 공간, 0은 자동",
+            "VRAM (GiB)  ·  negative = free space, 0 = auto",
+        )))
+        .child(row().child(div().flex_1().child(self.fields["vram"].clone())))
+        .child(
+            row()
+                .child(
+                    button("sage", "Sage 3 · FP4", self.settings.sage)
+                        .flex_1()
+                        .px(px(4.))
+                        .text_size(px(12.))
+                        .whitespace_nowrap()
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.settings.sage ^= true;
+                            cx.notify()
+                        })),
+                )
+                .child(
+                    button(
+                        "batched",
+                        t("CFG 병렬", "Batched CFG"),
+                        self.settings.batched_cfg,
+                    )
+                    .flex_1()
+                    .px(px(4.))
+                    .text_size(px(12.))
+                    .whitespace_nowrap()
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.settings.batched_cfg ^= true;
+                        cx.notify()
+                    })),
+                )
+                .child(
+                    button("tile", t("VAE 타일링", "VAE tiling"), self.settings.tile)
+                        .flex_1()
+                        .px(px(4.))
+                        .text_size(px(12.))
+                        .whitespace_nowrap()
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.settings.tile ^= true;
+                            cx.notify()
+                        })),
+                ),
+        )
+        .child(
+            row()
+                .child(
+                    button("save", t("모델 설정 저장", "Save model settings"), false).on_click(
+                        cx.listener(|s, _, _, cx| {
+                            match s.read(cx).and_then(|mut settings| {
+                                let model = s
+                                    .cat
+                                    .models
+                                    .get(s.current)
+                                    .context(t("모델 없음", "No model"))?;
+                                settings.validate(model)?;
+                                // 업스케일 선택은 cfg.upscale에만 보관한다.
+                                settings.upscale.clear();
+                                let mut updated = s.cfg.clone();
+                                updated.presets.insert(model.id.clone(), settings);
+                                updated.save()?;
+                                s.cfg = updated;
+                                Ok(())
+                            }) {
+                                Ok(()) => {
+                                    s.error = false;
+                                    s.status = t("설정을 저장했습니다", "Settings saved").into()
+                                }
+                                Err(e) => s.fail(e),
+                            }
+                            cx.notify()
+                        }),
+                    ),
+                )
+                .child(
+                    button("reset", t("기본값 복원", "Reset to defaults"), false).on_click(
+                        cx.listener(|s, _, _, cx| {
+                            if let Some(m) = s.cat.models.get(s.current) {
+                                let mut updated = s.cfg.clone();
+                                updated.presets.remove(&m.id);
+                                match updated.save() {
+                                    Ok(()) => {
+                                        s.cfg = updated;
+                                        s.load(m.defaults(), cx);
+                                        s.error = false;
+                                        s.status =
+                                            t("기본값을 복원했습니다", "Restored defaults").into();
+                                    }
+                                    Err(e) => s.fail(e),
+                                }
+                            }
+                            cx.notify()
+                        }),
+                    ),
+                ),
+        )
+        .child(label(self.cfg.root.to_string_lossy().to_string()).text_size(px(11.)))
+    }
+}
