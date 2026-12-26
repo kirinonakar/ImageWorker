@@ -1,5 +1,15 @@
 use super::*;
 
+pub(super) fn matches_search<const N: usize>(fields: [&str; N], terms: &[&str]) -> bool {
+    if terms.is_empty() {
+        return true;
+    }
+    let fields = fields.map(str::to_lowercase);
+    terms
+        .iter()
+        .all(|term| fields.iter().any(|field| field.contains(term)))
+}
+
 impl Studio {
     pub(super) fn pair(&self, a: (&str, &str), b: (&str, &str)) -> Div {
         let item = |(k, label_text): (&str, &str)| {
@@ -171,12 +181,13 @@ impl Studio {
             if models || workflows {
                 col = col.child(self.catalog_tabs(cx));
             }
-            let query = self.search.read(cx).text().trim().to_lowercase();
+            let query = self.search.read(cx).text().to_lowercase();
+            let terms: Vec<_> = query.split_whitespace().collect();
             col = col
                 .child(label(t("이름 검색", "Search by name")))
                 .child(self.search.clone());
             if workflows {
-                return col.child(self.workflow_list(&query, cx));
+                return col.child(self.workflow_list(&terms, cx));
             }
             // Keep the search box pinned; only the list scrolls.
             let mut list = column()
@@ -193,10 +204,7 @@ impl Studio {
                 .overflow_y_scroll();
             if models {
                 for (i, m) in self.cat.models.iter().enumerate() {
-                    if !format!("{:?} {}", m.family, m.id)
-                        .to_lowercase()
-                        .contains(&query)
-                    {
+                    if !matches_search([&format!("{:?}", m.family), &m.id], &terms) {
                         continue;
                     }
                     let ready = self.cfg.missing_count(&self.cat, &m.id) == 0;
@@ -234,7 +242,7 @@ impl Studio {
                     )
                 }
             } else if upscalers {
-                if query.is_empty() {
+                if terms.is_empty() {
                     list = list.child(
                         div()
                             .id("upscaler-none")
@@ -258,7 +266,7 @@ impl Studio {
                     );
                 }
                 for (i, (id, u)) in self.cat.upscalers.iter().enumerate() {
-                    if !id.to_lowercase().contains(&query) {
+                    if !matches_search([id], &terms) {
                         continue;
                     }
                     let name = id.clone();
@@ -284,7 +292,7 @@ impl Studio {
                 }
             } else {
                 for (i, name) in self.cat.loras.keys().enumerate() {
-                    if !name.to_lowercase().contains(&query) {
+                    if !matches_search([name], &terms) {
                         continue;
                     }
                     let name = name.clone();
@@ -571,5 +579,28 @@ impl Studio {
                 })),
         )
         .child(label(self.cfg.root.to_string_lossy().to_string()).text_size(px(11.)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::matches_search;
+
+    #[test]
+    fn search_requires_all_terms_in_any_order() {
+        let terms: Vec<_> = "  sdxl   dana ".split_whitespace().collect();
+        assert!(matches_search(["Dana_v2-SDXL"], &terms));
+        assert!(!matches_search(["SDXL_portrait"], &terms));
+        assert!(!matches_search(["Dana_v2"], &terms));
+        assert!(matches_search(["Dana_v2"], &["dan"]));
+        assert!(matches_search(["Dana_v2"], &[]));
+    }
+
+    #[test]
+    fn search_can_match_terms_across_fields() {
+        let terms = ["sdxl", "dana"];
+        assert!(matches_search(["Dana portrait", "SDXL_base"], &terms));
+        assert!(matches_search(["Sdxl", "Dana_v2"], &terms));
+        assert!(!matches_search(["Portrait", "SDXL_base"], &terms));
     }
 }

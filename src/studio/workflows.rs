@@ -164,7 +164,7 @@ impl Studio {
         )
     }
 
-    pub(super) fn workflow_list(&self, query: &str, cx: &mut Context<Self>) -> Stateful<Div> {
+    pub(super) fn workflow_list(&self, terms: &[&str], cx: &mut Context<Self>) -> Stateful<Div> {
         let mut list = column()
             .id("workflow-list")
             .flex_1()
@@ -172,7 +172,7 @@ impl Studio {
             .overflow_y_scroll();
         let mut empty = true;
         for (i, (name, w)) in self.cfg.workflows.iter().enumerate() {
-            if !name.to_lowercase().contains(query) && !w.model.to_lowercase().contains(query) {
+            if !sidebar::matches_search([name, &w.model], terms) {
                 continue;
             }
             empty = false;
