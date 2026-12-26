@@ -125,7 +125,8 @@ pub(super) struct Studio {
     paint_dir: Option<tempfile::TempDir>,
     paint_snapshot: Option<PathBuf>,
     brush_size: f32,
-    brush_opacity: f32,
+    source_brush_opacity: f32,
+    result_brush_opacity: f32,
     brush_size_track: Rc<Cell<Bounds<Pixels>>>,
     brush_opacity_track: Rc<Cell<Bounds<Pixels>>>,
     /// 드래그 중인 브러시 슬라이더(0=크기, 1=불투명도).
@@ -164,8 +165,7 @@ pub(super) struct Studio {
     ratio: Field,
     aspect: (f32, f32),
     landscape: bool,
-    ratio_open: bool,
-    /// 펼쳐 둔 선택지 항목(샘플러·스케줄러). 한 번에 하나만 연다.
+    /// 펼쳐 둔 선택지 항목(비율·샘플러·스케줄러). 한 번에 하나만 연다.
     open_choice: Option<&'static str>,
     mp_synced: String,
     ratio_synced: String,
@@ -339,7 +339,8 @@ impl Studio {
             paint_dir: None,
             paint_snapshot: None,
             brush_size: 0.05,
-            brush_opacity: 1.,
+            source_brush_opacity: 1.,
+            result_brush_opacity: 0.3,
             brush_size_track: Default::default(),
             brush_opacity_track: Default::default(),
             brush_slider: None,
@@ -367,7 +368,6 @@ impl Studio {
             stats: sysmon::Status::default(),
             aspect: (1., 1.),
             landscape: false,
-            ratio_open: false,
             open_choice: None,
             mp_synced: String::new(),
             ratio_synced: String::new(),

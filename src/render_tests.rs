@@ -4,6 +4,9 @@ use gpui_renderer_wgpu::WgpuHeadlessRenderer;
 #[path = "../tests/fixtures/orientation.rs"]
 mod orientation_fixture;
 
+#[path = "studio/dropdown_tests.rs"]
+mod dropdown_tests;
+
 #[core::prelude::v1::test]
 fn oriented_source_fits_window_and_brush_paints_displayed_corner() -> Result<()> {
     let tmp = tempfile::tempdir()?;
@@ -132,7 +135,7 @@ fn source_brush_click_drag_and_job_pixels() -> Result<()> {
         s.prompt.update(cx, |p, cx| p.set_text("edit", cx));
         s.set_image(source.clone(), false, cx)?;
         assert!(s.source && s.result.is_none());
-        assert_eq!(s.brush_opacity, 1.);
+        assert_eq!(s.brush_opacity(), 1.);
         assert_eq!(s.effective_input()?.as_ref(), Some(&source));
         cx.notify();
         Ok(())
@@ -216,7 +219,10 @@ fn source_brush_click_drag_and_job_pixels() -> Result<()> {
         assert!(!s.showing_references(), "only the main image receives paint");
         let bounds = s.bounds.get();
         let pos = point(bounds.origin.x + bounds.size.width * 0.5, bounds.origin.y + bounds.size.height * 0.2);
-        s.brush_opacity = 0.5;
+        let track = s.brush_opacity_track.get();
+        assert!(track.size.width > px(0.));
+        s.brush_slide(1, track.center());
+        assert!((s.brush_opacity() - 0.5).abs() < 0.001);
         s.brush_begin(pos);
         s.brush_end();
         let second = s.effective_input()?.unwrap();
@@ -232,12 +238,21 @@ fn source_brush_click_drag_and_job_pixels() -> Result<()> {
         s.result = Some(other.clone());
         s.switch_view(false);
         s.toggle_brush()?;
-        let restore = s.active_brush_mut().unwrap();
-        restore.begin((50., 20.), 7., 1.);
-        restore.end();
-        let restored = restore.composite().into_rgb8();
-        assert_eq!(restored.get_pixel(50, 20).0, [190, 120, 58], "Result restores instead of painting black");
+        assert_eq!(s.brush_opacity(), 0.3, "result restoration starts at 30%, independent of source paint");
+        s.brush_begin(pos);
+        s.brush_end();
+        let restored = s.active_brush().unwrap().composite().into_rgb8();
+        assert_eq!(restored.get_pixel(50, 20).0, [71, 78, 157], "result brush restores 30% of the original color");
         assert_eq!(restored.get_pixel(1, 1).0, [20, 60, 200]);
+        s.brush_slide(1, point(track.origin.x + track.size.width, track.origin.y));
+        assert_eq!(s.brush_opacity(), 1.);
+        s.brush_begin(pos);
+        s.brush_end();
+        assert_eq!(s.active_brush().unwrap().composite().into_rgb8()[(50, 20)].0, [190, 120, 58]);
+        s.switch_view(true);
+        assert!((s.brush_opacity() - 0.5).abs() < 0.001);
+        s.switch_view(false);
+        assert_eq!(s.brush_opacity(), 1., "changing tabs keeps the user's result setting");
         s.input(Some(other.clone()), cx);
         assert!(s.source_paint.is_none() && !s.painting);
         Ok(())

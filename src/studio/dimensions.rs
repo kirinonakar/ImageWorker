@@ -323,6 +323,7 @@ impl Studio {
                     })),
                 ),
         );
+        let open = self.open_choice == Some("ratio");
         let mut anchor = div().relative().child(
             row()
                 .id("ratio")
@@ -351,32 +352,18 @@ impl Studio {
                         .flex_none()
                         .font_family(ICON_FONT)
                         .text_size(px(11.))
-                        .child(if self.ratio_open { "▴" } else { "▾" }),
+                        .child(if open { "▴" } else { "▾" }),
                 )
-                .on_click(cx.listener(|s, _, _, cx| {
-                    s.ratio_open ^= true;
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    s.open_choice = (!open).then_some("ratio");
                     cx.notify()
                 })),
         );
-        if self.ratio_open {
+        if open {
             // 아래 내용을 밀지 않도록 트리거 바로 아래에 겹쳐서 펼친다.
             // 휠을 먹은 뒤 전파를 막아 바깥 사이드바가 같이 움직이지 않게 한다.
-            let mut list = column()
-                .id("ratios")
-                .absolute()
-                .top(relative(1.))
-                .left(px(0.))
-                .right(px(0.))
-                .gap(px(4.))
-                .p(px(4.))
-                // 가로 모드는 7개(312px)가 다 보이도록 여유를 둔다.
-                .max_h(px(320.))
-                .overflow_y_scroll()
-                .rounded(px(8.))
-                .border_1()
-                .border_color(rgb(BORDER))
-                .bg(rgb(0x1b212b))
-                .on_scroll(cx.listener(|_, _, _, cx| cx.stop_propagation()));
+            // 가로 모드는 7개(312px)가 다 보이도록 여유를 둔다.
+            let mut list = Self::choice_popup("ratio", "ratios", 320., cx).top(relative(1.));
             for (i, (name, rw, rh)) in RATIOS.into_iter().enumerate() {
                 // Square ratios stay visible in both modes.
                 if self.landscape && rw < rh || !self.landscape && rw > rh {
@@ -403,7 +390,7 @@ impl Studio {
                         )))
                         .on_click(cx.listener(move |s, _, _, cx| {
                             s.aspect = (rw as f32, rh as f32);
-                            s.ratio_open = false;
+                            s.open_choice = None;
                             s.ratio_synced.clear();
                             s.ratio.update(cx, |f, cx| f.set_text("", cx));
                             let mp = s.mp.read(cx).text().trim().parse::<f32>().unwrap_or(1.);

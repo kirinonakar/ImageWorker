@@ -418,6 +418,13 @@ impl Studio {
             self.brush.as_mut()
         }
     }
+    pub(super) fn brush_opacity(&self) -> f32 {
+        if self.source {
+            self.source_brush_opacity
+        } else {
+            self.result_brush_opacity
+        }
+    }
     pub(super) fn brush_available(&self) -> bool {
         if self.source {
             self.input.is_some()
@@ -531,15 +538,15 @@ impl Studio {
         Ok(())
     }
     pub(super) fn brush_begin(&mut self, pos: Point<Pixels>) {
+        let opacity = self.brush_opacity();
         if self.active_brush().is_none()
             || !self.bounds.get().contains(&pos)
-            || self.brush_opacity == 0.
+            || opacity == 0.
         {
             return;
         }
         let (x, y) = self.point(pos);
         let radius = self.brush_radius();
-        let opacity = self.brush_opacity;
         if self.source {
             self.paint_snapshot = None;
         }
@@ -583,8 +590,10 @@ impl Studio {
         let f = ((pos.x - b.origin.x) / b.size.width).clamp(0., 1.);
         if which == 0 {
             self.brush_size = brush_from_fraction(f);
+        } else if self.source {
+            self.source_brush_opacity = f;
         } else {
-            self.brush_opacity = f;
+            self.result_brush_opacity = f;
         }
     }
     /// 원본은 작업 사본만 내보낸다. 결과 복원은 저장한 파일을 새 기준으로 삼는다.

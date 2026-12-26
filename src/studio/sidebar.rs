@@ -48,6 +48,37 @@ fn model_family(m: &Model) -> String {
 }
 
 impl Studio {
+    /// A deferred popup is painted in front, but does not block mouse hit tests
+    /// by default. Occlude its whole surface, including gaps between options.
+    pub(super) fn choice_popup(
+        key: &'static str,
+        id: impl Into<ElementId>,
+        max_height: f32,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        column()
+            .id(id)
+            .absolute()
+            .left(px(0.))
+            .right(px(0.))
+            .gap(px(4.))
+            .p(px(4.))
+            .max_h(px(max_height))
+            .overflow_y_scroll()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(0x1b212b))
+            .occlude()
+            .on_scroll(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(move |s, _, _, cx| {
+                if s.open_choice == Some(key) {
+                    s.open_choice = None;
+                    cx.notify();
+                }
+            }))
+    }
+
     pub(super) fn pair(&self, a: (&str, &str), b: (&str, &str)) -> Div {
         let item = |(k, label_text): (&str, &str)| {
             column()
@@ -104,11 +135,9 @@ impl Studio {
                         .child(if open { "▴" } else { "▾" }),
                 )
                 .on_click(cx.listener(move |s, _, _, cx| {
-                    s.open_choice = if s.open_choice == Some(key) {
-                        None
-                    } else {
-                        Some(key)
-                    };
+                    // An outside release may already have dismissed this list;
+                    // toggle what the user actually clicked on the rendered frame.
+                    s.open_choice = (!open).then_some(key);
                     cx.notify()
                 })),
         );
@@ -116,21 +145,8 @@ impl Studio {
             // 목록이 길어 사이드바가 무한정 길어지지 않도록 높이를 제한하고 안에서 스크롤한다.
             // 아래 내용을 밀지 않도록 트리거 바로 아래에 겹쳐서 펼친다.
             // 휠을 먹은 뒤 전파를 막아 바깥 사이드바가 같이 움직이지 않게 한다.
-            let mut list = column()
-                .id(format!("{key}-options"))
-                .absolute()
-                .top(px(34.))
-                .left(px(0.))
-                .right(px(0.))
-                .gap(px(4.))
-                .p(px(4.))
-                .max_h(px(224.))
-                .overflow_y_scroll()
-                .rounded(px(8.))
-                .border_1()
-                .border_color(rgb(BORDER))
-                .bg(rgb(0x1b212b))
-                .on_scroll(cx.listener(|_, _, _, cx| cx.stop_propagation()));
+            let mut list = Self::choice_popup(key, format!("{key}-options"), 224., cx)
+                .top(px(34.));
             for (i, option) in options.iter().enumerate() {
                 let option = *option;
                 let selected = current == option;

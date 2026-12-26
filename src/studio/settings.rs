@@ -157,7 +157,6 @@ impl Studio {
         let text = mp_text(s.width, s.height);
         self.mp_synced = text.clone();
         self.mp.update(cx, |f, cx| f.set_text(text, cx));
-        self.ratio_open = false;
         self.open_choice = None;
         self.settings = s;
         self.sync_video_fields(cx);

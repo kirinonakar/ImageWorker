@@ -147,7 +147,7 @@ impl Studio {
     /// 브러시 모드에서만 보이는 크기·불투명도·실행 취소·저장 줄.
     pub(in crate::studio) fn brush_bar(&self, cx: &mut Context<Self>) -> Div {
         let radius = self.brush_radius().round() as u32;
-        let opacity = self.brush_opacity.clamp(0., 1.);
+        let opacity = self.brush_opacity();
         let strokes = self.active_brush().map_or(0, |b| b.strokes.len());
         let dragging = self.overlay_drag.is_some_and(|(which, ..)| which == 0);
         row()
