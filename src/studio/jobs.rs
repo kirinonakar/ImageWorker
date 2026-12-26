@@ -14,9 +14,19 @@ pub(super) struct ResizeJob {
     /// 결과를 새 결과 이미지 대신 입력 이미지로 삼는다(동영상 입력).
     pub(super) replace_input: bool,
 }
+pub(super) struct Enhancing {
+    id: u64,
+    original: String,
+    /// Generate with automatic Enhance reserves its own batch first, ahead of later clicks.
+    first: Vec<Job>,
+}
+
 /// 예약 큐에 넣는 작업. 생성과 업스케일을 같은 줄에 세운다.
 pub(super) enum Queued {
-    Render(Job),
+    Render {
+        job: Job,
+        after_enhance: Option<u64>,
+    },
     Upscale {
         job: UpscaleJob,
         /// 업스케일 대상이 누른 시점의 결과 이미지였는지.
@@ -28,7 +38,7 @@ pub(super) enum Queued {
 impl Queued {
     pub(super) fn output(&self) -> &PathBuf {
         match self {
-            Self::Render(job) => &job.output,
+            Self::Render { job, .. } => &job.output,
             Self::Upscale { job, .. } => &job.output,
         }
     }
@@ -65,7 +75,7 @@ impl Studio {
             &self.refs,
             self.region.filter(|_| self.mask.is_none()),
         )?;
-        self.prompt_undo = Some(prompt);
+        let first = if generate { self.jobs(cx)? } else { Vec::new() };
         self.loading = job
             .llm_path
             .file_name()
@@ -76,8 +86,14 @@ impl Studio {
             })
             .unwrap_or_else(|| "MOSS".into());
         self.cancel.store(false, Ordering::Relaxed);
-        self.commands.send(Command::Enhance(job))?;
-        self.enhance_generate = Some(generate);
+        let id = self.enhance_seq.wrapping_add(1);
+        self.commands.send(Command::Enhance(id, job))?;
+        self.enhance_seq = id;
+        self.enhancing = Some(Enhancing {
+            id,
+            original: prompt,
+            first,
+        });
         self.busy = true;
         self.error = false;
         self.started = Some(Instant::now());
@@ -152,11 +168,110 @@ impl Studio {
     }
     /// 실행 중일 때 현재 설정을 예약 큐에 넣는다.
     pub(super) fn enqueue(&mut self, cx: &mut Context<Self>) -> Result<()> {
+        // Mouse-up on the previous frame's Queue button can arrive just after
+        // completion. Don't strand the job in an idle queue or retry a failed rewrite.
+        if !self.busy {
+            return if self.error || self.cancel.load(Ordering::Relaxed) {
+                Ok(())
+            } else {
+                self.start(cx)
+            };
+        }
         let jobs = self.jobs(cx)?;
         let queued = jobs.len();
-        self.queue.extend(jobs.into_iter().map(Queued::Render));
-        self.status = tr!("예약 {}개", "{} queued", queued);
+        // Only the active rewrite's text is deferred. Each click freezes its own
+        // model, seed(s), inputs, crop and negative prompt. A new draft stays independent.
+        let after_enhance = self
+            .enhancing
+            .as_ref()
+            .filter(|e| {
+                jobs.first()
+                    .is_some_and(|j| j.prompt.trim() == e.original.trim())
+            })
+            .map(|e| e.id);
+        self.queue.extend(
+            jobs.into_iter()
+                .map(|job| Queued::Render { job, after_enhance }),
+        );
+        self.status = if after_enhance.is_some() {
+            tr!(
+                "확장 완료 후 생성 예약 {}개",
+                "{} queued after enhancement",
+                queued
+            )
+        } else {
+            tr!("예약 {}개", "{} queued", queued)
+        };
         Ok(())
+    }
+
+    pub(super) fn finish_enhance(
+        &mut self,
+        id: u64,
+        result: Result<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mut run) = self.enhancing.take_if(|e| e.id == id) else {
+            return;
+        };
+        self.busy = false;
+        self.progress = None;
+        self.started = None;
+        self.error = false;
+        self.prompt_undo = None;
+        let expanded = match result {
+            // Stop can race the worker's successful final token.
+            _ if self.cancel.load(Ordering::Relaxed) => {
+                self.status = t("취소됨", "Cancelled").into();
+                None
+            }
+            Ok(text) if !text.trim().is_empty() => {
+                let text = text.trim().to_owned();
+                if self.prompt.read(cx).text() == run.original {
+                    self.prompt.update(cx, |p, cx| p.set_text(text.clone(), cx));
+                    self.prompt_undo = Some(run.original);
+                }
+                self.status = t("프롬프트를 확장했습니다", "Prompt enhanced").into();
+                Some(text)
+            }
+            Ok(_) => {
+                self.fail(anyhow::anyhow!(t(
+                    "프롬프트 확장 결과가 비어 있습니다",
+                    "Prompt enhancement returned nothing"
+                )));
+                None
+            }
+            Err(e) => {
+                self.fail(e);
+                None
+            }
+        };
+        // Resolve in place to retain FIFO with independent renders/upscales.
+        // Drop only this rewrite's reservations if there is no usable result.
+        self.queue.retain_mut(|q| {
+            if let Queued::Render { job, after_enhance } = q
+                && *after_enhance == Some(id)
+            {
+                let Some(text) = &expanded else {
+                    return false;
+                };
+                job.prompt.clone_from(text);
+                *after_enhance = None;
+            }
+            true
+        });
+        let next = match expanded {
+            Some(text) if !run.first.is_empty() => {
+                for job in &mut run.first {
+                    job.prompt.clone_from(&text);
+                }
+                self.dispatch(run.first)
+            }
+            _ => self.advance(),
+        };
+        if let Err(e) = next {
+            self.fail(e);
+        }
     }
     /// 작업 하나를 워커로 보내 실행을 시작한다. 나머지는 큐 맨 앞에 되돌려 둔다.
     pub(super) fn dispatch(&mut self, mut jobs: Vec<Job>) -> Result<()> {
@@ -172,7 +287,10 @@ impl Studio {
             .pop_front()
             .context(t("실행할 작업이 없습니다", "No job to run"))?;
         for job in rest.into_iter().rev() {
-            self.queue.push_front(Queued::Render(job));
+            self.queue.push_front(Queued::Render {
+                job,
+                after_enhance: None,
+            });
         }
         self.loading = display_name(&first.model.id);
         self.diffusion_upscale = false;
@@ -263,8 +381,17 @@ impl Studio {
     }
     /// 예약 큐에서 작업 하나를 꺼내 이어서 실행한다.
     pub(super) fn advance(&mut self) -> Result<()> {
+        if matches!(
+            self.queue.front(),
+            Some(Queued::Render {
+                after_enhance: Some(_),
+                ..
+            })
+        ) {
+            return Ok(());
+        }
         match self.queue.pop_front() {
-            Some(Queued::Render(job)) => self.dispatch(vec![job]),
+            Some(Queued::Render { job, .. }) => self.dispatch(vec![job]),
             Some(Queued::Upscale {
                 job,
                 from_result,

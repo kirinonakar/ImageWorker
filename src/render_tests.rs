@@ -10,6 +10,9 @@ mod dropdown_tests;
 #[path = "studio/status_tests.rs"]
 mod status_tests;
 
+#[path = "studio/enhance_queue_tests.rs"]
+mod enhance_queue_tests;
+
 #[core::prelude::v1::test]
 fn oriented_source_fits_window_and_brush_paints_displayed_corner() -> Result<()> {
     let tmp = tempfile::tempdir()?;
@@ -215,7 +218,7 @@ fn source_brush_click_drag_and_job_pixels() -> Result<()> {
         assert_eq!(job.input.as_ref(), Some(&first));
         assert_eq!(job.refs, vec![other.clone()]);
         s.enhance_now(cx, false)?;
-        let Command::Enhance(text) = rx.try_recv()? else { panic!("expected Enhance"); };
+        let Command::Enhance(_, text) = rx.try_recv()? else { panic!("expected Enhance"); };
         assert_eq!(text.images, vec![first.clone(), other.clone()]);
         s.busy = false;
         s.toggle_brush()?;
@@ -388,12 +391,12 @@ fn layout() -> Result<()> {
             } else {
                 s.enhance_now(cx, false)?;
             }
-            let Command::Enhance(text) = rx.try_recv()? else { anyhow::bail!("no Enhance dispatch") };
+            let Command::Enhance(id, text) = rx.try_recv()? else { anyhow::bail!("no Enhance dispatch") };
             assert_eq!(text.images, vec![s.input.clone().unwrap()]);
             assert_eq!(text.region, Some([0.25, 0.25, 0.5, 0.5]));
             assert!(text.system.starts_with(EnhanceMode::Edit.system_prompt()));
             s.cancel.store(true, Ordering::Relaxed);
-            s.event(Event::Enhanced(Ok("Late caption".into())), cx);
+            s.event(Event::Enhanced(id, Ok("Late caption".into())), cx);
             assert_eq!(s.prompt.read(cx).text(), original);
             assert!(!s.busy && rx.try_recv().is_err());
         }

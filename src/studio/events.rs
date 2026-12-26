@@ -30,49 +30,13 @@ impl Studio {
     pub(super) fn event(&mut self, event: Event, cx: &mut Context<Self>) {
         if !matches!(
             event,
-            Event::VideoInfo(..) | Event::Poster(..) | Event::Source(..) | Event::Cleared | Event::Status(..)
+            Event::VideoInfo(..) | Event::Poster(..) | Event::Source(..) | Event::Cleared | Event::Status(..) | Event::Enhanced(..)
         ) {
             self.error = false;
         }
         match event {
             Event::Status(s) => self.stats = s,
-            Event::Enhanced(result) => {
-                self.busy = false;
-                self.progress = None;
-                self.started = None;
-                let generate = self.enhance_generate.take().unwrap_or(false);
-                match result {
-                    _ if self.cancel.load(Ordering::Relaxed) => {
-                        // Stop may race the last token/event: keep the original prompt and never dispatch.
-                        self.prompt_undo = None;
-                        self.status = t("취소됨", "Cancelled").into();
-                    }
-                    Ok(text) if !text.trim().is_empty() => {
-                        let text = text.trim().to_string();
-                        self.prompt.update(cx, |field, cx| field.set_text(text, cx));
-                        if generate {
-                            if let Err(e) = self.start(cx) {
-                                self.fail(e)
-                            }
-                        } else {
-                            self.status = t("프롬프트를 확장했습니다", "Prompt enhanced").into();
-                        }
-                    }
-                    Ok(_) => {
-                        self.prompt_undo = None;
-                        self.error = true;
-                        self.status = t(
-                            "프롬프트 확장 결과가 비어 있습니다",
-                            "Prompt enhancement returned nothing",
-                        )
-                        .into();
-                    }
-                    Err(e) => {
-                        self.prompt_undo = None;
-                        self.fail(e)
-                    }
-                }
-            }
+            Event::Enhanced(id, result) => self.finish_enhance(id, result, cx),
             Event::VideoInfo(path, info) => {
                 if self.video_result && self.result.as_ref() == Some(&path) {
                     self.video_info = Some(info);

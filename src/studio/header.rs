@@ -94,7 +94,13 @@ impl Studio {
                 row()
                     .child(self.monitor())
                     .child(
-                        label(if self.busy {
+                        label(if self.enhancing.is_some() {
+                            if self.queue.is_empty() {
+                                t("●  확장 중", "●  Enhancing").to_string()
+                            } else {
+                                tr!("●  확장 중 · 예약 {}", "●  Enhancing · {} queued", self.queue.len())
+                            }
+                        } else if self.busy {
                             if self.queue.is_empty() {
                                 t("●  생성 중", "●  Generating").to_string()
                             } else {

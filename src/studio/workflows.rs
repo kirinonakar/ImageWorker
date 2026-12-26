@@ -47,7 +47,7 @@ impl Studio {
 
     fn load_workflow(&mut self, name: &str, cx: &mut Context<Self>) -> Result<()> {
         ensure!(
-            self.enhance_generate.is_none(),
+            self.enhancing.is_none(),
             t("프롬프트 확장 중입니다", "Enhancing prompt")
         );
         let w = self

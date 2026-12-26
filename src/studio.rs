@@ -31,7 +31,7 @@ use dimensions::{RATIOS, fmt_num, gcd, mp_text, parse_mp, parse_ratio, size_from
 use gpui::{Context, prelude::*, *};
 use imageworker::{tr, *};
 use inputs::Pick;
-use jobs::Queued;
+use jobs::{Enhancing, Queued};
 use playback::Player;
 use serde_json::json;
 use settings::{SAMPLERS, SCHEDULERS, display_name};
@@ -182,8 +182,8 @@ pub(super) struct Studio {
     settings_open: bool,
     about_open: bool,
     enhance: bool,
-    /// 확장 후 바로 생성을 이어갈지 여부.
-    enhance_generate: Option<bool>,
+    enhancing: Option<Enhancing>,
+    enhance_seq: u64,
     /// 확장으로 덮어쓰기 전 프롬프트. 되돌리기에 사용한다.
     prompt_undo: Option<String>,
     started: Option<Instant>,
@@ -383,7 +383,8 @@ impl Studio {
             settings_open: false,
             about_open: false,
             enhance: false,
-            enhance_generate: None,
+            enhancing: None,
+            enhance_seq: 0,
             prompt_undo: None,
             started: None,
             progress: None,

@@ -16,7 +16,7 @@ use std::{
 pub(super) enum Command {
     Prefetch(Vec<PathBuf>),
     Render(Vec<Job>),
-    Enhance(TextJob),
+    Enhance(u64, TextJob),
     /// 업스케일 작업과, 업스케일 대상이 현재 결과였는지 여부.
     Upscale(UpscaleJob, bool),
     Resize(ResizeJob),
@@ -37,7 +37,7 @@ pub(super) enum Event {
     Poster(PathBuf, image::RgbaImage),
     Source(PathBuf, image::RgbaImage),
     Done(Result<(Value, bool)>, Option<PathBuf>, bool),
-    Enhanced(Result<String>),
+    Enhanced(u64, Result<String>),
     Upscaled(Result<Value>, PathBuf, bool),
     Resized(Result<Value>, ResizeJob),
     Interpolated(Result<PathBuf>),
@@ -99,9 +99,9 @@ pub(super) fn spawn_worker(
                 }
                 Command::Reset => session.clear(),
                 Command::Cuda(cuda) => session.set_cuda(cuda),
-                Command::Enhance(job) => {
+                Command::Enhance(id, job) => {
                     let result = session.generate_text(&job, &stop);
-                    let _ = send.send_blocking(Event::Enhanced(result));
+                    let _ = send.send_blocking(Event::Enhanced(id, result));
                 }
                 Command::Upscale(job, from_result) => {
                     let input = job.input.clone();
