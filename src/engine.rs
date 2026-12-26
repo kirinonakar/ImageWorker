@@ -336,6 +336,11 @@ fn map_generation_weights(model: &Model, adapters: &[(PathBuf, f32, bool)]) -> b
     if let Some(setting) = std::env::var_os("IW_MMAP") {
         return setting != "0";
     }
+    // The LTX transformer and Gemma together can exhaust Windows commit
+    // even on a 32 GiB GPU. Keep their original weights file-backed.
+    if model.family == Family::Ltx25 {
+        return true;
+    }
     if model.id != PIKA_REF {
         return false;
     }
@@ -431,8 +436,34 @@ impl Engine {
                 .as_ref()
                 .map_or((s.width, s.height), |img| img.dimensions())
         };
-        opts.set("width", width)?;
-        opts.set("height", height)?;
+        // T2V and I2V use a half-size draft. FLF2V runs directly at output size.
+        let spatial = j.model.files.get("ltx_spatial").filter(|_| {
+            j.model.family == Family::Ltx25
+                && inputs.refs.is_empty()
+                && width % 64 == 0
+                && height % 64 == 0
+                && width >= 128
+                && height >= 128
+        });
+        let scale = if spatial.is_some() { 2 } else { 1 };
+        opts.set("width", width / scale)?;
+        opts.set("height", height / scale)?;
+        if let Some(path) = spatial {
+            opts.set("hires.enabled", true)?;
+            opts.set("hires.upscaler", "model")?;
+            opts.set("hires.model_path", path.to_string_lossy().as_ref())?;
+            opts.set("hires.scale", 2.0)?;
+            opts.set("hires.steps", 3)?;
+            let sigmas = [0.85_f32, 0.725, 0.4219, 0.];
+            a.check(unsafe {
+                (a.sd_opt_set_floats)(
+                    opts.1.0,
+                    c"hires.sigmas".as_ptr(),
+                    sigmas.as_ptr(),
+                    sigmas.len(),
+                )
+            })?;
+        }
         if j.model.family == Family::Sdxl {
             opts.set("clip_skip", 2)?;
         }
@@ -481,7 +512,13 @@ impl Engine {
                 opts.tensors("ref_images", 3, &refs)?
             } else {
                 opts.tensor("init_image", 3, width, height, rgb)?;
-                if !video {
+                if j.model.family == Family::Ltx25 {
+                    opts.set("strength", s.strength)?;
+                    if let Some(last) = inputs.refs.first() {
+                        opts.tensor("end_image", 3, width, height, last)?;
+                        opts.set("sample.eta", 0.0)?;
+                    }
+                } else if !video {
                     opts.set("strength", s.strength)?
                 }
                 if let Some(mask) = &inputs.mask {
@@ -829,6 +866,9 @@ impl Engine {
         let a = &self.api;
         let opts = a.options(unsafe { (a.sd_ctx_opt_create)() })?;
         for (k, p) in &model.files {
+            if k == "ltx_spatial" {
+                continue;
+            }
             opts.set(k, p.to_string_lossy().as_ref())?
         }
         opts.set("backend", "cuda0")?;

@@ -134,6 +134,13 @@ impl Studio {
             !paths.is_empty(),
             t("이미지를 선택하세요", "Select an image")
         );
+        ensure!(
+            !self.ltx25() || paths.len() <= 2,
+            t(
+                "첫 프레임과 마지막 프레임만 선택하세요",
+                "Select only the first and last frames"
+            )
+        );
         for path in &paths {
             Self::validate_image(path)?;
         }
@@ -149,6 +156,10 @@ impl Studio {
     }
     /// 여러 레퍼런스 선택 상태를 상태 표시줄에 반영한다.
     fn show_reference_status(&mut self) {
+        if self.ltx25() {
+            self.status = self.preview_note();
+            return;
+        }
         let names = self
             .input
             .iter()
@@ -183,6 +194,9 @@ impl Studio {
             self.input(Some(path), cx);
             return;
         } else {
+            if self.ltx25() {
+                self.refs.clear();
+            }
             self.refs.push(path);
         }
         self.switch_view(true);
@@ -204,6 +218,14 @@ impl Studio {
     // Native dialogs run on their own thread; blocking here re-enters the app loop and crashes.
     pub(super) fn pick(&mut self, kind: Pick, cx: &mut Context<Self>) {
         let image = matches!(kind, Pick::Image(_));
+        if !image && !self.cfg_ready {
+            self.fail(anyhow::anyhow!(t(
+                "settings.json을 읽을 수 없어 경로를 변경할 수 없습니다",
+                "Cannot change paths because settings.json could not be read"
+            )));
+            cx.notify();
+            return;
+        }
         let multiple = matches!(kind, Pick::Image(false)) && self.reference();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: image,
@@ -241,31 +263,9 @@ impl Studio {
                         s.error = false;
                         s.status = t("모델 목록을 읽는 중…", "Reading model list…").into();
                     }
-                    Pick::Output => {
-                        let mut updated = s.cfg.clone();
-                        updated.output = path.clone();
-                        match updated.save() {
-                            Ok(()) => {
-                                s.cfg = updated;
-                                s.error = false;
-                                s.status =
-                                    tr!("출력 폴더  ·  {}", "Output folder  ·  {}", path.display());
-                            }
-                            Err(e) => s.fail(e),
-                        }
-                    }
-                    Pick::Cuda => {
-                        let mut updated = s.cfg.clone();
-                        updated.cuda = path.clone();
-                        match updated.save() {
-                            Ok(()) => {
-                                s.cfg = updated;
-                                let _ = s.commands.send(Command::Cuda(path.clone()));
-                                s.error = false;
-                                s.status =
-                                    tr!("CUDA 경로  ·  {}", "CUDA path  ·  {}", path.display());
-                            }
-                            Err(e) => s.fail(e),
+                    Pick::Output | Pick::Cuda => {
+                        if let Err(e) = s.save_path(kind, path) {
+                            s.fail(e);
                         }
                     }
                 }
@@ -274,4 +274,99 @@ impl Studio {
         })
         .detach();
     }
+
+    fn save_path(&mut self, kind: Pick, path: PathBuf) -> Result<()> {
+        ensure!(self.cfg_ready, "settings.json");
+        let mut updated = self.cfg.clone();
+        let status = match kind {
+            Pick::Output => {
+                updated.output = path.clone();
+                tr!("출력 폴더  ·  {}", "Output folder  ·  {}", path.display())
+            }
+            Pick::Cuda => {
+                updated.cuda = path.clone();
+                tr!("CUDA 경로  ·  {}", "CUDA path  ·  {}", path.display())
+            }
+            _ => unreachable!(),
+        };
+        updated.save()?;
+        self.cfg = updated;
+        if matches!(kind, Pick::Cuda) {
+            let _ = self.commands.send(Command::Cuda(path));
+        }
+        self.error = false;
+        self.status = status;
+        Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "render-tests"))]
+#[core::prelude::v1::test]
+fn paths_preserve_settings_after_scan_failure() -> Result<()> {
+    if std::env::var_os("IW_PATH_TEST_CHILD").is_none() {
+        let dir = tempfile::tempdir()?;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .arg("inputs::paths_preserve_settings_after_scan_failure")
+            .env("IMAGEWORKER_HOME", dir.path())
+            .env("IW_PATH_TEST_CHILD", "1")
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
+    let mut app = HeadlessAppContext::new(gpui_platform::current_platform(true).text_system());
+    let settings = Model {
+        id: "demo".into(),
+        family: Family::Sdxl,
+        missing: vec![],
+        files: Default::default(),
+        preset_lora: None,
+    }
+    .defaults();
+    let mut expected = Config {
+        root: home().join("missing"),
+        ..Default::default()
+    };
+    expected.presets.insert("demo".into(), settings.clone());
+    expected.workflows.insert(
+        "saved".into(),
+        Workflow {
+            model: "demo".into(),
+            settings,
+            prompt: "sky".into(),
+            negative: String::new(),
+            count: 1,
+            enhance: false,
+            landscape: false,
+        },
+    );
+    expected.save()?;
+    let handle = app.open_window(size(px(1240.), px(850.)), |_, cx| cx.new(Studio::new))?;
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        app.run_until_parked();
+        if handle.update(&mut app, |s, _, _| s.error)? {
+            break;
+        }
+        assert!(Instant::now() < deadline, "missing scan error");
+        thread::sleep(std::time::Duration::from_millis(10));
+    }
+    handle.update(&mut app, |s, _, _| -> Result<()> {
+        expected.output = home().join("out");
+        s.save_path(Pick::Output, expected.output.clone())?;
+        assert_eq!(json!(Config::read()?), json!(expected));
+        expected.cuda = home().join("cuda");
+        s.save_path(Pick::Cuda, expected.cuda.clone())?;
+        assert_eq!(json!(Config::read()?), json!(expected));
+        Ok(())
+    })??;
+
+    let file = home().join("settings.json");
+    std::fs::write(&file, "{")?;
+    let bad = app.open_window(size(px(1240.), px(850.)), |_, cx| cx.new(Studio::new))?;
+    bad.update(&mut app, |s, _, _| {
+        assert!(s.save_path(Pick::Output, home().join("other")).is_err());
+        assert!(s.save_path(Pick::Cuda, home().join("other")).is_err());
+    })?;
+    assert_eq!(std::fs::read_to_string(file)?, "{");
+    Ok(())
 }

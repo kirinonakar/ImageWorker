@@ -93,7 +93,7 @@ impl Studio {
     /// 업스케일 모델 선택을 저장해 다음 실행에서도 이어지게 한다.
     pub(super) fn remember_upscale(&mut self, id: String) {
         self.settings.upscale = id.clone();
-        if self.cfg.upscale == id {
+        if !self.cfg_ready || self.cfg.upscale == id {
             return;
         }
         let mut updated = self.cfg.clone();
@@ -167,6 +167,13 @@ impl Studio {
         }
         Ok(serde_json::from_value(v)?)
     }
+    pub(super) fn ltx25(&self) -> bool {
+        self.cat
+            .models
+            .get(self.current)
+            .is_some_and(|m| m.family == Family::Ltx25)
+    }
+
     /// 현재 모델이 동영상인지.
     pub(super) fn is_video(&self) -> bool {
         self.cat.models.get(self.current).is_some_and(Model::video)
@@ -176,7 +183,7 @@ impl Studio {
         self.cat
             .models
             .get(self.current)
-            .is_some_and(Model::reference)
+            .is_some_and(Model::multiple_inputs)
     }
     /// 여러 레퍼런스가 선택되어 원본 화면에 모두 표시 중인지.
     pub(super) fn showing_references(&self) -> bool {
@@ -204,6 +211,9 @@ impl Studio {
         if !(seconds.is_finite() && seconds > 0. && fps.is_finite() && fps > 0.) {
             return None;
         }
+        if self.ltx25() {
+            return Some((seconds * fps / 8.).round().clamp(1., 60.) as u32 * 8 + 1);
+        }
         Some(((seconds * fps).round() as i64).clamp(2, 481) as u32)
     }
     /// 프레임 필드를 바꾼다. 이 변경으로 길이가 되돌아 덮이지 않게 표시를 남긴다.
@@ -230,7 +240,7 @@ impl Studio {
         if !(frames.is_finite() && frames > 0. && fps.is_finite() && fps > 0.) {
             return;
         }
-        let text = fmt_num(frames / fps);
+        let text = fmt_num((frames - f32::from(self.ltx25())) / fps);
         self.duration_synced = text.clone();
         if self.duration.read(cx).text().trim() != text.as_str() {
             self.duration.update(cx, |f, cx| f.set_text(text, cx));
@@ -241,7 +251,9 @@ impl Studio {
         self.frames_synced = self.settings.frames.to_string();
         self.fps_synced = self.settings.fps.to_string();
         let seconds = if self.settings.fps > 0 && self.settings.frames > 0 {
-            fmt_num(self.settings.frames as f32 / self.settings.fps as f32)
+            fmt_num(
+                (self.settings.frames - u32::from(self.ltx25())) as f32 / self.settings.fps as f32,
+            )
         } else {
             String::new()
         };

@@ -72,6 +72,7 @@ After an edit, **Brush** on the **Result** tab restores pixels from the input us
 | MiniMax-H3 FL2VA / REF2VA | 20 / 1 | P-H3 encoder + video/audio VAE |
 | `pika_h3_flex_fl2va` | 6 / 1 | FL2VA + Pika Flex LoRA, lcm, 1056×608 (0.6 MP relative to the first frame) |
 | `pika_h3_flex_ref2va` | 6 / 1 | REF2VA + Pika Flex LoRA, lcm, 1056×608 |
+| LTX 2.5 22B Distilled | 8 / 1 | Gemma 4 12B with LTX projection, Conv video VAE, audio VAE, optional spatial ×2 upscaler |
 | Wan 2.2 A14B | 20 / 3.5 | High/Low T2V or I2V pair + UMT5 XXL + Wan 2.1 VAE |
 | `wan2.2_t2v_turbo` | 4 / 1 | Wan A14B Q4_K_M + Lightx2v T2V v2 rank 256, 1280×720, 33 frames |
 | `wan2.2_i2v_turbo` | 4 / 1 | Wan A14B Q4_K_M + Lightx2v I2V 480p rank 256, 1280×720, 49 frames |
@@ -89,6 +90,14 @@ SDXL defaults to 832×1216, Euler Ancestral (`euler_a`), Normal (`normal`) and C
 Kandinsky ImageSR 2.0 reads official weights and ComfyUI BF16/FP8 files without conversion, and requires the FLUX VAE (`ae.safetensors`). Models with only 19 saved timesteps use the lowest usable noise value (0.07) for 1× refinement; 2× and 4× keep their existing settings.
 
 Enable **Hires fix 1.5×** in the SDXL or SD 1.5 settings, pass `--hires-fix` to `generate`, or set `"hires_fix": true` in JSON settings. It defaults to off. The second pass uses nearest-exact latent upscaling, 20 steps, CFG 5 and denoising strength 0.6 with the selected sampler and scheduler.
+
+### LTX 2.5
+
+Use the distilled transformer in `diffusion_models`, `gemma4-12b-with-proj-ltx-2.5-*` in `text_encoders`, and both `ltx-2.5-video-vae-conv-bf16.safetensors` and `ltx-2.5-audio-vae-bf16.safetensors` in `vae`. The native decoder requires the **Conv** video VAE. The original diffusion VAE can stay alongside it.
+
+Select the same model for all three modes. Leave the input empty for T2V, open one image for I2V, or select two images in first/last order for FLF2V. The preview lists the endpoints. In the CLI use `-m ltx25` with `--input first.png --end-image last.png` for FLF2V. In batch or MCP use `"input":"first.png","refs":["last.png"]`.
+
+Defaults are 1280×704, 24 fps and 121 frames. Use dimensions divisible by 32 and 8n+1 frames. With the LTX 2.5 spatial ×2 model in `latent_upscale_models`, T2V and I2V use a half-resolution draft and three refinement steps when both dimensions are divisible by 64 and at least 128. Other sizes and FLF2V use one full-resolution pass. Choose MP4 to keep audio.
 
 ### FILM frame interpolation
 

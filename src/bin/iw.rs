@@ -42,6 +42,9 @@ enum Cmd {
         negative: String,
         #[arg(short, long)]
         input: Option<PathBuf>,
+        /// Last frame for LTX 2.5 (use --input for the first frame)
+        #[arg(long, requires = "input")]
+        end_image: Option<PathBuf>,
         #[arg(long)]
         mask: Option<PathBuf>,
         #[arg(
@@ -201,6 +204,7 @@ fn main() -> Result<()> {
             prompt,
             negative,
             input,
+            end_image,
             mask,
             region,
             output,
@@ -230,6 +234,10 @@ fn main() -> Result<()> {
             ensure!(
                 (1..=100).contains(&count) && (count == 1 || output.is_none()),
                 "count 1..100, explicit output requires count=1"
+            );
+            ensure!(
+                end_image.is_none() || cat.find(&model)?.family == Family::Ltx25,
+                "--end-image requires LTX 2.5"
             );
             let region = if region.is_empty() {
                 None
@@ -287,7 +295,7 @@ fn main() -> Result<()> {
                 prompt,
                 negative,
                 input,
-                refs: Vec::new(),
+                refs: end_image.into_iter().collect(),
                 mask,
                 region,
                 output,
@@ -799,7 +807,7 @@ fn tools() -> Value {
     "input":{"type":"string"},"model":{"type":"string"},"scale":{"type":"number"},"output":{"type":"string"},"output_dir":{"type":"string"},"format":{"type":"string"},"vram":{"type":"number"},"background":{"type":"boolean"}
     }}},
     {"name":"generate","description":"Create or edit a local image or video. For editing supply input path. Mask white edits, black preserves. Region is [x,y,w,h] at output resolution. Output size is settings.width x settings.height in pixels, each 64-4096 and a multiple of 16; video models also require width*height*frames <= 512000000. Omitted width or height uses the model default, saved preset, or input image size. output is the destination file; output_dir is the destination folder for auto-named files. Image png/jpeg/webp, video mp4/webp/avif. background true queues the job and returns a job_id immediately; poll job_status for progress and the result path. Returns output path and seed.","inputSchema":{"type":"object","required":["model","prompt"],"additionalProperties":false,"properties":{
-    "model":{"type":"string"},"prompt":{"type":"string"},"negative":{"type":"string"},"input":{"type":"string"},"mask":{"type":"string"},"region":{"type":"array","items":{"type":"integer"},"minItems":4,"maxItems":4},"output":{"type":"string"},"output_dir":{"type":"string"},"background":{"type":"boolean"},"settings":{"type":"object","properties":props,"additionalProperties":false}
+    "model":{"type":"string"},"prompt":{"type":"string"},"negative":{"type":"string"},"input":{"type":"string"},"refs":{"type":"array","items":{"type":"string"},"description":"Additional reference images. For LTX 2.5 use one last frame with input as first frame."},"mask":{"type":"string"},"region":{"type":"array","items":{"type":"integer"},"minItems":4,"maxItems":4},"output":{"type":"string"},"output_dir":{"type":"string"},"background":{"type":"boolean"},"settings":{"type":"object","properties":props,"additionalProperties":false}
     }}}
     ]})
 }

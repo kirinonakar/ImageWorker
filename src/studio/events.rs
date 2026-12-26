@@ -3,15 +3,14 @@ use super::*;
 impl Studio {
     pub(super) fn scan(&self, root: Option<PathBuf>) {
         let send = self.events.clone();
+        // Only commit the requested root on success. Settings can change during the scan.
+        let mut cfg = self.cfg.clone();
         thread::spawn(move || {
-            let _ = send.send_blocking(Event::Loaded((|| {
-                let mut cfg = Config::read()?;
-                if let Some(path) = root {
-                    cfg.root = path;
-                }
-                let cat = cfg.catalog()?;
-                Ok((cfg, cat))
-            })()));
+            if let Some(path) = root {
+                cfg.root = path;
+            }
+            let result = cfg.catalog().map(|cat| (cfg.root, cat));
+            let _ = send.send_blocking(Event::Loaded(result));
         });
     }
     pub(super) fn event(&mut self, event: Event, cx: &mut Context<Self>) {
@@ -90,19 +89,14 @@ impl Studio {
                     ));
                 }
             }
-            Event::Loaded(Ok((cfg, cat))) => {
+            Event::Loaded(Ok((root, cat))) => {
+                let root_changed = self.cfg.root != root;
+                self.cfg.root = root;
                 self.current = cat
                     .models
                     .iter()
-                    .position(|m| m.id == cfg.last)
+                    .position(|m| m.id == self.cfg.last)
                     .unwrap_or_default();
-                self.cfg = cfg;
-                let _ = self.commands.send(Command::Cuda(self.cfg.cuda.clone()));
-                apply_language(self.cfg.lang.as_deref());
-                if let Some(mp) = self.cfg.resize_mp.filter(|v| v.is_finite() && *v > 0.) {
-                    self.resize_mp
-                        .update(cx, |f, cx| f.set_text(fmt_num(mp), cx));
-                }
                 self.cat = cat;
                 self.model_editor = None;
                 if self.cat.models.is_empty() {
@@ -117,9 +111,7 @@ impl Studio {
                         self.cat.loras.len()
                     );
                 }
-                if Config::read().is_ok_and(|c| c.root != self.cfg.root)
-                    && let Err(e) = self.cfg.save()
-                {
+                if root_changed && let Err(e) = self.cfg.save() {
                     self.fail(e)
                 }
             }

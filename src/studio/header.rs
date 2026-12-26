@@ -131,8 +131,7 @@ impl Studio {
                             let en = !english();
                             s.cfg.lang = Some(if en { "en" } else { "ko" }.into());
                             apply_language(s.cfg.lang.as_deref());
-                            // Loaded 이전에 저장하면 기본 설정으로 덮어쓰므로 막는다.
-                            if !s.cat.models.is_empty()
+                            if s.cfg_ready
                                 && let Err(e) = s.cfg.save()
                             {
                                 s.fail(e)

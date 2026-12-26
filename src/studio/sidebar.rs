@@ -10,6 +10,43 @@ pub(super) fn matches_search<const N: usize>(fields: [&str; N], terms: &[&str]) 
         .all(|term| fields.iter().any(|field| field.contains(term)))
 }
 
+fn model_tag(m: &Model) -> Option<&'static str> {
+    if m.video() {
+        Some("video")
+    } else if m.reference() || m.id.to_lowercase().contains("inpaint") {
+        Some("edit")
+    } else {
+        None
+    }
+}
+
+fn model_badge(m: &Model) -> Option<Div> {
+    let name = model_tag(m)?;
+    let (bg, fg) = if m.video() {
+        (0x3f345f, 0xdac2ff)
+    } else {
+        (0x174440, 0x91e8d6)
+    };
+    Some(
+        label(name)
+            .flex_none()
+            .rounded(px(4.))
+            .px(px(6.))
+            .py(px(1.))
+            .text_size(px(11.))
+            .bg(rgb(bg))
+            .text_color(rgb(fg)),
+    )
+}
+
+fn model_family(m: &Model) -> String {
+    if m.family == Family::Ltx25 {
+        "LTX 2.5".into()
+    } else {
+        format!("{:?}", m.family)
+    }
+}
+
 impl Studio {
     pub(super) fn pair(&self, a: (&str, &str), b: (&str, &str)) -> Div {
         let item = |(k, label_text): (&str, &str)| {
@@ -204,7 +241,16 @@ impl Studio {
                 .overflow_y_scroll();
             if models {
                 for (i, m) in self.cat.models.iter().enumerate() {
-                    if !matches_search([&format!("{:?}", m.family), &m.id], &terms) {
+                    let family = model_family(m);
+                    if !matches_search(
+                        [
+                            &family,
+                            &m.id,
+                            model_tag(m).unwrap_or_default(),
+                            &format!("{:?}", m.family),
+                        ],
+                        &terms,
+                    ) {
                         continue;
                     }
                     let ready = self.cfg.missing_count(&self.cat, &m.id) == 0;
@@ -222,16 +268,10 @@ impl Studio {
                             }))
                             .hover(|d| d.bg(rgb(0x354455)))
                             .child(
-                                label(format!(
-                                    "{:?}  {}",
-                                    m.family,
-                                    if ready {
-                                        ""
-                                    } else {
-                                        t("· 누락", "· missing")
-                                    }
-                                ))
-                                .text_color(rgb(ACCENT)),
+                                row()
+                                    .child(label(family).text_color(rgb(ACCENT)))
+                                    .children(model_badge(m))
+                                    .when(!ready, |r| r.child(label(t("· 누락", "· missing")))),
                             )
                             .child(row().child(model_files::availability(ready))
                                 .child(div().flex_1().min_w_0().text_size(px(12.)).child(m.id.clone())))
@@ -324,7 +364,7 @@ impl Studio {
         }
         let mut col = col.overflow_y_scroll();
         let desc = model
-            .map(|m| format!("{:?}", m.family))
+            .map(model_family)
             .unwrap_or_else(|| t("폴더 선택", "Select folder").into());
         col = col
             .child(
@@ -343,6 +383,7 @@ impl Studio {
                     .hover(|d| d.bg(rgb(0x364457)))
                     .when_some(model, |d, m| {
                         d.tooltip(tip(m.id.clone()))
+                            .children(model_badge(m))
                             .child(model_files::availability(self.cfg.missing_count(&self.cat, &m.id) == 0))
                     })
                     .child(
@@ -580,4 +621,56 @@ impl Studio {
         )
         .child(label(self.cfg.root.to_string_lossy().to_string()).text_size(px(11.)))
     }
+}
+
+#[cfg(all(test, feature = "render-tests"))]
+#[core::prelude::v1::test]
+fn ltx_inputs_and_model_tags() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let first = dir.path().join("first.png");
+    let last = dir.path().join("last.png");
+    for path in [&first, &last] {
+        image::RgbImage::new(64, 64).save(path)?;
+    }
+    let mut app = HeadlessAppContext::new(gpui_platform::current_platform(true).text_system());
+    let handle = app.open_window(size(px(1240.), px(850.)), |_, cx| {
+        cx.new(|cx| {
+            let cfg = Config {
+                root: dir.path().into(),
+                output: dir.path().into(),
+                ..Default::default()
+            };
+            let s = Studio::with_config(Ok(cfg), cx);
+            s.events.close();
+            s
+        })
+    })?;
+    handle.update(&mut app, |s, _, cx| -> Result<()> {
+        let mut model = Model {
+            id: "demo".into(),
+            family: Family::Sdxl,
+            files: Default::default(),
+            missing: vec![],
+            preset_lora: None,
+        };
+        assert_eq!(model_tag(&model), None);
+        model.family = Family::QwenImage21;
+        assert_eq!(model_tag(&model), Some("edit"));
+        model.family = Family::Ltx25;
+        assert_eq!(model_tag(&model), Some("video"));
+        s.cat.models = vec![model.clone()];
+        s.load(model.defaults(), cx);
+        s.prompt.update(cx, |f, cx| f.set_text("waves", cx));
+        assert_eq!(s.frames_from_duration("5", cx), Some(121));
+        assert!(s.jobs(cx)?[0].input.is_none());
+        s.set_image(first.clone(), false, cx)?;
+        assert!(s.jobs(cx)?[0].refs.is_empty());
+        s.set_references(vec![first.clone(), last.clone()], cx)?;
+        let job = s.jobs(cx)?.remove(0);
+        assert_eq!(job.input, Some(first));
+        assert_eq!(job.refs, [last]);
+        assert!(s.preview_note().contains("first.png → last.png"));
+        Ok(())
+    })??;
+    Ok(())
 }

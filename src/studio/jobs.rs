@@ -112,7 +112,7 @@ impl Studio {
             ]
         });
         let prompt = self.prompt.read(cx).text();
-        let refs = if model.reference() {
+        let refs = if model.multiple_inputs() {
             self.refs.clone()
         } else {
             Vec::new()

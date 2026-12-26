@@ -228,6 +228,23 @@ impl Studio {
                 "Editing the selected region only",
             )
             .into()
+        } else if self.ltx25() {
+            match (&self.input, self.refs.first()) {
+                (Some(first), Some(last)) => format!(
+                    "FLF2V  ·  {} → {}",
+                    first.file_name().unwrap_or_default().to_string_lossy(),
+                    last.file_name().unwrap_or_default().to_string_lossy()
+                ),
+                (Some(first), None) => format!(
+                    "I2V  ·  {}",
+                    first.file_name().unwrap_or_default().to_string_lossy()
+                ),
+                _ => t(
+                    "T2V  ·  이미지 1장은 시작, 2장은 시작과 끝 프레임",
+                    "T2V  ·  Open one image for I2V or two for first and last frames",
+                )
+                .into(),
+            }
         } else if self.reference() && !self.refs.is_empty() {
             tr!(
                 "레퍼런스 {}장  ·  선택한 이미지를 모두 사용합니다",

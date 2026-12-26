@@ -487,6 +487,7 @@ pub enum Family {
     MiniMaxH3,
     MiniMaxH3Image,
     Wan22,
+    Ltx25,
     Anima,
 }
 use Family::*;
@@ -533,13 +534,16 @@ impl Model {
                 1., 0.984753, 0.967905, 0.951688, 0.925372, 0.881923, 0.810083, 0.528718, 0.,
             ],
             PIKA_FL | PIKA_REF => &[1., 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0.],
+            _ if self.family == Ltx25 => &[
+                1., 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875, 0.,
+            ],
             _ => return None,
         };
         (s.scheduler == "auto" && s.steps as usize + 1 == values.len()).then_some(values)
     }
 
     pub fn video(&self) -> bool {
-        matches!(self.family, Wan22 | MiniMaxH3)
+        matches!(self.family, Wan22 | MiniMaxH3 | Ltx25)
     }
     /// 선택 영역만 다시 그릴 때 주변을 함께 잘라 확대한 뒤 원본에 합성하는지.
     pub fn crop_edit(&self) -> bool {
@@ -550,6 +554,10 @@ impl Model {
     pub fn hires_fix_supported(&self) -> bool {
         matches!(self.family, Sdxl | Sd15)
     }
+    pub fn multiple_inputs(&self) -> bool {
+        self.family == Ltx25 || self.reference()
+    }
+
     pub fn reference(&self) -> bool {
         matches!(
             self.family,
@@ -596,12 +604,14 @@ impl Model {
             MiniMaxH3 => (20, 1.),
             MiniMaxH3Image => (6, 1.),
             Wan22 => (20, 3.5),
+            Ltx25 => (8, 1.),
             Anima if turbo => (8, 1.),
             Anima => (30, 4.),
         };
         let (width, height, frames, fps) = match self.family {
             MiniMaxH3 => (1056, 608, 56, 24),
             Wan22 => (832, 480, 81, 16),
+            Ltx25 => (1280, 704, 121, 24),
             // R13 uses the 1216 × 832 latent preset with invert enabled.
             Sdxl => (832, 1216, 1, 24),
             Sd15 => (512, 512, 1, 24),
@@ -615,7 +625,7 @@ impl Model {
             strength: if self.family == Sdxl { 0.45 } else { 0.65 },
             seed: -1,
             sampler: match self.family {
-                Sdxl => "euler_a",
+                Sdxl | Ltx25 => "euler_a",
                 Sd15 => "dpm++2m",
                 Anima => "euler",
                 _ => "auto",
@@ -640,6 +650,9 @@ impl Model {
             upscale: String::new(),
             upscale_scale: 2.,
         };
+        if self.family == Ltx25 {
+            settings.strength = 0.7;
+        }
         if let Some(name) = &self.preset_lora {
             if self.wan_turbo() {
                 settings.width = 1280;
@@ -727,6 +740,7 @@ impl Catalog {
             "text_encoders",
             "vae",
             "loras",
+            "latent_upscale_models",
             "upscale_models",
             "upscalers",
             "esrgan",
@@ -826,6 +840,8 @@ impl Catalog {
                 Flux3Klein
             } else if n.contains("krea2") {
                 Krea2
+            } else if n.starts_with("ltx-2.5-22b-distilled") {
+                Ltx25
             } else if n.contains("minimax_h3_image") {
                 MiniMaxH3Image
             } else if n.contains("minimax_h3") {
@@ -888,6 +904,10 @@ impl Catalog {
                     }
                     Flux3Klein => ("qwen3vl_4b", "flux2-vae"),
                     Krea2 => ("qwen3vl_4b", "wan_2.1_vae"),
+                    Ltx25 => {
+                        part("audio_vae_path", "ltx-2.5-audio-vae-");
+                        ("gemma4-12b-with-proj-ltx-2.5-", "ltx-2.5-video-vae-conv-")
+                    }
                     MiniMaxH3 => {
                         part("audio_vae_path", "minimax_h3_audio_vae");
                         ("p-h3-image_text_encoder", "minimax_h3_video_vae")
@@ -903,6 +923,13 @@ impl Catalog {
                     part("llm_path", llm)
                 }
                 part("vae_path", vae);
+                if family == Ltx25
+                    && let Some((_, path)) = parts
+                        .iter()
+                        .find(|(name, _)| name.starts_with("ltx-2.5-latent-spatial-upscaler-x2-"))
+                {
+                    m.files.insert("ltx_spatial".into(), path.clone());
+                }
                 if family == MossImage {
                     for (key, name, file) in [
                         ("llm_path", MOSS_LLM, &cat.moss_llm),
@@ -1071,7 +1098,7 @@ impl Catalog {
         let mut job = self.enhance_job(prompt, vram, model.enhance_mode(input.is_some()))?;
         if let Some(primary) = input {
             job.images.push(primary.to_owned());
-            if model.reference() {
+            if model.multiple_inputs() {
                 job.images.extend_from_slice(refs);
             }
             if !model.video() {
@@ -1300,7 +1327,7 @@ impl Job {
         );
         s.validate(m)?;
         ensure!(
-            self.refs.is_empty() || m.reference(),
+            self.refs.is_empty() || m.multiple_inputs(),
             "{}",
             tr!(
                 "레퍼런스 이미지는 레퍼런스 모델에서만 지정할 수 있습니다",
@@ -1313,6 +1340,14 @@ impl Job {
             tr!(
                 "첫 번째 레퍼런스 이미지는 input으로 지정하세요",
                 "Specify the first reference image as input"
+            )
+        );
+        ensure!(
+            m.family != Ltx25 || self.refs.len() <= 1,
+            "{}",
+            tr!(
+                "LTX 2.5는 첫 프레임과 마지막 프레임만 받습니다",
+                "LTX 2.5 accepts only the first and last frames"
             )
         );
         let edit = self.mask.is_some() || self.region.is_some();
@@ -1568,6 +1603,16 @@ impl Settings {
                 "steps / cfg / strength / vram / seed out of range"
             )
         );
+        if m.family == Ltx25 {
+            ensure!(
+                s.width % 32 == 0 && s.height % 32 == 0 && s.frames % 8 == 1,
+                "{}",
+                tr!(
+                    "LTX 2.5는 가로·세로 32의 배수, 프레임 수 8n+1이 필요합니다",
+                    "LTX 2.5 requires multiples of 32 and 8n+1 frames"
+                )
+            );
+        }
         if m.video() {
             ensure!(
                 matches!(s.format.as_str(), "mp4" | "webp" | "avif")
@@ -1680,6 +1725,57 @@ pub fn upscaler_architecture(path: &Path) -> Option<(&'static str, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ltx25_workflows() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        for file in [
+            "diffusion_models/ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors",
+            "text_encoders/gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors",
+            "vae/ltx-2.5-video-vae-bf16.safetensors",
+            "vae/ltx-2.5-audio-vae-bf16.safetensors",
+            "latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors",
+        ] {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, [])?;
+        }
+        let conv = root.join("vae/ltx-2.5-video-vae-conv-bf16.safetensors");
+        assert_eq!(
+            Catalog::scan(root)?.find("ltx25")?.missing,
+            ["ltx-2.5-video-vae-conv-"]
+        );
+        fs::write(&conv, [])?;
+        let cat = Catalog::scan(root)?;
+        let model = cat.find("ltx25")?;
+        assert!(model.video() && model.multiple_inputs() && !model.reference());
+        assert_eq!(model.files["vae_path"], conv);
+        assert!(model.files.contains_key("ltx_spatial"));
+        let cfg = Config::read_from(root)?;
+        let input = root.join("input.png");
+        image::RgbImage::new(16, 9).save(&input)?;
+        for count in 0..=3usize {
+            let job = Request {
+                model: model.id.clone(),
+                prompt: "test".into(),
+                input: (count > 0).then(|| input.clone()),
+                refs: vec![input.clone(); count.saturating_sub(1)],
+                ..Default::default()
+            }
+            .job(&cat, &cfg);
+            if count == 3 {
+                assert!(job.is_err());
+                continue;
+            }
+            let mut s = job?.settings;
+            assert_eq!((s.steps, s.cfg, s.frames, s.fps), (8, 1., 121, 24));
+            assert_eq!(model.sigmas(&s).unwrap().len(), 9);
+            s.frames = 120;
+            assert!(s.validate(model).is_err());
+        }
+        Ok(())
+    }
+
     #[test]
     fn wan_turbo_workflows() -> Result<()> {
         let dir = tempfile::tempdir()?;

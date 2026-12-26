@@ -65,6 +65,7 @@ enum Page {
 
 pub(super) struct Studio {
     cfg: Config,
+    cfg_ready: bool,
     cat: Catalog,
     current: usize,
     page: Page,
@@ -184,7 +185,12 @@ pub(super) struct Studio {
     cancel: Arc<AtomicBool>,
 }
 impl Studio {
+    #[cfg(all(test, feature = "render-tests"))]
     pub(super) fn new(cx: &mut Context<Self>) -> Self {
+        Self::with_config(Config::read(), cx)
+    }
+
+    pub(super) fn with_config(config: Result<Config>, cx: &mut Context<Self>) -> Self {
         let (tx, rx) = mpsc::channel();
         let (events, inbox) = async_channel::unbounded();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -197,7 +203,10 @@ impl Studio {
             }
         })
         .detach();
-        let cfg = Config::default();
+        let (cfg, read_error) = match config {
+            Ok(cfg) => (cfg, None),
+            Err(e) => (Config::default(), Some(e)),
+        };
         let settings = Model {
             id: String::new(),
             family: Family::ZImageTurbo,
@@ -209,8 +218,12 @@ impl Studio {
         let search = field("", cx);
         cx.observe(&search, |_, _, cx| cx.notify()).detach();
         let mp = field("1", cx);
-        let resize_mp = field("2", cx);
+        let saved_mp = cfg.resize_mp.filter(|v| v.is_finite() && *v > 0.);
+        let resize_mp = field(fmt_num(saved_mp.unwrap_or(2.)), cx);
         cx.observe(&resize_mp, |s, ev, cx| {
+            if !s.cfg_ready {
+                return;
+            }
             let Some(mp) = parse_mp(&ev.read(cx).text()) else {
                 return;
             };
@@ -272,6 +285,7 @@ impl Studio {
             ratio,
             duration,
             cfg,
+            cfg_ready: read_error.is_none(),
             cat: Catalog::default(),
             current: 0,
             page: Page::Controls,
@@ -369,7 +383,12 @@ impl Studio {
             cancel,
         };
         s.load(settings, cx);
-        s.scan(None);
+        if let Some(e) = read_error {
+            s.fail(e);
+        } else {
+            let _ = s.commands.send(Command::Cuda(s.cfg.cuda.clone()));
+            s.scan(None);
+        }
         s
     }
 }

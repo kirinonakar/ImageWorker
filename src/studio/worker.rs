@@ -1,7 +1,7 @@
 use super::{jobs::ResizeJob, playback::VideoData};
 use anyhow::Result;
 use async_channel::Sender;
-use imageworker::{Catalog, Config, Job, TextJob, UpscaleJob, media, session::Session, sysmon};
+use imageworker::{Catalog, Job, TextJob, UpscaleJob, media, session::Session, sysmon};
 use serde_json::{Value, json};
 use std::{
     path::PathBuf,
@@ -30,7 +30,7 @@ pub(super) enum Command {
     Reset,
 }
 pub(super) enum Event {
-    Loaded(Result<(Config, Catalog)>),
+    Loaded(Result<(PathBuf, Catalog)>),
     Progress(String),
     VideoInfo(PathBuf, media::VideoInfo),
     Poster(PathBuf, image::RgbaImage),

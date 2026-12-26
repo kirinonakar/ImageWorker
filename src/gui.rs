@@ -12,8 +12,8 @@ fn main() {
         let height = display.map_or(860., |s| (f32::from(s.height) * 0.88).clamp(650., 1020.));
         let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
         // 저장된 언어를 창 생성 전에 적용해 첫 프레임부터 올바른 언어로 그린다.
-        let saved = Config::read().ok().and_then(|c| c.lang);
-        apply_language(saved.as_deref());
+        let config = Config::read();
+        apply_language(config.as_ref().ok().and_then(|c| c.lang.as_deref()));
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit()
@@ -30,7 +30,7 @@ fn main() {
                 }),
                 ..Default::default()
             },
-            |_, cx| cx.new(Studio::new),
+            move |_, cx| cx.new(|cx| Studio::with_config(config, cx)),
         );
         cx.spawn(async move |cx| {
             if let Err(e) = opening.await {
