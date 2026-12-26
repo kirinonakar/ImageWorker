@@ -12,7 +12,14 @@ impl Studio {
     /// 하단 썸네일 목록에 경로를 추가한다. 이미 있으면 맨 앞으로 옮긴다.
     pub(super) fn remember(&mut self, path: PathBuf, video: bool) {
         self.history.retain(|(p, _)| p != &path);
-        self.history.insert(0, (path, video));
+        let kind = if video || film::is_video(&path) {
+            HistoryKind::Video
+        } else if playback::animation::animated(&path) {
+            HistoryKind::Animation
+        } else {
+            HistoryKind::Image
+        };
+        self.history.insert(0, (path, kind));
         self.history.truncate(12);
         // 목록에서 밀려난 동영상 썸네일은 버린다.
         self.thumbs

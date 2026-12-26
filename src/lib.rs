@@ -517,7 +517,7 @@ impl Model {
             return None;
         }
         let (w, h) = media::dimensions(path).ok()?;
-        let scale = (0.6 * 1024.0 * 1024.0 / (w as f64 * h as f64)).sqrt();
+        let scale = (0.98 * 1024.0 * 1024.0 / (w as f64 * h as f64)).sqrt();
         let snap = |x: u32| ((x as f64 * scale / 32.).round_ties_even() as u32).clamp(2, 128) * 32;
         Some((snap(w), snap(h)))
     }
@@ -644,7 +644,9 @@ impl Model {
             vram: 0.,
             tile: self.video(),
             sage: false,
-            batched_cfg: false,
+            // At the SD 1.5 preset resolution, batching CFG saves a second
+            // UNet dispatch. SDXL performed better with separate branches.
+            batched_cfg: self.family == Sd15,
             hires_fix: false,
             loras: vec![],
             upscale: String::new(),
@@ -683,8 +685,8 @@ impl Model {
                 settings.steps = 8;
                 settings.sampler = "er_sde".into();
             } else {
-                settings.width = 1056;
-                settings.height = 608;
+                settings.width = 1344;
+                settings.height = 768;
                 settings.frames = 124;
                 settings.steps = 6;
                 settings.sampler = "lcm".into();
@@ -1859,8 +1861,8 @@ mod tests {
         image::RgbImage::new(16, 9).save(&input)?;
         for (id, sampler, steps, size) in [
             (PH3, "er_sde", 8, (3360, 2496)),
-            (PIKA_FL, "lcm", 6, (1056, 608)),
-            (PIKA_REF, "lcm", 6, (1056, 608)),
+            (PIKA_FL, "lcm", 6, (1344, 768)),
+            (PIKA_REF, "lcm", 6, (1344, 768)),
         ] {
             let job = Request {
                 model: id.into(),
@@ -1875,6 +1877,8 @@ mod tests {
                 m.files["llm_path"].ends_with("p-h3-image_text_encoder_int8_convrot.safetensors")
             );
             assert_eq!(m.reference(), id != PIKA_FL);
+            let defaults = m.defaults();
+            assert_eq!((defaults.width, defaults.height), size);
             assert_eq!((s.width, s.height), size);
             assert_eq!(s.sampler, sampler);
             assert_eq!(s.steps, steps);

@@ -64,6 +64,7 @@ impl Studio {
         let hires_fix_ok = m.hires_fix_supported();
         self.cfg.last = m.id.clone();
         self.load(self.cfg.settings(m), cx);
+        self.prefetch_selected();
         if !hires_fix_ok {
             self.settings.hires_fix = false;
         }
@@ -74,6 +75,18 @@ impl Studio {
             self.fail(e)
         }
     }
+    pub(super) fn prefetch_selected(&self) {
+        if !self.busy {
+            let files = self
+                .cat
+                .models
+                .get(self.current)
+                .map(|model| prefetch::paths(model, &self.settings, &self.cat))
+                .unwrap_or_default();
+            let _ = self.commands.send(Command::Prefetch(files));
+        }
+    }
+
     pub(super) fn activate_model(&mut self, i: usize) {
         self.current = i;
         if self.cat.models[i].video() {
@@ -83,9 +96,6 @@ impl Studio {
         }
         self.page = Page::Controls;
         let m = &self.cat.models[i];
-        if !self.busy {
-            let _ = self.commands.send(Command::Prefetch(prefetch::paths(m)));
-        }
         self.status = if m.missing.is_empty() {
             m.id.clone()
         } else {

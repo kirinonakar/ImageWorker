@@ -1,5 +1,20 @@
 use super::*;
 
+fn toggle_maximize() {
+    use windows_sys::Win32::UI::{
+        Input::KeyboardAndMouse::GetActiveWindow,
+        WindowsAndMessaging::{IsZoomed, SW_MAXIMIZE, SW_RESTORE, ShowWindowAsync},
+    };
+    // GPUI's Windows zoom_window only maximizes.
+    unsafe {
+        let hwnd = GetActiveWindow();
+        if !hwnd.is_null() {
+            let command = if IsZoomed(hwnd) != 0 { SW_RESTORE } else { SW_MAXIMIZE };
+            ShowWindowAsync(hwnd, command);
+        }
+    }
+}
+
 fn apply_dark_titlebar() -> bool {
     #[link(name = "user32")]
     unsafe extern "system" {
@@ -82,6 +97,13 @@ impl Studio {
                 cx.notify()
             }))
             .capture_key_down(cx.listener(|s, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "f11" && event.keystroke.modifiers == Modifiers::default() {
+                    cx.stop_propagation();
+                    if !event.is_held {
+                        toggle_maximize();
+                    }
+                    return;
+                }
                 if event.keystroke.key == "enter" && event.keystroke.modifiers.control {
                     cx.stop_propagation();
                     let result = if s.busy { s.enqueue(cx) } else { s.run(cx) };

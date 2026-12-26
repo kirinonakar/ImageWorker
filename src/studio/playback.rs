@@ -1,5 +1,5 @@
 use super::*;
-mod animation;
+pub(super) mod animation;
 
 struct PlaybackFrame {
     pixels: image::RgbaImage,
@@ -711,6 +711,7 @@ fn autoplay_on_open_and_stop_on_replace() -> Result<()> {
             let previous = std::mem::replace(&mut s.events, tx);
             s.set_image(path.clone(), false, cx)?;
             s.events = previous;
+            assert!(s.history[0].1 == HistoryKind::Animation);
             assert!(s.source && s.input.as_ref() == Some(&path));
             assert!(s.player.as_ref().is_some_and(|p| p.playing && p.animation));
             let deadline = Instant::now() + Duration::from_secs(10);
@@ -727,6 +728,8 @@ fn autoplay_on_open_and_stop_on_replace() -> Result<()> {
             }
             let old_seq = s.player_seq;
             s.set_image(still.clone(), false, cx)?;
+            assert!(s.history[0].1 == HistoryKind::Image);
+            assert!(s.history[1].1 == HistoryKind::Animation);
             assert!(s.tick(old_seq, s.tick_seq, cx).is_none());
             assert!(s.player.is_none());
             s.show_video(path.clone(), "");

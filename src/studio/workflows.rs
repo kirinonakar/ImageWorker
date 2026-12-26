@@ -88,6 +88,7 @@ impl Studio {
         self.activate_model(i);
         // Restore exact dimensions and upscaler, skipping automatic input and preset overrides.
         self.load_fields(w.settings, cx);
+        self.prefetch_selected();
         self.prompt.update(cx, |f, cx| f.set_text(w.prompt, cx));
         self.negative.update(cx, |f, cx| f.set_text(w.negative, cx));
         self.prompt_undo = None;

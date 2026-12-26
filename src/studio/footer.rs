@@ -44,9 +44,9 @@ impl Studio {
         row()
             .flex_none()
             .overflow_hidden()
-            .children(self.history.iter().enumerate().map(|(i, (p, video))| {
+            .children(self.history.iter().enumerate().map(|(i, (p, kind))| {
                 let path = p.clone();
-                let video = *video;
+                let video = *kind == HistoryKind::Video;
                 // 선택한 입력과 레퍼런스 이미지 썸네일을 모두 강조한다.
                 let active = self.selected_input(p);
                 div()
@@ -79,7 +79,7 @@ impl Studio {
                             None => style(img(path.clone())).into_any_element(),
                         }
                     })
-                    .when(video, |d| {
+                    .when(*kind != HistoryKind::Image, |d| {
                         d.child(
                             div()
                                 .absolute()

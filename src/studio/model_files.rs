@@ -137,6 +137,8 @@ impl Studio {
         self.current = index.unwrap_or_default();
         if index.is_none() && !self.cat.models.is_empty() {
             self.select(self.current, cx);
+        } else {
+            self.prefetch_selected();
         }
         let mut editor = Editor::default();
         if self.cat.combinations.contains_key(&selected) {

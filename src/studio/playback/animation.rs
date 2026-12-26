@@ -19,7 +19,7 @@ fn gif_metadata(path: &Path) -> Result<gif::Decoder<BufReader<File>>> {
     Ok(options.read_info(BufReader::new(File::open(path)?))?)
 }
 
-pub(super) fn animated(path: &Path) -> bool {
+pub(in crate::studio) fn animated(path: &Path) -> bool {
     if is_gif(path) {
         return gif_metadata(path).is_ok_and(|mut reader| {
             matches!(reader.next_frame_info(), Ok(Some(_)))

@@ -1,6 +1,6 @@
 //! Ask Windows to bring the selected model into reclaimable file pages while
 //! the user edits the prompt. No CUDA allocations or persistent model copies.
-use imageworker::{Family, Model, sysmon};
+use imageworker::{Catalog, Model, Settings, sysmon};
 use std::{
     fs::File,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -12,20 +12,39 @@ use std::{
 };
 use windows_sys::Win32::System::{Memory::*, Threading::GetCurrentProcess};
 
-pub(super) fn paths(model: &Model) -> Vec<PathBuf> {
-    if model.family != Family::Ltx25 || !model.missing.is_empty() {
+pub(super) fn paths(model: &Model, settings: &Settings, cat: &Catalog) -> Vec<PathBuf> {
+    if !model.missing.is_empty() {
         return Vec::new();
     }
-    [
+    // Read small conditioning components first. A unified checkpoint can
+    // supply more than one component, including through manual overrides.
+    let mut paths = Vec::new();
+    for key in [
+        "model_path",
+        "clip_l_path",
+        "clip_g_path",
+        "t5xxl_path",
         "llm_path",
+        "high_noise_diffusion_model_path",
         "diffusion_model_path",
         "ltx_spatial",
         "vae_path",
         "audio_vae_path",
-    ]
-    .into_iter()
-    .filter_map(|key| model.files.get(key).cloned())
-    .collect()
+    ] {
+        if let Some(path) = model.files.get(key)
+            && !paths.contains(path)
+        {
+            paths.push(path.clone());
+        }
+    }
+    for adapter in &settings.loras {
+        if let Some(path) = cat.loras.get(&adapter.name)
+            && !paths.contains(path)
+        {
+            paths.push(path.clone());
+        }
+    }
+    paths
 }
 
 // The worker owns the only strong reference. Starting a job or changing
@@ -52,7 +71,10 @@ pub(super) fn start(paths: Vec<PathBuf>) -> Option<Arc<()>> {
                     continue;
                 }
                 budget -= meta.len();
-                hint(&file, meta.len() as usize, || weak.strong_count() > 0);
+                hint(&file, meta.len() as usize, || {
+                    weak.strong_count() > 0
+                        && sysmon::available_host_memory().is_some_and(|(ram, _)| ram >= 6 << 30)
+                });
             }
         })
         .ok()?;
@@ -85,6 +107,43 @@ fn hint(file: &File, len: usize, active: impl Fn() -> bool) -> usize {
     }
     unsafe { UnmapViewOfFile(view) };
     offset
+}
+
+#[cfg(test)]
+#[test]
+fn selected_components_and_adapters_are_unique_and_ordered() {
+    let mut cat = Catalog::default();
+    cat.loras.insert("turbo".into(), "adapter".into());
+    let mut model = Model {
+        id: "test".into(),
+        family: imageworker::Family::Wan22,
+        files: [
+            ("high_noise_diffusion_model_path", "high"),
+            ("diffusion_model_path", "low"),
+            ("t5xxl_path", "text"),
+            ("vae_path", "vae"),
+            ("clip_l_path", "text"),
+        ]
+        .into_iter()
+        .map(|(k, p)| (k.into(), p.into()))
+        .collect(),
+        missing: vec![],
+        preset_lora: None,
+    };
+    let mut settings = model.defaults();
+    for high in [false, true] {
+        settings.loras.push(imageworker::Lora {
+            name: "turbo".into(),
+            weight: 1.,
+            high,
+        });
+    }
+    assert_eq!(
+        paths(&model, &settings, &cat),
+        ["text", "high", "low", "vae", "adapter"].map(PathBuf::from)
+    );
+    model.missing.push("missing".into());
+    assert!(paths(&model, &settings, &cat).is_empty());
 }
 
 #[cfg(test)]

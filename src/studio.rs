@@ -55,6 +55,13 @@ use widgets::{
 use worker::{Command, Event, spawn_monitor, spawn_worker};
 
 #[derive(Clone, Copy, PartialEq)]
+enum HistoryKind {
+    Image,
+    Animation,
+    Video,
+}
+
+#[derive(Clone, Copy, PartialEq)]
 enum Page {
     Controls,
     Models,
@@ -104,7 +111,7 @@ pub(super) struct Studio {
     source_frame: Option<(PathBuf, Arc<RenderImage>)>,
     icon: Option<Arc<RenderImage>>,
     /// (경로, 동영상 여부)
-    history: Vec<(PathBuf, bool)>,
+    history: Vec<(PathBuf, HistoryKind)>,
     source: bool,
     bounds: Rc<Cell<Bounds<Pixels>>>,
     start: Option<(f32, f32)>,

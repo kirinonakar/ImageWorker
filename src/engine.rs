@@ -332,9 +332,7 @@ fn generation_vram(video: bool, requested: f64) -> String {
     }
 }
 
-// File-backed originals avoid separate private-RAM copies while streaming this
-// large INT8 + LoRA checkpoint. Do not switch small/busy machines to a mapping
-// that would force their working set out of RAM. Manual settings always win.
+// Large mappings need headroom for active tensors and CUDA staging.
 fn mapping_fits(weights: u64, physical: u64, commit: u64) -> bool {
     const GIB: u64 = 1024 * 1024 * 1024;
     weights > 0
@@ -351,9 +349,6 @@ fn map_generation_weights(model: &Model, adapters: &[(PathBuf, f32, bool)]) -> b
     if model.family == Family::Ltx25 {
         return true;
     }
-    if model.id != PIKA_REF {
-        return false;
-    }
     let files = model
         .files
         .values()
@@ -369,7 +364,8 @@ fn map_generation_weights(model: &Model, adapters: &[(PathBuf, f32, bool)]) -> b
     };
     let mapped = mapping_fits(bytes, physical, commit);
     eprintln!(
-        "Pika Ref2VA weight I/O: {} (available RAM {:.1} GiB, commit {:.1} GiB)",
+        "{:?} weight I/O: {} (available RAM {:.1} GiB, commit {:.1} GiB)",
+        model.family,
         if mapped {
             "read-only mapping"
         } else {
@@ -381,9 +377,25 @@ fn map_generation_weights(model: &Model, adapters: &[(PathBuf, f32, bool)]) -> b
     mapped
 }
 
+// Only skip asynchronous layer staging when the entire working set has room.
+// GGUF can expand during execution, so keep streaming for those models.
+fn direct_load(model: &Model, settings: &Settings, free: u64) -> bool {
+    if settings.vram != 0. || model.video() || free < 12 << 30 {
+        return false;
+    }
+    let bytes = model.files.values().try_fold(0u64, |sum, path| {
+        if path.extension()?.eq_ignore_ascii_case("gguf") {
+            return None;
+        }
+        sum.checked_add(fs::metadata(path).ok()?.len())
+    });
+    bytes.is_some_and(|n| n > 0 && n <= free.saturating_sub(6 << 30))
+}
+
 pub struct Engine {
     ctx: Option<Owned>,
     resident_ltx: bool,
+    large_wan_tiles: bool,
     // Drop before Api (DLL). Never keep the 9B encoder alongside diffusion/upscaling.
     text_ctx: Option<((PathBuf, PathBuf, u64), Owned)>,
     key: String,
@@ -403,6 +415,7 @@ impl Engine {
         Ok(Self {
             ctx: None,
             resident_ltx: false,
+            large_wan_tiles: false,
             text_ctx: None,
             key: String::new(),
             api,
@@ -512,6 +525,11 @@ impl Engine {
             })?;
         }
         opts.set("vae_tiling.enabled", s.tile)?;
+        if self.large_wan_tiles && s.tile && s.frames <= 81 {
+            opts.set("vae_tiling.tile_size_w", 480)?;
+            opts.set("vae_tiling.tile_size_h", 480)?;
+            opts.set("vae_tiling.target_overlap", 0.25)?;
+        }
         if self.resident_ltx && s.tile && s.frames <= 121 {
             opts.set("vae_tiling.tile_size_w", ltx_tile(width))?;
             opts.set("vae_tiling.tile_size_h", ltx_tile(height))?;
@@ -893,14 +911,16 @@ impl Engine {
         opts.set("auto_fit", true)?;
         // When the 22B INT8 transformer fits, staging the next component on
         // the host competes with mapped reads. Keep layer streaming on smaller GPUs.
+        let free = sysmon::available_vram().unwrap_or_default();
+        self.large_wan_tiles = model.family == Family::Wan22 && s.vram == 0. && free >= 28 << 30;
         self.resident_ltx = model.family == Family::Ltx25
             && s.vram == 0.
             && adapters.is_empty()
             && model.files.get("diffusion_model_path")
                 .and_then(|p| fs::metadata(p).ok())
                 .is_some_and(|m| m.len() <= 21 << 30)
-            && sysmon::available_vram().is_some_and(|free| free >= 28 << 30);
-        if self.resident_ltx {
+            && free >= 28 << 30;
+        if self.resident_ltx || (adapters.is_empty() && direct_load(model, s, free)) {
             opts.set("disable_prefetch", true)?;
         }
         // Standalone SDXL VAEs do not inherit the scale used by embedded VAEs.
@@ -1229,6 +1249,34 @@ fn kandinsky_upscale_script(
 #[cfg(test)]
 mod engine_tests {
     use super::*;
+
+    #[test]
+    fn direct_loading_requires_room_and_preserves_streaming() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("weights.safetensors");
+        fs::write(&file, [1])?;
+        let mut model = Model {
+            id: "test".into(),
+            family: Family::Sdxl,
+            files: BTreeMap::from([("model_path".into(), file)]),
+            missing: vec![],
+            preset_lora: None,
+        };
+        let mut settings = model.defaults();
+        assert!(direct_load(&model, &settings, 28 << 30));
+        assert!(!direct_load(&model, &settings, 8 << 30));
+        settings.vram = 12.;
+        assert!(!direct_load(&model, &settings, 28 << 30));
+        settings.vram = 0.;
+        model.family = Family::Wan22;
+        assert!(!direct_load(&model, &settings, 28 << 30));
+        model.family = Family::Flux1;
+        let packed = dir.path().join("weights.GGUF");
+        fs::write(&packed, [1])?;
+        model.files.insert("model_path".into(), packed);
+        assert!(!direct_load(&model, &settings, 28 << 30));
+        Ok(())
+    }
 
     #[test]
     fn ltx_tiles_align_to_latents() {

@@ -1,0 +1,24 @@
+diff --git a/src/model/vae/wan_vae.hpp b/src/model/vae/wan_vae.hpp
+index 30690b4..e640b0a 100644
+--- a/src/model/vae/wan_vae.hpp
++++ b/src/model/vae/wan_vae.hpp
+@@ -81,6 +81,19 @@ namespace WAN {
+             int lp2 = 2 * std::get<0>(padding);
+             int rp2 = 0;
+ 
++            // A single image has no temporal history. In the causal 3-tap
++            // convolution only the last kernel plane sees nonzero input.
++            // Keep the normal path for cached video chunks and circular pads.
++            if (!cache_x && x->ne[2] == 1 && x->ne[3] == in_channels &&
++                w->ne[2] == 3 && lp2 == 2 && std::get<0>(dilation) == 1 &&
++                !ctx->circular_x_enabled && !ctx->circular_y_enabled &&
++                ctx->conv2d_direct_enabled && sd_backend_is(ctx->backend, "CUDA")) {
++                auto* plane = ggml_view_4d(ctx->ggml_ctx, w, w->ne[0], w->ne[1], 1, w->ne[3],
++                                           w->nb[1], w->nb[2], w->nb[3], 2 * w->nb[2]);
++                w = ggml_cont(ctx->ggml_ctx, plane);
++                lp2 = 0;
++            }
++
+             if (cache_x != nullptr && lp2 > 0) {
+                 x = ggml_concat(ctx->ggml_ctx, cache_x, x, 2);
+                 lp2 -= (int)cache_x->ne[2];
