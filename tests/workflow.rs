@@ -446,6 +446,13 @@ fn video_cli_and_mcp_discovery_and_validation() -> Result<()> {
         assert_eq!(schema["required"], json!(["input"]));
         assert_eq!(schema["additionalProperties"], false);
         assert_eq!(schema["properties"]["background"]["type"], "boolean");
+        if name == "video_upscale" {
+            assert_eq!(schema["properties"]["model"]["type"], "string");
+            assert_eq!(schema["properties"]["scale"]["type"], "number");
+            assert!(tools.iter().any(|t| t["name"] == "video_upscalers"));
+        } else {
+            assert!(schema["properties"].get("model").is_none());
+        }
         assert_eq!(replies[index]["result"]["isError"], true);
         assert!(replies[index]["result"]["content"][0]["text"].as_str().unwrap()
             .contains("either output or output_dir"));

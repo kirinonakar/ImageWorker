@@ -53,6 +53,12 @@ pub struct Config {
     /// Last upscale model chosen in the editor toolbar.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub upscale: String,
+    /// Video postprocessing is independent of the image workflow. Empty selects Kandinsky VSR.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub video_upscale: String,
+    /// 0 (or absent) uses the frame upscaler's native factor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_upscale_scale: Option<f32>,
     /// UI language ("ko" or "en"); unset follows the Windows display language.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lang: Option<String>,
@@ -80,6 +86,8 @@ impl Default for Config {
             prompt_history: Vec::new(),
             favorite_prompts: Vec::new(),
             upscale: String::new(),
+            video_upscale: String::new(),
+            video_upscale_scale: None,
             lang: None,
             cuda: PathBuf::new(),
             resize_mp: None,
@@ -130,6 +138,22 @@ impl Config {
 mod tests {
     use super::*;
     use crate::{Family, Lora};
+    #[test]
+    fn video_upscaler_preferences_are_optional_and_independent() -> Result<()> {
+        let legacy: Config = serde_json::from_value(serde_json::json!({"root":"models","upscale":"still"}))?;
+        assert!(legacy.video_upscale.is_empty());
+        assert_eq!(legacy.video_upscale_scale, None);
+        assert_eq!(legacy.upscale, "still");
+        let dir = tempfile::tempdir()?;
+        let cfg = Config { video_upscale: "clips/ESRGAN".into(), video_upscale_scale: Some(1.5), ..legacy };
+        cfg.save_to(dir.path())?;
+        let cfg = Config::read_from(dir.path())?;
+        assert_eq!(cfg.upscale, "still");
+        assert_eq!(cfg.video_upscale, "clips/ESRGAN");
+        assert_eq!(cfg.video_upscale_scale, Some(1.5));
+        Ok(())
+    }
+
     #[test]
     fn preset_round_trip_and_reset() -> Result<()> {
         let dir = tempfile::tempdir()?;

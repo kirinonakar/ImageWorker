@@ -230,7 +230,7 @@ impl Studio {
                                 .text_size(px(11.))
                                 .text_color(rgb(ACCENT))
                                 .whitespace_nowrap()
-                                .child(format!("{percent:.0}%")),
+                                .child(self.percent_label(percent)),
                         ),
                 )
             })

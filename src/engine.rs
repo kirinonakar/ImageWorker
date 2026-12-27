@@ -779,72 +779,9 @@ impl Engine {
             let pixels = self.upscale_diffusion(&ups.path, vae, image, factor, vram)?;
             return Ok((pixels, factor as f32));
         }
-        let a = &self.api;
-        let opts = a.options(unsafe { (a.sd_upscaler_opt_create)() })?;
-        opts.set("model_path", ups.path.to_string_lossy().as_ref())?;
-        opts.set("backend", "cuda0")?;
-        opts.set("n_threads", 8)?;
-        opts.set("tile_size", 256)?;
-        let mut handle = null_mut();
-        a.check(unsafe { (a.sd_upscaler_create)(opts.1.0, &mut handle) })
-            .context(ups.path.display().to_string())?;
-        let upscaler = Owned(handle, a.sd_upscaler_free);
-        a.check(unsafe {
-            (a.sd_upscaler_set_progress_callback)(upscaler.0, progress, null_mut(), null_mut())
-        })?;
-        let native = unsafe { (a.sd_upscaler_get_scale)(upscaler.0) };
-        ensure!(
-            native > 0,
-            "{}",
-            crate::tr!(
-                "업스케일 배율을 읽지 못했습니다",
-                "Could not read upscale factor"
-            )
-        );
-        // The model scale is fixed, so repeats reach the requested factor and any
-        // remainder is finished with a Lanczos resize.
-        let unit = f64::from(native);
-        let mut repeats = 1usize;
-        while ups.scale > 0.0 && unit.powi(repeats as i32) < f64::from(ups.scale) && repeats < 3 {
-            repeats += 1;
-        }
-        let total = unit.powi(repeats as i32) as f32;
-        let (w, h) = image.dimensions();
-        // sd_upscale enforces the same limits on this native-scale output.
-        scaled_dimensions(w, h, total)?;
-        let opt = a.options(unsafe { (a.sd_upscale_opt_create)() })?;
-        opt.tensor("image", 3, w, h, image.as_raw())?;
-        opt.set("repeats", repeats as i64)?;
-        let mut result = null_mut();
-        a.check(unsafe { (a.sd_upscale)(upscaler.0, opt.1.0, &mut result) })?;
-        ensure!(
-            !result.is_null(),
-            "{}",
-            crate::tr!("업스케일 결과 없음", "No upscale result")
-        );
-        let owned = Owned(result, a.sd_result_free);
-        let t = unsafe { (a.sd_result_get_image)(owned.0, 0) };
-        ensure!(
-            !t.is_null(),
-            "{}",
-            crate::tr!("업스케일 결과 없음", "No upscale result")
-        );
-        let bytes = unsafe { a.bytes(t, &owned) }?;
-        let pixels = media::decode_image(
-            unsafe { (a.sd_tensor_dim)(t, 1) as u32 },
-            unsafe { (a.sd_tensor_dim)(t, 2) as u32 },
-            unsafe { (a.sd_tensor_dim)(t, 0) },
-            bytes,
-        )?
-        .into_rgb8();
-        let target = if ups.scale > 0. { ups.scale } else { total };
-        let (tw, th) = scaled_dimensions(w, h, target)?;
-        let pixels = if pixels.dimensions() == (tw, th) {
-            pixels
-        } else {
-            image::imageops::resize(&pixels, tw, th, image::imageops::FilterType::Lanczos3)
-        };
-        Ok((pixels, target))
+        let upscaler = RgbUpscaler::new(&self.api, &ups.path, ups.scale, true, VideoTile::LEGACY)?;
+        let pixels = upscaler.frame(&image, None)?;
+        Ok((pixels, upscaler.target))
     }
 
     /// Runs a Kandinsky ImageSR diffusion upscaler through the bundled DGL template.
@@ -1187,6 +1124,236 @@ fn text_gen_script(j: &TextJob) -> String {
         j.repetition_penalty,
         seed,
     )
+}
+
+extern "C" fn silent_progress(_: *const Progress, _: Ptr) {}
+
+#[derive(Debug)]
+struct RetryUpscaleTile;
+impl std::fmt::Display for RetryUpscaleTile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("native upscale failed") }
+}
+impl std::error::Error for RetryUpscaleTile {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VideoTile { size: u32, direct: bool }
+impl VideoTile {
+    const LEGACY: Self = Self { size: 256, direct: false };
+    const SMALL_DIRECT: Self = Self { size: 256, direct: true };
+    fn fallback(self) -> Option<Self> {
+        if self == Self::LEGACY { None }
+        else if self.direct && self.size > 256 { Some(Self::SMALL_DIRECT) }
+        else { Some(Self::LEGACY) }
+    }
+}
+
+/// Same noncircular 25% overlap plan as sd_tiling_plan_axis; predict the
+/// amount of redundant convolution work, not just the number of tiles.
+fn video_tile_axis(dimension: u32, tile: u32) -> (u64, u32) {
+    if tile >= dimension { return (1, u32::MAX); }
+    let extent = dimension - tile;
+    let target = extent as f32 / (0.75 * tile as f32);
+    let min = extent.div_ceil(tile - 1);
+    let max = (2 * extent / tile).max(1).max(min);
+    let lo = (target.floor() as u32).clamp(min, max);
+    let hi = (target.ceil() as u32).clamp(min, max);
+    let loss = |n: u32| (1.0 / n as f32 - 1.0 / target).abs();
+    let intervals = if loss(hi) < loss(lo) { hi } else { lo };
+    (u64::from(intervals + 1), tile.saturating_sub(extent.div_ceil(intervals)))
+}
+
+fn video_tile_plan(w: u32, h: u32, scale: f32, free_vram: Option<u64>, esrgan: bool) -> VideoTile {
+    const GIB: u64 = 1 << 30;
+    if !esrgan { return VideoTile::LEGACY; }
+    let Some(free) = free_vram else { return VideoTile::LEGACY; };
+    // Direct convolution skips the huge im2col buffer. Reserve at least 2 GiB
+    // for the desktop, driver, weights, allocator and transient graph buffers;
+    // the 24 KiB/input-pixel budget is deliberately above measured workspace.
+    let budget = free.saturating_sub((free / 5).max(2 * GIB));
+    let area = budget.saturating_sub(GIB) / (24 * 1024);
+    let mut best = VideoTile::LEGACY;
+    let mut score = u64::MAX;
+    let mut sizes: Vec<u32> = (8..=24).map(|i| 32 * i).collect();
+    for dimension in [w, h] {
+        if (256..=768).contains(&dimension) { sizes.push(dimension); }
+    }
+    for tile in sizes {
+        let pixels = u64::from(w.min(tile)) * u64::from(h.min(tile));
+        // Scale >2 may use a second native pass on a larger frame. Budget a
+        // whole square tile rather than only the first frame's shorter axis.
+        let memory_pixels = if scale > 2.0 { u64::from(tile).pow(2) } else { pixels };
+        if memory_pixels > area { continue; }
+        let (nx, ox) = video_tile_axis(w, tile);
+        let (ny, oy) = video_tile_axis(h, tile);
+        // Keep real overlap for model-border context, avoiding an apparently
+        // cheap layout which leaves just one or two shared input pixels.
+        if tile > 256 && (ox < 48 || oy < 48) { continue; }
+        let candidate = nx * ny * (pixels + 16 * 1024);
+        if candidate < score { score = candidate; best = VideoTile { size: tile, direct: true }; }
+    }
+    best
+}
+
+#[cfg(test)]
+#[test]
+fn video_tile_plans_are_bounded_and_keep_overlap() {
+    const GIB: u64 = 1 << 30;
+    assert_eq!(VideoTile { size: 720, direct: true }.fallback(), Some(VideoTile::SMALL_DIRECT));
+    assert_eq!(VideoTile::SMALL_DIRECT.fallback(), Some(VideoTile::LEGACY));
+    assert_eq!(VideoTile::LEGACY.fallback(), None);
+    assert_eq!(video_tile_plan(1280, 720, 2., Some(28 * GIB), true), VideoTile { size: 720, direct: true });
+    assert_eq!(video_tile_plan(768, 432, 2., Some(28 * GIB), true), VideoTile { size: 768, direct: true });
+    assert_eq!(video_tile_plan(1280, 720, 2., Some(4 * GIB), true), VideoTile::LEGACY);
+    assert_eq!(video_tile_plan(1280, 720, 2., None, true), VideoTile::LEGACY);
+    assert_eq!(video_tile_plan(1280, 720, 2., Some(28 * GIB), false), VideoTile::LEGACY);
+    for (w, h) in [(1920, 1080), (1080, 1920), (1280, 720), (1366, 768), (768, 432), (480, 272), (1000, 1000)] {
+        for free in [8 * GIB, 16 * GIB, 28 * GIB] {
+            let tile = video_tile_plan(w, h, 2., Some(free), true);
+            if tile.size > 256 {
+                assert!(video_tile_axis(w, tile.size).1 >= 48);
+                assert!(video_tile_axis(h, tile.size).1 >= 48);
+                let pixels = u64::from(w.min(tile.size)) * u64::from(h.min(tile.size));
+                assert!(pixels * 24 * 1024 + GIB <= free - (free / 5).max(2 * GIB));
+            }
+        }
+    }
+}
+
+/// One loaded native image upscaler shared by every frame of a video.
+struct RgbUpscaler<'a> {
+    api: &'a Api,
+    handle: Owned,
+    repeats: usize,
+    total: f32,
+    target: f32,
+    optimized: bool,
+}
+impl<'a> RgbUpscaler<'a> {
+    fn new(a: &'a Api, path: &Path, scale: f32, image_progress: bool, tile: VideoTile) -> Result<Self> {
+        ensure!((0.0..=8.0).contains(&scale), "Upscale scale must be between 0 and 8");
+        let opts = a.options(unsafe { (a.sd_upscaler_opt_create)() })?;
+        opts.set("model_path", path.to_string_lossy().as_ref())?;
+        opts.set("backend", "cuda0")?;
+        opts.set("n_threads", 8)?;
+        opts.set("tile_size", i64::from(tile.size))?;
+        if tile.direct { opts.set("conv_direct", true)?; }
+        let mut handle = null_mut();
+        a.check(unsafe { (a.sd_upscaler_create)(opts.1.0, &mut handle) })
+            .context(path.display().to_string())?;
+        let handle = Owned(handle, a.sd_upscaler_free);
+        // No callback means native console progress writes to stdout, corrupting
+        // the raw RGB24 media stream. Only image jobs use the textual callback.
+        a.check(unsafe {
+            (a.sd_upscaler_set_progress_callback)(handle.0, if image_progress { progress } else { silent_progress }, null_mut(), null_mut())
+        })?;
+        let native = unsafe { (a.sd_upscaler_get_scale)(handle.0) };
+        ensure!(native > 0, "Could not read upscale factor");
+        let unit = f64::from(native);
+        let mut repeats = 1usize;
+        while scale > 0.0 && unit.powi(repeats as i32) < f64::from(scale) && repeats < 3 {
+            repeats += 1;
+        }
+        let total = unit.powi(repeats as i32) as f32;
+        let target = if scale > 0. { scale } else { total };
+        Ok(Self { api: a, handle, repeats, total, target, optimized: tile != VideoTile::LEGACY })
+    }
+    fn dimensions(&self, w: u32, h: u32) -> Result<(u32, u32)> {
+        scaled_dimensions(w, h, self.total)?;
+        scaled_dimensions(w, h, self.target)
+    }
+    fn frame(&self, image: &image::RgbImage, video_resize: Option<&mut crate::video_resize::VideoResize>) -> Result<image::RgbImage> {
+        let a = self.api;
+        let (w, h) = image.dimensions();
+        let (tw, th) = self.dimensions(w, h)?;
+        let opt = a.options(unsafe { (a.sd_upscale_opt_create)() })?;
+        opt.tensor("image", 3, w, h, image.as_raw())?;
+        opt.set("repeats", self.repeats as i64)?;
+        let mut result = null_mut();
+        let status = unsafe { (a.sd_upscale)(self.handle.0, opt.1.0, &mut result) };
+        if let Err(err) = a.check(status) {
+            // Out-of-memory is typed; native DGL can wrap an allocation error
+            // as generation failure ('upscale failed'). Reattempt only these
+            // statuses with the original conservative tile implementation.
+            return Err(if self.optimized && matches!(status, 6 | 8) { err.context(RetryUpscaleTile) } else { err });
+        }
+        ensure!(!result.is_null(), "{}", crate::tr!("업스케일 결과 없음", "No upscale result"));
+        let owned = Owned(result, a.sd_result_free);
+        let t = unsafe { (a.sd_result_get_image)(owned.0, 0) };
+        ensure!(!t.is_null(), "{}", crate::tr!("업스케일 결과 없음", "No upscale result"));
+        let bytes = unsafe { a.bytes(t, &owned) }?;
+        let nw = unsafe { (a.sd_tensor_dim)(t, 1) as u32 };
+        let nh = unsafe { (a.sd_tensor_dim)(t, 2) as u32 };
+        let channels = unsafe { (a.sd_tensor_dim)(t, 0) };
+        let output = if let Some(plan) = video_resize {
+            ensure!(channels == 3 && (nw, nh) == scaled_dimensions(w, h, self.total)?, "Invalid native RGB frame shape");
+            plan.resize(bytes)?
+        } else {
+            let pixels = media::decode_image(nw, nh, channels, bytes)?.into_rgb8();
+            if pixels.dimensions() == (tw, th) { pixels } else {
+                image::imageops::resize(&pixels, tw, th, image::imageops::FilterType::Lanczos3)
+            }
+        };
+        Ok(output)
+    }
+}
+
+/// Raw RGB24 stdin/stdout worker. Keep model weights resident and only one
+/// input/output frame in memory; progress and size negotiation use stderr.
+/// The parent can terminate this dedicated process even during native inference.
+pub fn video_esrgan_worker(path: &Path, scale: f32, w: u32, h: u32) -> Result<()> {
+    use std::io::{Read, Write};
+    ensure!((1..=8192).contains(&w) && (1..=8192).contains(&h), "Unsupported video dimensions");
+    eprintln!("phase loading");
+    let api = Api::load()?;
+    unsafe { (api.sd_set_log_callback)(log, null_mut(), false) };
+    let esrgan = crate::upscaler_architecture(path).is_some_and(|(arch, _)| matches!(arch, "esrgan" | "srvgg"));
+    let mut tile = if std::env::var("IW_ESRGAN_LEGACY").is_ok_and(|s| s == "1") {
+        VideoTile::LEGACY
+    } else {
+        video_tile_plan(w, h, scale, sysmon::available_vram(), esrgan)
+    };
+    let mut model = RgbUpscaler::new(&api, path, scale, false, tile)?;
+    let (tw, th) = model.dimensions(w, h)?;
+    let (nw, nh) = scaled_dimensions(w, h, model.total)?;
+    let mut resize = if (nw, nh) != (tw, th) {
+        Some(crate::video_resize::VideoResize::new(nw, nh, tw, th)?)
+    } else { None };
+    eprintln!("video tile {} direct {}", tile.size, tile.direct);
+    ensure!(tw <= 8192 && th <= 8192, "Video output too large: {tw}x{th}");
+    eprintln!("size {tw} {th}");
+    eprintln!("phase first_window");
+    let mut input = std::io::stdin().lock();
+    let mut output = std::io::stdout().lock();
+    let mut frame = image::RgbImage::new(w, h);
+    let mut count = 0u64;
+    loop {
+        let raw = frame.as_mut();
+        if input.read(&mut raw[..1])? == 0 { break; }
+        input.read_exact(&mut raw[1..]).context("Incomplete RGB video frame")?;
+        let mut first_error = None;
+        let result = loop {
+            match model.frame(&frame, resize.as_mut()) {
+                Ok(result) => break result,
+                Err(err) if err.is::<RetryUpscaleTile>() && tile.fallback().is_some() => {
+                    let next = tile.fallback().unwrap();
+                    eprintln!("Retrying video upscale with tile {} direct {}: {err:#}", next.size, next.direct);
+                    first_error.get_or_insert_with(|| format!("{err:#}"));
+                    drop(model); // Release the failed graph before retrying the exact same frame.
+                    tile = next;
+                    model = RgbUpscaler::new(&api, path, scale, false, tile)
+                        .with_context(|| format!("Optimized tile failed: {}", first_error.as_deref().unwrap()))?;
+                }
+                Err(err) => return Err(if let Some(first) = first_error { err.context(format!("Optimized tile failed: {first}")) } else { err }),
+            }
+        };
+        ensure!(result.dimensions() == (tw, th), "Video output frame has incorrect dimensions");
+        output.write_all(result.as_raw())?;
+        output.flush()?;
+        count += 1;
+        eprintln!("frame {count}");
+    }
+    ensure!(count > 0, "No video frames");
+    Ok(())
 }
 
 /// Target size for a scale factor, keeping the stable-diffusion.cpp limits.

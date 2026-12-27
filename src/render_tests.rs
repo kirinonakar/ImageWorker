@@ -11,6 +11,8 @@ mod dimension_tests;
 
 #[path = "studio/status_tests.rs"]
 mod status_tests;
+#[path = "studio/video_selector_tests.rs"]
+mod video_selector_tests;
 
 #[path = "studio/enhance_queue_tests.rs"]
 mod enhance_queue_tests;

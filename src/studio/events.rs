@@ -1,5 +1,8 @@
 use super::*;
 
+/// Video post-processing counts completed frames; total=0 means unknown, not 0%.
+pub(super) const VIDEO_FRAMES: &str = "video_frames";
+
 impl Studio {
     pub(super) fn scan(&mut self, root: Option<PathBuf>) {
         self.scan_seq += 1;
@@ -127,14 +130,49 @@ impl Studio {
                     cx.notify();
                     return;
                 }
+                let video_stage = match stage {
+                    "vsr_loading" => Some((
+                        t("Kandinsky VSR 모델 불러오는 중", "Loading Kandinsky VSR model"), false,
+                    )),
+                    "vsr_window" => Some((
+                        t("Kandinsky VSR 첫 구간 처리 중", "Processing first Kandinsky VSR window"), false,
+                    )),
+                    "esrgan_loading" => Some((
+                        t("업스케일 모델 불러오는 중", "Loading video upscale model"), false,
+                    )),
+                    "esrgan_window" => Some((
+                        t("비디오 업스케일 첫 프레임 처리 중", "Upscaling first video frame"), false,
+                    )),
+                    "vsr" => Some((t("Kandinsky 비디오 업스케일", "Kandinsky video upscale"), true)),
+                    "esrgan" => Some((t("비디오 업스케일", "Video upscale"), true)),
+                    "film" => Some((t("FILM 프레임 보간", "FILM interpolation"), true)),
+                    _ => None,
+                };
+                if let Some((label, count_frames)) = video_stage {
+                    let (done, total) = if count_frames {
+                        let done = words.next().and_then(|w| w.parse().ok()).unwrap_or(0);
+                        let total = words.next().and_then(|w| w.parse().ok()).unwrap_or(0);
+                        (done, total)
+                    } else {
+                        (0, 0)
+                    };
+                    self.progress = Some((VIDEO_FRAMES, done, total));
+                    self.status = if !count_frames {
+                        label.to_owned()
+                    } else if total == 0 {
+                        tr!("{}   ·   처리한 프레임: {}", "{}   ·   Frames processed: {}", label, done)
+                    } else {
+                        tr!("{}   ·   {} / {} 프레임", "{}   ·   {} / {} frames", label, done, total)
+                    };
+                    cx.notify();
+                    return;
+                }
                 let phase = if self.diffusion_upscale && stage != "loading" {
                     // The DGL tile pipeline alternates vae_encode/vae_decode per tile;
                     // keep one steady label while the diffusion upscaler runs.
                     t("업스케일 중", "Upscaling")
                 } else {
                     match stage {
-                        "vsr" => t("Kandinsky 비디오 업스케일", "Kandinsky video upscale"),
-                        "film" => t("FILM 프레임 보간", "FILM interpolation"),
                         "sampling" => t("샘플링", "Sampling"),
                         "loading" => t("모델 불러오는 중", "Loading model"),
                         "tiling" => t("타일 처리", "Tiling"),

@@ -22,7 +22,7 @@ pub(super) enum Command {
     Resize(ResizeJob),
     CaptureLastFrame { input: PathBuf, output: PathBuf },
     VideoFilter {
-        upscale: bool,
+        filter: imageworker::film::VideoFilter,
         root: PathBuf,
         cuda: PathBuf,
         input: PathBuf,
@@ -117,10 +117,8 @@ pub(super) fn spawn_worker(
                     let result = imageworker::film::capture_last_frame(&input, &output, &stop);
                     let _ = send.send_blocking(Event::VideoExported(result.map(|_| output)));
                 }
-                Command::VideoFilter { root, cuda, input, output, upscale } => {
+                Command::VideoFilter { root, cuda, input, output, filter } => {
                     session.clear();
-                    use imageworker::film::VideoFilter;
-                    let filter = if upscale { VideoFilter::Upscale } else { VideoFilter::Interpolate };
                     let result = filter.run(&root, &cuda, &input, &output, &stop, |s| {
                         send.send_blocking(Event::Progress(s)).is_ok()
                     });

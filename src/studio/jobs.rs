@@ -1,5 +1,9 @@
 use super::*;
 
+pub(super) fn parse_video_scale(text: &str) -> Option<f32> {
+    text.trim().parse::<f32>().ok().filter(|v| (0.0..=8.0).contains(v))
+}
+
 /// 편집 툴바의 Lanczos 리사이즈 작업.
 #[derive(Clone, Debug)]
 pub(super) struct ResizeJob {
@@ -429,15 +433,32 @@ impl Studio {
         Ok(())
     }
 
-    pub(super) fn filter_video(&mut self, upscale: bool) -> Result<()> {
+    pub(super) fn filter_video(&mut self, upscale: bool, cx: &App) -> Result<()> {
+        use film::VideoFilter;
         ensure!(!self.busy, t("이미 작업 중입니다", "Already working"));
         let input = self.active_video().cloned()
             .context(t("동영상을 열어주세요", "Open a video"))?;
-        let suffix = if upscale { "vsr2x" } else { "film2x" };
+        let (filter, status) = if !upscale {
+            (VideoFilter::Interpolate, t("FILM 준비 중…", "Preparing FILM…").into())
+        } else if self.cfg.video_upscale.is_empty() {
+            (VideoFilter::Upscale, t("Kandinsky VSR 준비 중…", "Preparing Kandinsky VSR…").into())
+        } else {
+            let id = &self.cfg.video_upscale;
+            let model = self.cat.upscalers.get(id)
+                .filter(|m| m.video())
+                .with_context(|| tr!("동영상 업스케일 모델을 다시 선택하세요: {}", "Reselect the video upscale model: {}", id))?;
+            ensure!(model.path.is_file(), "{}", tr!("모델 파일을 찾을 수 없습니다: {}", "Model file not found: {}", model.path.display()));
+            let scale = parse_video_scale(&self.video_upscale_scale.read(cx).text()).context(t(
+                "업스케일 배율은 0~8 사이여야 합니다 (0 = 모델 기본 배율)",
+                "Scale must be between 0 and 8 (0 = native factor)",
+            ))?;
+            (VideoFilter::Esrgan { path: model.path.clone(), scale }, tr!("{} 준비 중…", "Preparing {}…", display_name(id)))
+        };
+        let suffix = filter.suffix();
         let output = unique_path(self.cfg.output_dir().join(format!("iw_{}-{suffix}.mp4", file_stamp())));
         self.cancel.store(false, Ordering::Relaxed);
         self.commands.send(Command::VideoFilter {
-            upscale,
+            filter,
             root: self.cfg.root.clone(),
             cuda: self.cfg.cuda.clone(),
             input,
@@ -448,12 +469,8 @@ impl Studio {
         self.warm = false;
         self.error = false;
         self.started = Some(Instant::now());
-        self.progress = None;
-        self.status = if upscale {
-            t("Kandinsky VSR 준비 중…", "Preparing Kandinsky VSR…")
-        } else {
-            t("FILM 준비 중…", "Preparing FILM…")
-        }.into();
+        self.progress = Some((super::events::VIDEO_FRAMES, 0, 0));
+        self.status = status;
         Ok(())
     }
 

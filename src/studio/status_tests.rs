@@ -1,6 +1,52 @@
 use super::*;
 
 #[core::prelude::v1::test]
+fn video_filter_status_reports_phases_and_counts_without_a_fake_percentage() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut app = HeadlessAppContext::new(gpui_platform::current_platform(true).text_system());
+    let handle = app.open_window(size(px(980.), px(850.)), |_, cx| {
+        cx.new(|cx| {
+            let s = Studio::with_config(Ok(Config {
+                root: dir.path().into(),
+                output: dir.path().into(),
+                ..Default::default()
+            }), cx);
+            s.events.close();
+            s
+        })
+    })?;
+    handle.update(&mut app, |s, _, cx| {
+        s.busy = true;
+        s.started = Some(Instant::now());
+        for (stage, ko, en) in [
+            ("vsr_loading 0 0", "Kandinsky VSR 모델 불러오는 중", "Loading Kandinsky VSR model"),
+            ("vsr_window 0 100000", "Kandinsky VSR 첫 구간 처리 중", "Processing first Kandinsky VSR window"),
+            ("esrgan_loading 0 0", "업스케일 모델 불러오는 중", "Loading video upscale model"),
+            ("esrgan_window 0 100000", "비디오 업스케일 첫 프레임 처리 중", "Upscaling first video frame"),
+        ] {
+            s.event(Event::Progress(stage.into()), cx);
+            assert!([ko, en].contains(&s.status_text().as_str()));
+            assert!(s.percent().is_none());
+            assert!(!s.timing().unwrap().contains('·'), "only elapsed time is known");
+        }
+        // MKV/TS commonly lacks nb_frames. Show each actual counter even then.
+        for stage in ["vsr", "esrgan", "film"] {
+            for count in [1, 48, 96] {
+                s.event(Event::Progress(format!("{stage} {count} 0")), cx);
+                assert!(s.status_text().ends_with(&format!(": {count}")));
+                assert!(s.percent().is_none());
+            }
+        }
+        for (done, shown) in [(48, "<1%"), (50000, "50%"), (99999, ">99%"), (100000, "100%")] {
+            s.event(Event::Progress(format!("vsr {done} 100000")), cx);
+            assert!(s.status_text().contains(&format!("{done} / 100000")));
+            assert_eq!(s.percent_label(s.percent().unwrap()), shown);
+        }
+    })?;
+    Ok(())
+}
+
+#[core::prelude::v1::test]
 fn generated_file_status_uses_saved_pixels_and_follows_preview_tabs() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let input = dir.path().join("source.png");

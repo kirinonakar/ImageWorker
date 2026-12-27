@@ -77,6 +77,7 @@ fn kandinsky_video() -> Result<()> {
     );
     let scale = 2u32;
     let output = dir.path().join(format!("out{scale}.mp4"));
+    let events = std::sync::Mutex::new(Vec::new());
     film::upscale(
         std::path::Path::new("target/release/iw-vsr.exe"),
         &root,
@@ -86,9 +87,13 @@ fn kandinsky_video() -> Result<()> {
         &false.into(),
         |s| {
             eprintln!("{s}");
+            events.lock().unwrap().push(s);
             true
         },
     )?;
+    let events = events.into_inner().unwrap();
+    assert_eq!(&events[..2], &["vsr_loading 0 0", "vsr_window 0 114"]);
+    assert_eq!(events.last().unwrap(), "vsr 114 114");
     let probe = std::process::Command::new("ffprobe")
         .args(["-v", "error", "-show_streams", "-of", "json"])
         .arg(&output)
@@ -124,4 +129,77 @@ fn kandinsky_video() -> Result<()> {
 #[test]
 fn vsr_is_not_an_image_upscaler() {
     assert!(imageworker::upscaler_architecture(std::path::Path::new(film::VSR_MODEL)).is_none());
+}
+
+/// Exercise the packaged streaming worker with a model supplied locally.
+#[test]
+#[ignore = "requires CUDA, a release build, and IW_ESRGAN_ID from video-upscalers"]
+fn esrgan_video_unknown_total() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = std::env::var("IW_MODEL_ROOT")?;
+    let model = std::env::var("IW_ESRGAN_ID")?;
+    let input = dir.path().join("source.mkv");
+    let output = dir.path().join("out.mp4");
+    assert!(std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=96x64:r=10:d=0.6",
+            "-f", "lavfi", "-i", "sine=d=0.6", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"])
+        .arg(&input).status()?.success());
+    let result = std::process::Command::new("target/release/iw.exe")
+        .args(["--root", &root, "video-upscale", "-m", &model, "--scale", "1.5", "-i"])
+        .arg(&input).arg("-o").arg(&output).output()?;
+    let events = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.success(), "{events}");
+    assert!(events.contains("esrgan_loading 0 0"));
+    assert!(events.contains("esrgan_window 0 0"));
+    assert!(events.contains("esrgan 6 0"));
+    let probe = std::process::Command::new("ffprobe")
+        .args(["-v", "error", "-show_streams", "-of", "json"]).arg(output).output()?;
+    let data: serde_json::Value = serde_json::from_slice(&probe.stdout)?;
+    let video = &data["streams"][0];
+    assert_eq!(video["width"], 144);
+    assert_eq!(video["height"], 96);
+    assert_eq!(video["nb_frames"], "6");
+    assert_eq!(video["avg_frame_rate"], "10/1");
+    assert_eq!(video["color_space"], "bt709");
+    assert_eq!(data["streams"][1]["codec_name"], "aac");
+    Ok(())
+}
+
+/// Native tile progress must never inject even a single byte into RGB stdout.
+#[test]
+#[ignore = "requires CUDA, a release build, and IW_ESRGAN_ID"]
+fn esrgan_worker_writes_exact_rgb_on_tiled_video() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let model = std::path::PathBuf::from(std::env::var("IW_MODEL_ROOT")?)
+        .join(std::env::var("IW_ESRGAN_ID")?);
+    let (w, h) = (480usize, 288usize);
+    let raw = dir.path().join("frames.rgb");
+    let mut data = vec![0u8; w * h * 3 * 2];
+    for (index, pixel) in data.chunks_exact_mut(3).enumerate() {
+        let x = index % w;
+        let y = (index / w) % h;
+        let frame = index / (w * h);
+        pixel.copy_from_slice(&[(x % 251) as u8, (y % 247) as u8, (frame * 180 + 15) as u8]);
+    }
+    std::fs::write(&raw, data)?;
+    let mut paths = vec![std::path::PathBuf::from(imageworker::session::DEFAULT_CUDA)];
+    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
+    let env = std::env::join_paths(paths)?;
+    for legacy in ["0", "1"] {
+        let out = std::process::Command::new("target/release/iw.exe")
+            .arg("esrgan-worker").arg(&model).args(["2", "480", "288"])
+            .env("PATH", &env).env("IW_ESRGAN_LEGACY", legacy)
+            .stdin(std::process::Stdio::from(std::fs::File::open(&raw)?))
+            .output()?;
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{log}");
+        assert!(log.contains("size 960 576"));
+        assert!(log.contains("frame 2"));
+        assert_eq!(out.stdout.len(), w * 2 * h * 2 * 3 * 2, "RGB frame stream has extra bytes");
+        // Each frame is independently processed; hashes/blue values must differ.
+        let split = out.stdout.len() / 2;
+        let frame_blue = |bytes: &[u8]| bytes.iter().skip(2).step_by(3).map(|&b| u64::from(b)).sum::<u64>() / (w * 2 * h * 2) as u64;
+        assert!(frame_blue(&out.stdout[..split]) + 100 < frame_blue(&out.stdout[split..]));
+    }
+    Ok(())
 }

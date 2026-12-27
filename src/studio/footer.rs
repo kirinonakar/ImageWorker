@@ -24,6 +24,9 @@ impl Studio {
                 fmt_duration(elapsed + Duration::from_secs_f64(left)),
             ));
         }
+        if matches!(self.progress, Some((events::VIDEO_FRAMES, _, 0))) {
+            return Some(tr!("경과 {}", "Elapsed {}", fmt_duration(elapsed)));
+        }
         let (remain, total) = match self.progress {
             Some((_, done, total)) if done > 0 && total > 0 => {
                 let steps = total.saturating_sub(done);
@@ -49,8 +52,23 @@ impl Studio {
             Some((_, done, total)) if total > 0 => {
                 (done as f32 / total as f32 * 100.).clamp(0., 100.)
             }
+            Some((events::VIDEO_FRAMES, _, 0)) => return None,
             _ => 0.,
         })
+    }
+
+    pub(super) fn percent_label(&self, percent: f32) -> String {
+        if let Some((events::VIDEO_FRAMES, done, total)) = self.progress
+            && done > 0 && done < total
+        {
+            if percent < 1. {
+                return "<1%".into();
+            }
+            if percent > 99. {
+                return ">99%".into();
+            }
+        }
+        format!("{percent:.0}%")
     }
 
     pub(super) fn history_strip(&self, cx: &mut Context<Self>) -> Div {

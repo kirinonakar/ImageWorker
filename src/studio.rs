@@ -73,6 +73,7 @@ enum Page {
     SaveWorkflow,
     Loras,
     Upscalers,
+    VideoUpscalers,
 }
 
 pub(super) struct Studio {
@@ -177,6 +178,8 @@ pub(super) struct Studio {
     mp: Field,
     /// 편집 툴바 리사이즈 크기(MP) 입력.
     resize_mp: Field,
+    // Separate from the image preset's upscale_scale, even while switching preview tabs.
+    video_upscale_scale: Field,
     ratio: Field,
     aspect: (f32, f32),
     /// Preset-list orientation. Non-square output sets it; a square leaves it editable.
@@ -265,6 +268,15 @@ impl Studio {
             s.schedule_save(cx);
         })
         .detach();
+        let video_upscale_scale = field(cfg.video_upscale_scale.unwrap_or(0.), cx);
+        cx.observe(&video_upscale_scale, |s, ev, cx| {
+            if let Some(scale) = jobs::parse_video_scale(&ev.read(cx).text())
+                && s.cfg.video_upscale_scale.unwrap_or(0.) != scale
+            {
+                s.cfg.video_upscale_scale = (scale != 0.).then_some(scale);
+                s.schedule_save(cx);
+            }
+        }).detach();
         let ratio = field("", cx);
         cx.observe(&mp, |s, e, cx| {
             let text = e.read(cx).text().trim().to_string();
@@ -309,6 +321,7 @@ impl Studio {
             search,
             mp,
             resize_mp,
+            video_upscale_scale,
             ratio,
             duration,
             cfg,

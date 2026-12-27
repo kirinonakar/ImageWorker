@@ -2,9 +2,9 @@ use anyhow::{Context, Result, ensure};
 use std::{
     io::{BufRead, BufReader, Read, Seek},
     os::windows::process::CommandExt,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{atomic::{AtomicBool, Ordering}, mpsc},
     thread,
     time::Duration,
 };
@@ -194,17 +194,19 @@ pub struct FilterOutput {
     pub frame_rate: String,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum VideoFilter {
     Upscale,
     Interpolate,
+    Esrgan { path: PathBuf, scale: f32 },
 }
 
 impl VideoFilter {
-    pub fn suffix(self) -> &'static str {
+    pub fn suffix(&self) -> &'static str {
         match self {
             Self::Upscale => "vsr2x",
             Self::Interpolate => "film2x",
+            Self::Esrgan { .. } => "esrgan",
         }
     }
 
@@ -229,6 +231,13 @@ impl VideoFilter {
                 stop,
                 progress,
             ),
+            Self::Esrgan { path, scale } => {
+                ensure!((0.0..=8.0).contains(&scale), "Upscale scale must be between 0 and 8");
+                ensure!(path.is_file(), "Upscale model not found: {}", path.display());
+                let mut cmd = cuda_command(&exe.with_file_name("iw.exe"), cuda)?;
+                cmd.arg("esrgan-worker").arg(path).arg(scale.to_string());
+                run_filter(cmd, input, output, "esrgan", stop, progress)
+            }
             Self::Interpolate => interpolate(
                 &exe.with_file_name("iw.exe"),
                 root,
@@ -254,7 +263,7 @@ pub fn interpolate(
     let weights = find_weights(root)?;
     let mut cmd = cuda_command(exe, cuda)?;
     cmd.arg("film-worker").arg(weights);
-    run_filter(cmd, input, output, 1, stop, progress)
+    run_filter(cmd, input, output, "film", stop, progress)
 }
 
 pub const VSR_MODEL: &str = "Kandinsky-6.0-VSR-2.0-distilled2steps-Q8_0.gguf";
@@ -297,7 +306,7 @@ pub fn upscale(
         );
         cmd.arg(path);
     }
-    run_filter(cmd, input, output, 2, stop, progress)
+    run_filter(cmd, input, output, "vsr", stop, progress)
 }
 
 fn cuda_command(exe: &Path, cuda: &Path) -> Result<Command> {
@@ -319,20 +328,20 @@ fn run_filter(
     mut cmd: Command,
     input: &Path,
     output: &Path,
-    scale: u32,
+    stage: &'static str,
     stop: &AtomicBool,
     mut progress: impl FnMut(String) -> bool + Send,
 ) -> Result<FilterOutput> {
-    let stage = if scale == 1 { "film" } else { "vsr" };
+    let scale = if stage == "vsr" { 2 } else { 1 };
     let Video {
         width,
         height,
         rate,
         total,
         color,
-    } = probe(input, if scale == 1 { 2 } else { 1 })?;
+    } = probe(input, if stage == "film" { 2 } else { 1 })?;
     let (out_w, out_h) = (width * scale, height * scale);
-    if scale == 2 {
+    if stage == "vsr" {
         let w = width.next_multiple_of(16).max(256);
         let h = height.next_multiple_of(16).max(256);
         ensure!(
@@ -356,7 +365,8 @@ fn run_filter(
         .suffix(".mp4")
         .tempfile_in(dir)?
         .into_temp_path();
-    let mut errors = tempfile::tempfile()?;
+    let errors = tempfile::tempfile()?;
+    let mut error_reader = errors.try_clone()?;
     let ffmpeg = || -> Result<Command> {
         let mut cmd = Command::new("ffmpeg");
         cmd.creation_flags(0x08000000)
@@ -394,108 +404,157 @@ fn run_filter(
             .spawn()
             .context("Video CUDA worker")?,
     );
-    let pix = if (out_w | out_h) % 2 == 0 {
-        "yuv420p"
-    } else {
-        "yuv444p"
-    };
-    let mut encode = ffmpeg()?;
-    encode
-        .args([
-            "-y",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgb24",
-            "-s",
-            &format!("{out_w}x{out_h}"),
-            "-framerate",
-            &rate,
-            "-i",
-            "pipe:0",
-            "-i",
-        ])
-        .arg(input);
-    let encoder = Process(
-        color
-            .encode(&mut encode, None, pix)
-            .args([
-                "-map",
-                "0:v:0",
-                "-map",
-                "1:a:0?",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "192k",
-                "-c:v",
-                "libx264",
-                "-crf",
-                "17",
-                "-pix_fmt",
-                pix,
-                "-movflags",
-                "+faststart",
-                "-f",
-                "mp4",
-            ])
-            .arg(&tmp)
-            .stdin(filter.0.stdout.take().unwrap())
-            .stdout(Stdio::null())
-            .spawn()
-            .context("Video encoder")?,
-    );
     let stderr = filter.0.stderr.take().unwrap();
-    let ok = thread::scope(|scope| -> Result<bool> {
+    let (size_tx, size_rx) = mpsc::channel();
+    // ESRGAN determines its native scale from the loaded model, not its name.
+    // Read size and phase events while still polling cancellation. The raw
+    // decoder and worker pipes stay bounded if the encoder isn't started yet.
+    let outcome = thread::scope(|scope| -> Result<(u32, u32)> {
         let log = scope.spawn(move || {
             let mut diagnostic = String::new();
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                if let Some(frame) = line.strip_prefix("frame ") {
-                    if !progress(format!("{stage} {frame} {total}")) {
-                        stop.store(true, Ordering::Relaxed);
-                        break;
+                let event = if let Some(frame) = line.strip_prefix("frame ") {
+                    frame.parse::<u64>().ok().map(|n| format!("{stage} {n} {total}"))
+                } else if line == "phase loading" {
+                    Some(format!("{stage}_loading 0 0"))
+                } else if line == "phase first_window" {
+                    Some(format!("{stage}_window 0 {total}"))
+                } else if stage == "esrgan" && let Some(size) = line.strip_prefix("size ") {
+                    let mut parts = size.split_whitespace();
+                    if let (Some(w), Some(h)) = (parts.next().and_then(|v| v.parse::<u32>().ok()), parts.next().and_then(|v| v.parse::<u32>().ok())) {
+                        let _ = size_tx.send((w, h));
                     }
+                    continue;
                 } else {
                     diagnostic.push_str(&line);
                     diagnostic.push('\n');
                     if diagnostic.len() > 4096 {
                         diagnostic.drain(..diagnostic.ceil_char_boundary(diagnostic.len() - 4096));
                     }
+                    None
+                };
+                if let Some(event) = event && !progress(event) {
+                    stop.store(true, Ordering::Relaxed);
+                    break;
                 }
             }
             diagnostic
         });
-        // Own processes inside the scope so a cancelled worker closes stderr
-        // before the reader thread is joined.
-        let mut pipeline = [decoder, filter, encoder];
-        loop {
-            ensure!(!stop.load(Ordering::Relaxed), "Video processing cancelled");
-            let mut complete = true;
-            for child in &mut pipeline {
-                match child.0.try_wait()? {
-                    Some(status) if !status.success() => {
-                        for child in &mut pipeline {
-                            let _ = child.0.kill();
-                        }
-                        let message = log.join().unwrap_or_default();
-                        errors.rewind()?;
-                        let mut detail = String::new();
-                        errors.by_ref().take(2048).read_to_string(&mut detail)?;
-                        anyhow::bail!("{stage} ({status}): {message}{detail}");
+        let mut pipeline = vec![decoder, filter];
+        let result = (|| -> Result<(u32, u32)> {
+            let (out_w, out_h) = if stage == "esrgan" {
+                loop {
+                    ensure!(!stop.load(Ordering::Relaxed), "Video processing cancelled");
+                    match size_rx.recv_timeout(Duration::from_millis(50)) {
+                        Ok(size) => break size,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => anyhow::bail!("ESRGAN worker failed before reporting output size"),
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
                     }
-                    None => complete = false,
-                    _ => {}
+                    for (i, child) in pipeline.iter_mut().enumerate() {
+                        if let Some(status) = child.0.try_wait()? {
+                            ensure!(status.success() && i != 1, "Video worker ({status}) before output size");
+                        }
+                    }
                 }
+            } else { (out_w, out_h) };
+            ensure!((1..=8192).contains(&out_w) && (1..=8192).contains(&out_h), "Output too large: {out_w}x{out_h}");
+            let pix = if (out_w | out_h) % 2 == 0 {
+                "yuv420p"
+            } else {
+                "yuv444p"
+            };
+            let mut encode = ffmpeg()?;
+            encode
+                .args([
+                    "-y",
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "rgb24",
+                    "-s",
+                    &format!("{out_w}x{out_h}"),
+                    "-framerate",
+                    &rate,
+                    "-i",
+                    "pipe:0",
+                    "-i",
+                ])
+                .arg(input);
+            let encoder = Process(
+                color
+                    .encode(&mut encode, None, pix)
+                    .args([
+                        "-map",
+                        "0:v:0",
+                        "-map",
+                        "1:a:0?",
+                        "-c:a",
+                        "aac",
+                        "-b:a",
+                        "192k",
+                        "-c:v",
+                        "libx264",
+                        "-crf",
+                        "17",
+                        "-pix_fmt",
+                        pix,
+                        "-movflags",
+                        "+faststart",
+                        "-f",
+                        "mp4",
+                    ])
+                    .arg(&tmp)
+                    .stdin(pipeline[1].0.stdout.take().unwrap())
+                    .stdout(Stdio::null())
+                    .spawn()
+                    .context("Video encoder")?,
+            );
+            pipeline.push(encoder);
+            loop {
+                ensure!(!stop.load(Ordering::Relaxed), "Video processing cancelled");
+                let mut complete = true;
+                for child in &mut pipeline {
+                    match child.0.try_wait()? {
+                        Some(status) => ensure!(status.success(), "{stage} ({status})"),
+                        None => complete = false,
+                    }
+                }
+                if complete { return Ok((out_w, out_h)); }
+                thread::sleep(Duration::from_millis(50));
             }
-            if complete {
-                log.join()
-                    .map_err(|_| anyhow::anyhow!("Video progress failed"))?;
-                return Ok(!stop.load(Ordering::Relaxed));
+        })();
+        // On startup errors or cancellation kill the entire bounded pipeline
+        // before joining the stderr reader; it cannot wait on a live worker.
+        drop(pipeline);
+        let diagnostic = log.join().map_err(|_| anyhow::anyhow!("Video progress failed"))?;
+        ensure!(!stop.load(Ordering::Relaxed), "Video processing cancelled");
+        result.map_err(|err| {
+            let mut detail = String::new();
+            let _ = error_reader.rewind().and_then(|_| error_reader.by_ref().take(2048).read_to_string(&mut detail));
+            anyhow::anyhow!("{err:#}: {diagnostic}{detail}")
+        })
+    });
+    let (out_w, out_h) = match outcome {
+        Ok(size) => size,
+        Err(err) => {
+            // Windows may briefly retain the encoder's file mapping/handle
+            // after process termination. Retry our own staging file before
+            // marking the job cancelled; TempPath's Drop alone ignores errors.
+            for _ in 0..20 {
+                match std::fs::remove_file(&tmp) {
+                    Ok(()) => {},
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(_) => {},
+                }
+                if !tmp.exists() { break; }
+                thread::sleep(Duration::from_millis(50));
             }
-            thread::sleep(Duration::from_millis(50));
+            if tmp.exists() {
+                return Err(err.context(format!("Could not remove incomplete temporary video: {}", tmp.display())));
+            }
+            return Err(err);
         }
-    })?;
-    ensure!(ok, "Video processing cancelled");
+    };
     tmp.persist_noclobber(output)?;
     Ok(FilterOutput {
         width: out_w,

@@ -37,8 +37,13 @@ int wmain(int argc, wchar_t** argv) try {
     cfg.dit_path = std::filesystem::path(argv[1]).u8string();
     cfg.vae_path = std::filesystem::path(argv[2]).u8string();
     cfg.upscaler_path = std::filesystem::path(argv[3]).u8string();
-    fprintf(stderr,"frame 0\n");
+    fputs("phase loading\n", stderr);
+    fflush(stderr);
     ksr::KsrFullEngine engine(cfg, W*H > 1440*1072);
+    // Reading, inferring and decoding the first window can take a while.
+    // Do not count any output frames until they have actually been written.
+    fputs("phase first_window\n", stderr);
+    fflush(stderr);
     const size_t bytes = size_t(W)*H*3;
     // A 65-frame window fits the engine's 17 latent frames. Keep the step
     // divisible by four so overlapping frames get identical global noise.

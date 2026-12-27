@@ -38,10 +38,12 @@ For a finished video, use the dedicated filters rather than image `upscale` or `
 
 ```powershell
 .\iw.exe video-upscale -i clip.mp4 -o clip-2x.mp4
+.\iw.exe video-upscalers
+.\iw.exe video-upscale -i clip.mp4 -m <ID> --scale 2 -o clip-esrgan.mp4
 .\iw.exe video-interpolate -i clip.mp4 -o clip-smooth.mp4
 ```
 
-Kandinsky VSR doubles width and height; FILM doubles average fps. Both need the local filter weights, FFmpeg and ffprobe; output is a new MP4 (first audio track retained as AAC). MCP names: `video_upscale`, `video_interpolate`. Pass an absolute local `input` and optionally a new `output` or `output_dir`. For long clips request `background:true`, poll `job_status` by `job_id` and read `result.path` when done; cancel with `job_cancel`.
+Kandinsky VSR (default) doubles width and height; ESRGAN/SRVGG/MoSR video models use `-m`/MCP `model` and `--scale`/`scale` (0 = native), available IDs from `video-upscalers`/`video_upscalers`. FILM doubles average fps. Both need the local filter weights, FFmpeg and ffprobe; output is a new MP4 (first audio track retained as AAC). MCP names: `video_upscale`, `video_interpolate`. Pass an absolute local `input` and optionally a new `output` or `output_dir`. For long clips request `background:true`, poll `job_status` by `job_id` and read `result.path` when done; cancel with `job_cancel`.
 
 ## Batch
 

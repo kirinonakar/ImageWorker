@@ -81,7 +81,7 @@ After an edit, **Brush** on the **Result** tab restores pixels from the input us
 
 The **Wiring** column shows the default file pairing for each model. Open **Model settings** in the options menu (⚙) to change the wiring manually: pick a model in the list, click a filename to choose another file from the model folder, and press **Save**. **Auto** restores the default matching, and **Close** discards unsaved changes.
 - Video encoding requires FFmpeg on `PATH`. FFmpeg also decodes AVIF input images; PNG, JPEG, GIF, and WebP are read in-process. MP4 uses H.264 with AAC when available.
-- Generated MP4 and AVIF use limited-range BT.709 conversion and matching color tags. FILM/VSR use the source color information when decoding and keep known SDR primaries and transfer in the output MP4. Their GPU workers process 8-bit RGB: tone-map PQ, HLG or Dolby Vision sources to SDR before filtering; they are rejected rather than silently relabeled. WebP keeps its own color convention.
+- Generated MP4 and AVIF use limited-range BT.709 conversion and matching color tags. Video post-processing uses the source color information when decoding and keep known SDR primaries and transfer in the output MP4. Their GPU workers process 8-bit RGB: tone-map PQ, HLG or Dolby Vision sources to SDR before filtering; they are rejected rather than silently relabeled. WebP keeps its own color convention.
 - Each Wan Turbo entry appears when its Lightx2v LoRA is present. Both use the matching high/low GGUF pair, scaled FP8 UMT5 XXL and Wan 2.1 VAE. The same LoRA is applied twice, with High checked at 2.5 and unchecked at 1.5. Euler with the simple scheduler and flow shift 8 runs two high-noise steps followed by two low-noise steps. Changing the total steps assigns half (rounded down) to high noise.
 - The P-H3 and two Pika workflow models appear as separate entries when their LoRA files are present. The default LoRA strength is 1, and using the default step count with the `auto` scheduler applies the workflow's manual sigma schedule. Both Pika models render 24 fps, 124 frames. Both default to 1344×768 (about 0.98 MP) when no input is provided; FL2VA scales that budget to the first frame when one is given. P-H3's separate prompt upsampler is not included.
 - Both Pika presets use `p-h3-image_text_encoder_int8_convrot.safetensors` with its built-in H3 connector. The bundled engine cannot load the block scales in the original Qwen3-VL 32B NVFP4-AWQ encoder.
@@ -92,12 +92,12 @@ The **Wiring** column shows the default file pairing for each model. Open **Mode
 
 ### Upscale and resize
 
-- The upscaler scan covers the `upscale_models`, `upscalers`, and `esrgan` folders (RealESRGAN, MoSR) and Kandinsky ImageSR in `diffusion_models`. Kandinsky ImageSR 2.0 reads official weights and ComfyUI BF16/FP8 files without conversion, and requires the FLUX VAE (`ae.safetensors`). Models with only 19 saved timesteps use the lowest usable noise value (0.07) for 1× refinement; 2× and 4× keep their existing settings.
+- The upscaler scan covers the `upscale_models`, `upscalers`, and `esrgan` folders (RealESRGAN RRDB, SRVGG (realesr-animevideov3, realesr-general-x4v3, realesr-general-wdn-x4v3), MoSR) and Kandinsky ImageSR in `diffusion_models`. SRVGG accepts safetensors and PyTorch tensor-only PTH checkpoints; general and WDN are separate models. Kandinsky ImageSR 2.0 reads official weights and ComfyUI BF16/FP8 files without conversion, and requires the FLUX VAE (`ae.safetensors`). Models with only 19 saved timesteps use the lowest usable noise value (0.07) for 1× refinement; 2× and 4× keep their existing settings.
 - Enable **Hires fix 1.5×** in the SDXL or SD 1.5 settings. The second pass uses nearest-exact latent upscaling, 20 steps, CFG 5 and denoising strength 0.6 with the selected sampler and scheduler.
 
-### Kandinsky VSR 2× video upscaling
+### Video upscaling
 
-Open a video or select a video result, then click **Upscale 2× (Kandinsky VSR)**. The new H.264 MP4 appears in history. It preserves the frame count, uses the source average frame rate and encodes the first audio track as AAC. The worker processes 65-frame windows with a 17-frame overlap. It keeps the previous output for the first five shared frames, then blends predictions for the same timestamps with a cosine ramp. Input is limited to 2,088,960 pixels after alignment and padding.
+Open a video or select a video result. Choose the video upscaler in the preview toolbar, then click **Upscale**. The default Kandinsky VSR uses temporal context and doubles both dimensions; installed ESRGAN/SRVGG/MoSR models upscale frames individually and support a custom scale (0 = native). VSR input is limited to 2,088,960 pixels after alignment and padding. Both stream frames, preserve their count and average FPS, and encode the first audio track as AAC. Output is a new H.264 MP4. The status shows model loading, first-window/frame processing and completed frames even when the source has no total frame count. ESRGAN/SRVGG use direct GPU convolution and adaptive tiles when VRAM permits, with 256-pixel fallback and a cached, parallel Lanczos3 resize (same filtering). To use conservative tiles and standard convolution, set `IW_ESRGAN_LEGACY=1`.
 
 The build restores `native/vsr` from a pinned revision and applies `patch/vsr.patch`. Run `.\vsr\build.ps1` to rebuild only the worker or `.\build.ps1` to also update `dist`. The GGUF adapter and streaming worker live under `vsr/` outside the disposable checkout.
 
@@ -126,6 +126,8 @@ Run from the distribution folder in PowerShell. `--root` temporarily overrides t
 .\iw.exe generate --help
 .\iw.exe upscale -i photo.png -m RealESRGAN_x4plus.safetensors --scale 2 -o big.png
 .\iw.exe video-upscale -i clip.mp4 -o clip-2x.mp4
+.\iw.exe video-upscalers
+.\iw.exe video-upscale -i clip.mp4 -m realesr-animevideov3 --scale 2 -o clip-esrgan.mp4
 .\iw.exe video-interpolate -i clip.mp4 -o clip-smooth.mp4
 .\iw.exe generate -m z_image_turbo -p "A red lighthouse by the sea" --seed 99 --count 2
 .\iw.exe generate -m juggernaut -p "A yellow sailboat" -i input.png --region 150,300,680,500 --strength 0.8 -o edit.png
@@ -138,7 +140,7 @@ Run from the distribution folder in PowerShell. `--root` temporarily overrides t
 
 Model names can be a full ID or any unique substring. Existing files are never overwritten. Without `-o`, a unique filename is generated. When a path has no format, its extension decides the format. With `--count`, the first image resolves the seed (saved setting, `--seed`, or random for `-1`) and each following image increments it by 1, like the GUI. `--sage`, `--batched-cfg`, `--tile`, and `--vram 12` are also supported.
 
-For an existing video, `video-upscale` runs [Kandinsky VSR](#kandinsky-vsr-2-video-upscaling) (2× width and height); `video-interpolate` runs [FILM](#film-frame-interpolation) (2× average frame rate). Both produce a **new MP4** and keep the first audio track as AAC if present. Omit `-o` to auto-name in the configured output folder. The result JSON includes `path`, `width`, `height`, `frame_rate` (exact fraction) and elapsed `seconds`. No diffusion model ID is needed. Use Ctrl+C to cancel.
+For an existing video, `video-upscale` runs [Kandinsky VSR or ESRGAN](#video-upscaling) (VSR is the default; use `video-upscalers` to list alternatives and `-m ID --scale N` to choose one); `video-interpolate` runs [FILM](#film-frame-interpolation) (2× average frame rate). Both produce a **new MP4** and keep the first audio track as AAC if present. Omit `-o` to auto-name in the configured output folder. The result JSON includes `path`, `width`, `height`, `frame_rate` (exact fraction) and elapsed `seconds`. Use Ctrl+C to cancel.
 
 ### Batch Mode
 

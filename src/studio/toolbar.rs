@@ -4,11 +4,12 @@ impl Studio {
     pub(super) fn toolbar(&self, cx: &mut Context<Self>) -> Div {
         let video = self.is_video();
         let has_src = self.input.is_some() || self.source_video.is_some();
-        let zoomable = (self.input.is_some() || self.result.is_some())
-            && (self.source || !self.video_result)
-            && !self.showing_references();
         // 동영상 재생 화면도 닫기 버튼으로 닫을 수 있게 한다.
         let video_open = self.active_video().is_some();
+        let zoomable = !video_open
+            && (self.input.is_some() || self.result.is_some())
+            && (self.source || !self.video_result)
+            && !self.showing_references();
         row()
             .flex_none()
             .child(
@@ -67,7 +68,7 @@ impl Studio {
                 }
                 r.child(group)
             })
-            .when(self.brush_available(), |r| {
+            .when(!video_open && self.brush_available(), |r| {
                 r.child(
                     button("brush", t("브러시", "Brush"), self.active_brush().is_some()).on_click(
                         cx.listener(|s, _, _, cx| {
@@ -79,7 +80,7 @@ impl Studio {
                     ),
                 )
             })
-            .when(!video && self.region.is_some(), |r| {
+            .when(!video_open && !video && self.region.is_some(), |r| {
                 r.child(
                     button(
                         "frame",
@@ -110,7 +111,12 @@ impl Studio {
                 })
             })
             .when(video_open, |r| {
-                r.child(
+                let model_id = &self.cfg.video_upscale;
+                let vsr = model_id.is_empty();
+                let name = if vsr { "Kandinsky VSR".to_owned() } else { display_name(model_id) };
+                let model_hint = tr!("동영상 업스케일 모델 선택: {}", "Select video upscale model: {}", if vsr { film::VSR_MODEL } else { model_id });
+                // Keep both tabs, the model, scale and Run within the minimum window width.
+                r.gap(px(4.)).flex_wrap().child(
                     icon_button(
                         "capture-last-frame",
                         "\u{E722}",
@@ -124,19 +130,35 @@ impl Studio {
                     })),
                 )
                 .child(
-                    button("film-2x", t("프레임 보간 2× (FILM)", "Interpolate 2× (FILM)"), false)
+                    button("film-2x", t("보간 2×", "Interpolate 2×"), false)
+                        .tooltip(tip(t("FILM 프레임 보간 2×", "FILM frame interpolation 2×")))
                         .on_click(cx.listener(|s, _, _, cx| {
-                            if let Err(e) = s.filter_video(false) {
+                            if let Err(e) = s.filter_video(false, cx) {
                                 s.fail(e);
                             }
                             cx.notify()
                         })),
                 )
                 .child(
-                    button("vsr-2x", t("업스케일 2× (Kandinsky VSR)", "Upscale 2× (Kandinsky VSR)"), false)
-                        .tooltip(tip(film::VSR_MODEL.to_owned()))
+                    fit_button("video-upscale-model", name, false, 110.)
+                        .tooltip(tip(model_hint))
                         .on_click(cx.listener(|s, _, _, cx| {
-                            if let Err(e) = s.filter_video(true) {
+                            s.page = Page::VideoUpscalers;
+                            s.search.update(cx, |f, cx| f.clear(cx));
+                            cx.notify()
+                        })),
+                )
+                .when(!vsr, |r| {
+                    r.child(label(t("배율", "Scale"))).child(
+                        div().id("video-upscale-scale").w(px(56.)).flex_none()
+                            .tooltip(tip(t("배율: 0 = 모델 기본 배율", "Scale: 0 = native factor")))
+                            .child(self.video_upscale_scale.clone())
+                    )
+                })
+                .child(
+                    button("vsr-2x", if vsr { t("업스케일 2×", "Upscale 2×") } else { t("업스케일", "Upscale") }, false)
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            if let Err(e) = s.filter_video(true, cx) {
                                 s.fail(e);
                             }
                             cx.notify()
@@ -189,7 +211,7 @@ impl Studio {
                 )
             })
             .when(
-                self.input.is_some() && (self.source || !self.video_result),
+                !video_open && self.input.is_some() && (self.source || !self.video_result),
                 |r| {
                     r.child(label("MP"))
                         .child(div().w(px(56.)).child(self.resize_mp.clone()))

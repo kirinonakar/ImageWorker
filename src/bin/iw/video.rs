@@ -1,4 +1,4 @@
-//! CLI/MCP adapters for the same two local video filters used in the studio.
+//! CLI/MCP adapters for the local video filters used in the studio.
 use anyhow::{Result, ensure};
 use imageworker::{Config, file_stamp, film::VideoFilter, unique_path_avoiding};
 use serde::Deserialize;
@@ -19,6 +19,12 @@ pub(super) struct VideoArgs {
     /// New H.264 MP4 file (otherwise auto-named in the output folder)
     #[arg(short, long, conflicts_with = "output_dir")]
     output: Option<PathBuf>,
+    /// Video upscaler ID (default kandinsky-vsr); video-upscale only
+    #[arg(short, long)]
+    model: Option<String>,
+    /// ESRGAN scale (0 = native); Kandinsky VSR is fixed at 2x
+    #[arg(long)]
+    scale: Option<f32>,
     // CLI uses the global --output-dir; MCP supplies this per call.
     #[arg(skip)]
     output_dir: Option<PathBuf>,
@@ -36,6 +42,14 @@ pub(super) struct VideoJob {
     auto_name: bool,
 }
 
+/// IDs accepted by the video upscaler, unlike the image catalog which also
+/// contains diffusion upscalers not suitable for a per-frame stream.
+pub(super) fn video_upscalers(cat: &imageworker::Catalog) -> Vec<&str> {
+    std::iter::once("kandinsky-vsr")
+        .chain(cat.upscalers.iter().filter(|(_, model)| model.video()).map(|(id, _)| id.as_str()))
+        .collect()
+}
+
 impl VideoArgs {
     pub(super) fn job(&self, filter: VideoFilter, cfg: &Config) -> Result<VideoJob> {
         ensure!(
@@ -49,6 +63,27 @@ impl VideoArgs {
             "Model folder not found: {}. Set the model folder in ImageWorker or use --root.",
             cfg.root.display()
         );
+        let filter = match filter {
+            VideoFilter::Interpolate => {
+                ensure!(self.model.is_none() && self.scale.is_none(), "model and scale are only supported by video-upscale");
+                VideoFilter::Interpolate
+            }
+            VideoFilter::Upscale => {
+                let id = self.model.as_deref().unwrap_or("kandinsky-vsr");
+                let scale = self.scale.unwrap_or(0.0);
+                ensure!((0.0..=8.0).contains(&scale), "Upscale scale must be between 0 and 8");
+                if id.eq_ignore_ascii_case("kandinsky-vsr") {
+                    ensure!(scale == 0.0 || scale == 2.0, "Kandinsky VSR supports only 2x scaling");
+                    VideoFilter::Upscale
+                } else {
+                    let cat = cfg.catalog()?;
+                    let model = cat.upscaler(id)?;
+                    ensure!(model.video(), "Video upscaling requires an ESRGAN/SRVGG/MoSR model or kandinsky-vsr");
+                    VideoFilter::Esrgan { path: model.path.clone(), scale }
+                }
+            }
+            other => other,
+        };
         let output = self.output.clone().unwrap_or_else(|| {
             self.output_dir
                 .clone()
@@ -130,7 +165,7 @@ impl VideoJob {
         mut progress: impl FnMut(&str) -> bool + Send,
     ) -> Result<Value> {
         let start = Instant::now();
-        let info = self.filter.run(
+        let info = self.filter.clone().run(
             &self.root,
             &self.cuda,
             &self.input,
@@ -167,6 +202,8 @@ mod tests {
             input: input.clone(),
             output_dir: None,
             output: None,
+            model: None,
+            scale: None,
             background: false,
         };
         let mut job = args.job(VideoFilter::Upscale, &cfg)?;
@@ -182,6 +219,38 @@ mod tests {
         let mut explicit = args.job(VideoFilter::Interpolate, &cfg)?;
         assert!(explicit.reserve_output(&[first]).is_err());
         args.output_dir = Some(root);
+        assert!(args.job(VideoFilter::Interpolate, &cfg).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn video_model_options_and_native_scale_are_validated() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let folder = root.join("upscale_models");
+        std::fs::create_dir(&folder)?;
+        let esrgan = folder.join("test.pth");
+        std::fs::write(&esrgan, [])?;
+        // Catalog detects pth by extension and diffusion models by header/name.
+        let cfg = Config { root: root.into(), output: root.into(), ..Default::default() };
+        let input = root.join("source.mkv");
+        std::fs::write(&input, [])?;
+        let cat = cfg.catalog()?;
+        let models = video_upscalers(&cat);
+        assert_eq!(models, ["kandinsky-vsr", "upscale_models/test.pth"]);
+        let mut args = VideoArgs { input, output: None, model: None, scale: None, output_dir: None, background: false };
+        assert!(matches!(args.job(VideoFilter::Upscale, &cfg)?.filter, VideoFilter::Upscale));
+        args.scale = Some(4.);
+        assert!(args.job(VideoFilter::Upscale, &cfg).is_err());
+        args.model = Some("upscale_models/test.pth".into());
+        let VideoFilter::Esrgan { path, scale } = args.job(VideoFilter::Upscale, &cfg)?.filter else {
+            anyhow::bail!("ESRGAN was not resolved")
+        };
+        assert_eq!(path, std::path::absolute(esrgan)?);
+        assert_eq!(scale, 4.);
+        args.scale = Some(f32::NAN);
+        assert!(args.job(VideoFilter::Upscale, &cfg).is_err());
+        args.scale = None;
         assert!(args.job(VideoFilter::Interpolate, &cfg).is_err());
         Ok(())
     }

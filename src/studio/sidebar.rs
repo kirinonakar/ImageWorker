@@ -198,6 +198,19 @@ impl Studio {
             .child(input)
     }
 
+    fn apply_upscaler_choice(&mut self, id: String, video: bool, cx: &mut Context<Self>) {
+        if video {
+            if self.cfg.video_upscale != id {
+                self.cfg.video_upscale = id;
+                self.schedule_save(cx);
+            }
+        } else {
+            self.remember_upscale(id);
+        }
+        self.page = Page::Controls;
+        cx.notify()
+    }
+
     pub(super) fn sidebar(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let model = self.cat.models.get(self.current);
         let video = model.is_some_and(Model::video);
@@ -209,6 +222,7 @@ impl Studio {
                 Page::SaveWorkflow => "save-workflow",
                 Page::Loras => "loras",
                 Page::Upscalers => "upscalers",
+                Page::VideoUpscalers => "video-upscalers",
             })
             .w(px(322.))
             .flex_none()
@@ -222,12 +236,15 @@ impl Studio {
         if self.page != Page::Controls {
             let workflows = self.page == Page::Workflows;
             let models = self.page == Page::Models;
-            let upscalers = self.page == Page::Upscalers;
+            let video_upscalers = self.page == Page::VideoUpscalers;
+            let upscalers = self.page == Page::Upscalers || video_upscalers;
             col = col.child(
                 row()
                     .justify_between()
                     .child(if models || workflows {
                         t("모델 선택", "Select model")
+                    } else if video_upscalers {
+                        t("동영상 업스케일 모델 선택", "Select video upscaler")
                     } else if upscalers {
                         t("업스케일 모델 선택", "Select upscaler")
                     } else {
@@ -322,35 +339,36 @@ impl Studio {
                     )
                 }
             } else if upscalers {
-                if terms.is_empty() {
+                let current = if video_upscalers { &self.cfg.video_upscale } else { &self.settings.upscale };
+                if terms.is_empty() || (video_upscalers && matches_search(["Kandinsky VSR 2×", film::VSR_MODEL], &terms)) {
                     list = list.child(
                         div()
-                            .id("upscaler-none")
+                            .id(if video_upscalers { "video-upscaler-vsr" } else { "upscaler-none" })
                             .flex_none()
                             .cursor_pointer()
                             .rounded(px(8.))
                             .p(px(9.))
                             .text_size(px(12.))
-                            .bg(rgb(if self.settings.upscale.is_empty() {
+                            .bg(rgb(if current.is_empty() {
                                 0x1d3a57
                             } else {
                                 0x232b36
                             }))
                             .hover(|d| d.bg(rgb(0x354455)))
-                            .child(t("사용 안 함", "None"))
-                            .on_click(cx.listener(|s, _, _, cx| {
-                                s.remember_upscale(String::new());
-                                s.page = Page::Controls;
-                                cx.notify()
+                            .child(if video_upscalers { "Kandinsky VSR 2×" } else { t("사용 안 함", "None") })
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                s.apply_upscaler_choice(String::new(), video_upscalers, cx);
                             })),
                     );
                 }
                 for (i, (id, u)) in self.cat.upscalers.iter().enumerate() {
-                    if !matches_search([id], &terms) {
+                    if (video_upscalers && !u.video())
+                        || !matches_search([id.as_str(), u.arch.as_str()], &terms)
+                    {
                         continue;
                     }
                     let name = id.clone();
-                    let selected = self.settings.upscale == name;
+                    let selected = current == &name;
                     list = list.child(
                         column()
                             .id(("upscaler", i))
@@ -364,9 +382,7 @@ impl Studio {
                             .child(label(u.arch.clone()).text_color(rgb(ACCENT)))
                             .child(div().text_size(px(12.)).child(name.clone()))
                             .on_click(cx.listener(move |s, _, _, cx| {
-                                s.remember_upscale(name.clone());
-                                s.page = Page::Controls;
-                                cx.notify()
+                                s.apply_upscaler_choice(name.clone(), video_upscalers, cx);
                             })),
                     )
                 }

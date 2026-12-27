@@ -125,7 +125,9 @@ enum Cmd {
         #[arg(long, allow_negative_numbers = true)]
         vram: Option<f64>,
     },
-    /// Upscale an existing video to 2x width and height with Kandinsky VSR (MP4)
+    /// List video upscaler model IDs
+    VideoUpscalers,
+    /// Upscale a video with Kandinsky VSR or an ESRGAN/SRVGG/MoSR model (MP4)
     VideoUpscale(VideoArgs),
     /// Double the frame rate of an existing video with FILM (MP4)
     VideoInterpolate(VideoArgs),
@@ -139,11 +141,16 @@ enum Cmd {
     Worker,
     #[command(hide = true)]
     FilmWorker { weights: PathBuf, width: i32, height: i32 },
+    #[command(hide = true)]
+    EsrganWorker { weights: PathBuf, scale: f32, width: u32, height: u32 },
 }
 fn main() -> Result<()> {
     let cli = Cli::parse();
     if let Cmd::FilmWorker { weights, width, height } = cli.cmd {
         return film::worker(&weights, width, height);
+    }
+    if let Cmd::EsrganWorker { weights, scale, width, height } = cli.cmd {
+        return imageworker::engine::video_esrgan_worker(&weights, scale, width, height);
     }
     if matches!(cli.cmd, Cmd::Worker) {
         let lang = std::env::var("IMAGEWORKER_LANG")
@@ -176,6 +183,9 @@ fn main() -> Result<()> {
     let mut session = Session::default();
     session.set_cuda(cfg.cuda.clone());
     match cli.cmd {
+        Cmd::VideoUpscalers => {
+            println!("{}", json!(video::video_upscalers(&cat?)));
+        }
         Cmd::Models => {
             let cat = cat?;
             println!("{}", serde_json::to_string_pretty(&cat.models)?)
@@ -404,7 +414,7 @@ fn main() -> Result<()> {
                 }
             }
         }
-        Cmd::Doctor | Cmd::Worker | Cmd::FilmWorker { .. } | Cmd::VideoUpscale(_) | Cmd::VideoInterpolate(_) => unreachable!(),
+        Cmd::Doctor | Cmd::Worker | Cmd::FilmWorker { .. } | Cmd::EsrganWorker { .. } | Cmd::VideoUpscale(_) | Cmd::VideoInterpolate(_) => unreachable!(),
     }
     Ok(())
 }
@@ -705,6 +715,8 @@ impl Shared {
                 count += 1;
                 let message = if total > 0 {
                     format!("{stage} {done} / {total}")
+                } else if matches!(stage, "vsr" | "esrgan" | "film") {
+                    format!("{stage} {done} frames processed")
                 } else {
                     stage.to_owned()
                 };
@@ -865,8 +877,12 @@ fn tools() -> Value {
             "output_dir":output_dir,"background":background
         }
     });
+    let mut video_upscale_schema = video_schema.clone();
+    video_upscale_schema["properties"]["model"] = json!({"type":"string","description":"ID from video_upscalers. Omit for kandinsky-vsr (temporal 2x); ESRGAN/SRVGG/MoSR upscales each frame with its image model."});
+    video_upscale_schema["properties"]["scale"] = json!({"type":"number","minimum":0,"maximum":8,"description":"ESRGAN/SRVGG/MoSR total scale; 0 or omitted uses native scale. Kandinsky VSR accepts only 2x (or omitted/0)."});
     json!({"tools":[
-        {"name":"video_upscale","description":"Upscale an existing video with local Kandinsky VSR: 2x width and height, same frame count and average fps. Requires the VSR model bundle, iw-vsr.exe, FFmpeg and ffprobe. H.264 MP4 with optional AAC audio. Use background:true and job_status for long clips. Returns path, width, height and frame_rate.","inputSchema":video_schema},
+        {"name":"video_upscale","description":"Upscale an existing video with Kandinsky VSR (default 2x) or an ESRGAN/SRVGG/MoSR model from video_upscalers. Same frame count and average fps; H.264 MP4 with optional AAC audio. Requires FFmpeg and ffprobe and the chosen local model. Use background:true and job_status for long clips. Returns path, width, height and frame_rate.","inputSchema":video_upscale_schema},
+        {"name":"video_upscalers","description":"List video upscaler IDs: kandinsky-vsr and installed ESRGAN/SRVGG/MoSR models.","inputSchema":empty},
         {"name":"video_interpolate","description":"Interpolate an existing video with local FILM: 2x frame count and average fps, unchanged dimensions. Requires film_net_fp32.pt in the model folder, FFmpeg and ffprobe. H.264 MP4 with optional AAC audio. Use background:true and job_status for long clips. Returns path, width, height and frame_rate.","inputSchema":video_schema},
         {"name":"models","description":"List IDs, families, defaults and current settings. Choose a model with missing: [].","inputSchema":empty},
         {"name":"loras","description":"List names for settings.loras.","inputSchema":empty},
@@ -953,6 +969,9 @@ fn rpc(
                     "loras" => {
                         let cat = catalog(cat)?;
                         Ok(Some(json!(cat.loras.keys().collect::<Vec<_>>())))
+                    }
+                    "video_upscalers" => {
+                        Ok(Some(json!(video::video_upscalers(catalog(cat)?))))
                     }
                     "upscalers" => {
                         let cat = catalog(cat)?;
