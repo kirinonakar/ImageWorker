@@ -125,7 +125,17 @@ impl Studio {
                 .child(
                     button("film-2x", t("프레임 보간 2× (FILM)", "Interpolate 2× (FILM)"), false)
                         .on_click(cx.listener(|s, _, _, cx| {
-                            if let Err(e) = s.interpolate() {
+                            if let Err(e) = s.filter_video(false) {
+                                s.fail(e);
+                            }
+                            cx.notify()
+                        })),
+                )
+                .child(
+                    button("vsr-2x", t("업스케일 2× (Kandinsky VSR)", "Upscale 2× (Kandinsky VSR)"), false)
+                        .tooltip(tip(film::VSR_MODEL.to_owned()))
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            if let Err(e) = s.filter_video(true) {
                                 s.fail(e);
                             }
                             cx.notify()

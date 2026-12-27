@@ -35,11 +35,12 @@ pub(super) fn button(
     button_style(id, active).child(text.into())
 }
 pub(super) fn icon_button(
-    id: &'static str,
+    id: impl Into<SharedString>,
     glyph: &'static str,
     name: &'static str,
 ) -> Stateful<Div> {
-    button(id, glyph, false)
+    let id = id.into();
+    button(id.clone(), glyph, false)
         .role(Role::Button)
         .accessibility_id(id)
         .aria_label(name)

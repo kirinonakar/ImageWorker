@@ -85,6 +85,9 @@ pub fn upscaler_architecture(path: &Path) -> Option<(&'static str, bool)> {
         return None;
     }
     let name = path.file_name()?.to_string_lossy().to_lowercase();
+    if name.contains("kandinsky") && name.contains("vsr") {
+        return None;
+    }
     if name.contains("kandinsky") && name.contains("sr") {
         Some(("kandinsky", true))
     } else if name.ends_with(".pth") || name.ends_with(".gguf") {

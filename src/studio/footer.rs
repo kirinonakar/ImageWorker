@@ -150,6 +150,15 @@ impl Studio {
                                         cx.write_to_clipboard(ClipboardItem::new_string(text));
                                     }
                                 })))
+                            .child(icon_button("prompt-paste", "\u{E77F}", t("프롬프트 붙여넣기", "Paste prompt"))
+                                .w(px(26.)).h(px(24.)).text_size(px(14.))
+                                .on_click(cx.listener(|s, _, window, cx| {
+                                    s.prompt.update(cx, |field, cx| {
+                                        field.focus.focus(window, cx);
+                                        field.paste(window, cx);
+                                    });
+                                    cx.notify();
+                                })))
                             .child(icon_button("prompt-clear", "\u{E894}", t("프롬프트 지우기", "Clear prompt"))
                                 .w(px(26.)).h(px(24.)).text_size(px(14.))
                                 .on_click(cx.listener(|s, _, _, cx| {

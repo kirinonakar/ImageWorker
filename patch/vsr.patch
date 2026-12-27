@@ -1,0 +1,90 @@
+diff --git a/src/ksr_engine.cuh b/src/ksr_engine.cuh
+index 3e500d2..77f4303 100644
+--- a/src/ksr_engine.cuh
++++ b/src/ksr_engine.cuh
+@@ -158,7 +158,7 @@ inline void cpu_hann_accumulate_tile_u16_seg(const uint16_t* seg_rgb, float* can
+ 
+ class KsrFullEngine {
+  public:
+-  explicit KsrFullEngine(const KsrConfig& cfg) : cfg_(cfg) {
++  explicit KsrFullEngine(const KsrConfig& cfg, bool full_hd = false) : cfg_(cfg) {
+     KSR_CUDA_CHECK(cudaStreamCreate(&stream_));
+     KSR_CUDA_CHECK(cudaStreamCreateWithFlags(&copy_stream_, cudaStreamNonBlocking));
+     for (int i = 0; i < 2; ++i) {
+@@ -170,15 +170,15 @@ class KsrFullEngine {
+     // With zero-copy 2-ptr causal pad (-576 MiB scratch) + uint16 tile output (-347 MiB):
+     //   fast (5.55 GiB): ping 1450 + pong 400 + cache 1850 + scratch 1850 MiB -> exact 48x48 (4x3=12 tiles!) fit, <=12.6 GB VRAM!
+     //   ultra (5.80 GiB): ping 1450 + pong 400 + cache 2000 + scratch 1950 MiB (seg=1!)
+-    pool_bytes_ = 5550ULL << 20;
++    pool_bytes_ = (full_hd ? 7680ULL : 5550ULL) << 20;
+     KSR_CUDA_CHECK(cudaMalloc(&pool_base_, pool_bytes_));
+     uint8_t* p = static_cast<uint8_t*>(pool_base_);
+ 
+     // Slice pool for Encoder (3.0 GB scratch + 2.2 GB cache = 5.2 GB <= 5.55 GiB)
+     void* enc_scratch = p;
+-    size_t enc_scratch_sz = 3000ULL << 20;
++    size_t enc_scratch_sz = (full_hd ? 4352ULL : 3000ULL) << 20;
+     void* enc_cache = p + enc_scratch_sz;
+-    size_t enc_cache_sz = 2200ULL << 20;
++    size_t enc_cache_sz = (full_hd ? 3000ULL : 2200ULL) << 20;
+ 
+     // Slice pool for LatentUpscaler (2.0 GB -> handles 180-500+ continuous frames!) & DiT (1.6 GB at fixed offset 0 -> fits T_lat=13/17 CUDA Graph!)
+     void* up_scratch = p;
+@@ -278,7 +278,7 @@ class KsrFullEngine {
+     //   Stage 3  (Dec) : full p[0..5550 MiB] for 48x48 decode! Latents staged cleanly in CPU RAM (142 MB, 6ms PCIe!)
+     //   Stage 4  (Post): p[0..100 MiB] for single-frame bicubic resize!
+     uint8_t* pool_p = static_cast<uint8_t*>(pool_base_);
+-    d_scl_ = reinterpret_cast<float*>(pool_p + (5250ULL << 20));
++    d_scl_ = reinterpret_cast<float*>(pool_p + pool_bytes_ - (300ULL << 20));
+     Arena s2_arena;
+     s2_arena.bind(pool_p + (2048ULL << 20), pool_bytes_ - (2048ULL << 20));
+     d_low_all_ = s2_arena.alloc<float>(size_t(n_tiles) * tile_lat_elems);
+diff --git a/src/ksr_safetensors.hpp b/src/ksr_safetensors.hpp
+index 229749f..66a87bc 100644
+--- a/src/ksr_safetensors.hpp
++++ b/src/ksr_safetensors.hpp
+@@ -3,6 +3,8 @@
+ #define WIN32_LEAN_AND_MEAN
+ #define NOMINMAX
+ #include <windows.h>
++#include <filesystem>
++#include <immintrin.h>
+ 
+ #include <nlohmann/json.hpp>
+ 
+@@ -31,7 +33,7 @@ struct StTensor {
+ class SafetensorsFile {
+  public:
+   explicit SafetensorsFile(const std::string& path) {
+-    hfile_ = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
++    hfile_ = CreateFileW(std::filesystem::u8path(path).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+     if (hfile_ == INVALID_HANDLE_VALUE) {
+       throw std::runtime_error("SafetensorsFile: cannot open " + path);
+@@ -54,6 +56,7 @@ class SafetensorsFile {
+       throw std::runtime_error("SafetensorsFile: MapViewOfFile failed " + path);
+     }
+ 
++    if (!std::memcmp(base_, "GGUF", 4)) { load_gguf(); return; }
+     uint64_t hdr_len = 0;
+     std::memcpy(&hdr_len, base_, 8);
+     if (8 + hdr_len > file_size_) {
+@@ -71,7 +74,9 @@ class SafetensorsFile {
+       auto offs = it.value().at("data_offsets").get<std::vector<size_t>>();
+       t.data = data_base + offs[0];
+       t.nbytes = offs[1] - offs[0];
+-      tensors_.emplace(it.key(), std::move(t));
++      const auto& name = it.key();
++      if (name.rfind("_models.0.", 0) == 0) tensors_.emplace(name.substr(10), t);
++      tensors_.emplace(name, std::move(t));
+     }
+   }
+ 
+@@ -92,6 +97,7 @@ class SafetensorsFile {
+   }
+ 
+  private:
++#include "gguf.inc"
+   HANDLE hfile_ = INVALID_HANDLE_VALUE;
+   HANDLE hmapping_ = nullptr;
+   const uint8_t* base_ = nullptr;

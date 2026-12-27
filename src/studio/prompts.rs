@@ -85,8 +85,9 @@ impl Studio {
             .map(|(id, glyph, title, list)| {
                 icon_button(id, glyph, title)
                     .h(px(30.))
-                    .on_click(cx.listener(move |s, _, _, cx| {
+                    .on_click(cx.listener(move |s, _, window, cx| {
                         s.prompt_list = Some(list);
+                        s.prompt_list_focus.focus(window, cx);
                         cx.notify();
                     }))
             }),
@@ -119,6 +120,7 @@ impl Studio {
                 let text = SharedString::from(text.clone());
                 let apply = text.clone();
                 let remove = text.clone();
+                let copy = text.clone();
                 let favorite = self.cfg.favorite_prompts.iter().any(|p| p == text.as_str());
                 row()
                     .flex_none()
@@ -140,6 +142,17 @@ impl Studio {
                                 })),
                         )
                     })
+                    .child(
+                        icon_button(
+                            format!("prompt-item-copy-{i}"),
+                            "\u{E8C8}",
+                            t("프롬프트 복사", "Copy prompt"),
+                        )
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy.to_string()));
+                            cx.stop_propagation();
+                        })),
+                    )
                     .child(button(("prompt-use", i), t("입력", "Use"), true).on_click(
                         cx.listener(move |s, _, _, cx| s.set_prompt(apply.to_string(), cx)),
                     ))
@@ -153,6 +166,7 @@ impl Studio {
             }));
         div()
             .id("prompt-backdrop")
+            .track_focus(&self.prompt_list_focus)
             .absolute()
             .inset_0()
             .size_full()

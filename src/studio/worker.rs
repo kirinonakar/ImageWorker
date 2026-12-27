@@ -21,7 +21,8 @@ pub(super) enum Command {
     Upscale(UpscaleJob, bool),
     Resize(ResizeJob),
     CaptureLastFrame { input: PathBuf, output: PathBuf },
-    Film {
+    VideoFilter {
+        upscale: bool,
         root: PathBuf,
         cuda: PathBuf,
         input: PathBuf,
@@ -116,13 +117,17 @@ pub(super) fn spawn_worker(
                     let result = imageworker::film::capture_last_frame(&input, &output, &stop);
                     let _ = send.send_blocking(Event::VideoExported(result.map(|_| output)));
                 }
-                Command::Film { root, cuda, input, output } => {
+                Command::VideoFilter { root, cuda, input, output, upscale } => {
                     session.clear();
                     let result = (|| {
-                        let exe = std::env::current_exe()?.with_file_name("iw.exe");
-                        imageworker::film::interpolate(&exe, &root, &cuda, &input, &output, &stop, |s| {
-                            send.send_blocking(Event::Progress(s)).is_ok()
-                        })
+                        let progress = |s| send.send_blocking(Event::Progress(s)).is_ok();
+                        if upscale {
+                            let exe = std::env::current_exe()?.with_file_name("iw-vsr.exe");
+                            imageworker::film::upscale(&exe, &root, &cuda, &input, &output, &stop, progress)
+                        } else {
+                            let exe = std::env::current_exe()?.with_file_name("iw.exe");
+                            imageworker::film::interpolate(&exe, &root, &cuda, &input, &output, &stop, progress)
+                        }
                     })();
                     let _ = send.send_blocking(Event::VideoExported(result.map(|_| output)));
                 }

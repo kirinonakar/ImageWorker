@@ -310,7 +310,7 @@ impl BlockEditor {
         }
     }
 
-    fn paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             self.replace_text_in_range(None, &text.replace("\r\n", "\n"), window, cx);
         }

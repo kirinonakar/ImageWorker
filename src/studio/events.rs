@@ -133,6 +133,7 @@ impl Studio {
                     t("업스케일 중", "Upscaling")
                 } else {
                     match stage {
+                        "vsr" => t("Kandinsky 비디오 업스케일", "Kandinsky video upscale"),
                         "film" => t("FILM 프레임 보간", "FILM interpolation"),
                         "sampling" => t("샘플링", "Sampling"),
                         "loading" => t("모델 불러오는 중", "Loading model"),
@@ -180,7 +181,7 @@ impl Studio {
                     Ok(path) => {
                         self.remember(path.clone(), true);
                         self.result_input = None;
-                        self.show_video(path, t("FILM 2× 완료   ·   ", "FILM 2× done   ·   "));
+                        self.show_video(path, t("동영상 저장 완료   ·   ", "Video saved   ·   "));
                     }
                     Err(_) if self.cancel.load(Ordering::Relaxed) => {
                         self.status = t("취소됨", "Cancelled").into();

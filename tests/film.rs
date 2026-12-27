@@ -49,3 +49,78 @@ fn film_weights_follow_the_selected_root() -> Result<()> {
     assert_eq!(film::find_weights(&root)?, preferred);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires CUDA, iw-vsr.exe and the Kandinsky VSR model bundle"]
+fn kandinsky_video() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let input = dir.path().join("video.mp4");
+    let root = std::path::PathBuf::from(std::env::var_os("IW_MODEL_ROOT").unwrap());
+    assert!(
+        std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=160x96:r=24000/1001:d=1.5",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=d=1.5"
+            ])
+            .arg(&input)
+            .status()?
+            .success()
+    );
+    let scale = 2u32;
+    let output = dir.path().join(format!("out{scale}.mp4"));
+    film::upscale(
+        std::path::Path::new("target/release/iw-vsr.exe"),
+        &root,
+        std::path::Path::new(""),
+        &input,
+        &output,
+        &false.into(),
+        |s| {
+            eprintln!("{s}");
+            true
+        },
+    )?;
+    let probe = std::process::Command::new("ffprobe")
+        .args(["-v", "error", "-show_streams", "-of", "json"])
+        .arg(&output)
+        .output()?;
+    let data: serde_json::Value = serde_json::from_slice(&probe.stdout)?;
+    let video = &data["streams"][0];
+    assert_eq!(video["width"], 160 * scale);
+    assert_eq!(video["height"], 96 * scale);
+    assert_eq!(video["nb_frames"], "36");
+    assert_eq!(video["avg_frame_rate"], "24000/1001");
+    assert_eq!(data["streams"][1]["codec_type"], "audio");
+
+    // Check spatial correspondence too: raw RGB must reach FFmpeg byte-for-byte.
+    let last_frame = |video: &std::path::Path, name: &str| -> Result<_> {
+        let path = dir.path().join(name);
+        film::capture_last_frame(video, &path, &false.into())?;
+        Ok(image::open(path)?
+            .resize_exact(160, 96, image::imageops::FilterType::Triangle)
+            .to_rgb8())
+    };
+    let reference = last_frame(&input, "source.png")?;
+    let result = last_frame(&output, "result.png")?;
+    let error: usize = reference
+        .iter()
+        .zip(result.iter())
+        .map(|(a, b)| a.abs_diff(*b) as usize)
+        .sum();
+    assert!(error / reference.len() < 35, "Corrupt VSR output");
+
+    Ok(())
+}
+
+#[test]
+fn vsr_is_not_an_image_upscaler() {
+    assert!(imageworker::upscaler_architecture(std::path::Path::new(film::VSR_MODEL)).is_none());
+}

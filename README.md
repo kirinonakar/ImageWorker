@@ -94,6 +94,17 @@ The **Wiring** column shows the default file pairing for each model. Open **Mode
 - The upscaler scan covers the `upscale_models`, `upscalers`, and `esrgan` folders (RealESRGAN, MoSR) and Kandinsky ImageSR in `diffusion_models`. Kandinsky ImageSR 2.0 reads official weights and ComfyUI BF16/FP8 files without conversion, and requires the FLUX VAE (`ae.safetensors`). Models with only 19 saved timesteps use the lowest usable noise value (0.07) for 1× refinement; 2× and 4× keep their existing settings.
 - Enable **Hires fix 1.5×** in the SDXL or SD 1.5 settings. The second pass uses nearest-exact latent upscaling, 20 steps, CFG 5 and denoising strength 0.6 with the selected sampler and scheduler.
 
+### Kandinsky VSR 2× video upscaling
+
+Open a video or select a video result, then click **Upscale 2× (Kandinsky VSR)**. The new H.264 MP4 appears in history. It preserves the frame count, uses the source average frame rate and encodes the first audio track as AAC. The worker processes overlapping 33-frame windows. Input is limited to 2,088,960 pixels after alignment and padding.
+
+The [native CUDA engine](https://github.com/tummypics/kandinsky-vsr-2.0-cpp-engine) runs in **iw-vsr.exe** with no Python runtime. The supplied build targets SM 120 and requires CUDA 13 cuBLAS, FFmpeg and ffprobe. The GGUF loader converts the Q8_0 weights to the engine’s rotated INT8 and floating-point formats in memory. The native engine uses the 2× branch only.
+
+Put the [official GGUF](https://huggingface.co/kandinskylab/Kandinsky-6.0-VSR-2.0-distilled2steps-GGUF) under the configured model root at `unet/Kandinsky-6.0-VSR-2.0-distilled2steps-Q8_0.gguf`. Run `.\setup-vsr.ps1 -ModelRoot D:\path\to\models` once to install or verify the two companion weights (10.8 GB).
+
+- `vae/kandinsky6_vsr2_kvae_bf16.safetensors`
+- `latent_upscale_models/kandinsky6_vsr2_latent_upscaler_x2_x4_bf16.safetensors`
+
 ### FILM frame interpolation
 
 Open or drop a video (MP4, MOV, MKV, WebM, AVI and others), or select a generated video from history. Click **Interpolate 2× (FILM)** in the preview toolbar. The new MP4 appears in the output folder and history. The output has twice the frame count, twice the average frame rate, and the first audio track encoded as AAC when present. Variable-rate clips are converted to constant frame rate.

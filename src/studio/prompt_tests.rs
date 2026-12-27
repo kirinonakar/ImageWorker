@@ -45,7 +45,7 @@ fn prompt_buttons_and_saved_lists() -> Result<()> {
     };
     let tools = buttons(&mut app, 26., 24.)?;
     let lists = buttons(&mut app, 34., 30.)?;
-    assert_eq!((tools.len(), lists.len()), (2, 2));
+    assert_eq!((tools.len(), lists.len()), (3, 2));
     click(&mut app, handle, tools[0])?;
     handle.update(&mut app, |_, _, cx| {
         assert_eq!(
@@ -53,11 +53,26 @@ fn prompt_buttons_and_saved_lists() -> Result<()> {
             Some(text)
         );
     })?;
-    click(&mut app, handle, tools[1])?;
+    click(&mut app, handle, tools[2])?;
     handle.update(&mut app, |s, _, cx| {
         assert!(s.prompt.read(cx).text().is_empty());
         assert_eq!(s.negative.read(cx).text(), "blur");
     })?;
+    click(&mut app, handle, tools[1])?;
+    handle.update(&mut app, |s, _, cx| {
+        assert_eq!(s.prompt.read(cx).text(), text);
+        assert_eq!(s.negative.read(cx).text(), "blur");
+        s.set_prompt("draft".into(), cx);
+    })?;
+    let escape = |app: &mut HeadlessAppContext| -> Result<()> {
+        app.update_window(handle.into(), |_, w, cx| {
+            w.draw(cx).clear(cx);
+            w.dispatch_keystroke(Keystroke::parse("escape").unwrap(), cx);
+        })?;
+        app.run_until_parked();
+        assert!(handle.update(app, |s, _, _| s.prompt_list.is_none())?);
+        Ok(())
+    };
     click(&mut app, handle, lists[0])?;
     assert!(handle.update(&mut app, |s, _, _| s.prompt_list
         == Some(prompts::List::History))?);
@@ -83,11 +98,38 @@ fn prompt_buttons_and_saved_lists() -> Result<()> {
             points
         })
     };
+    for (i, button) in lists.iter().enumerate() {
+        if i == 1 {
+            click(&mut app, handle, *button)?;
+        }
+        assert!(handle.update(&mut app, |s, _, _| s.prompt_list.is_some())?);
+        escape(&mut app)?;
+    }
+    let copy_row = |app: &mut HeadlessAppContext, pos| -> Result<()> {
+        handle.update(app, |_, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string("old".into()))
+        })?;
+        click(app, handle, pos)?;
+        handle.update(app, |s, _, cx| {
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+                Some(text)
+            );
+            assert!(s.prompt_list.is_some());
+        })?;
+        Ok(())
+    };
+    click(&mut app, handle, lists[0])?;
     let controls = actions(&mut app)?;
-    assert_eq!(controls.len(), 3);
+    assert_eq!(controls.len(), 4);
+    copy_row(&mut app, controls[1])?;
+    assert_eq!(
+        handle.update(&mut app, |s, _, cx| s.prompt.read(cx).text())?,
+        "draft"
+    );
     click(&mut app, handle, controls[0])?;
     assert_eq!(Config::read()?.favorite_prompts, [text]);
-    click(&mut app, handle, controls[1])?;
+    click(&mut app, handle, controls[2])?;
     assert_eq!(
         handle.update(&mut app, |s, _, cx| s.prompt.read(cx).text())?,
         text
@@ -96,8 +138,9 @@ fn prompt_buttons_and_saved_lists() -> Result<()> {
     assert!(handle.update(&mut app, |s, _, _| s.prompt_list
         == Some(prompts::List::Favorites))?);
     let controls = actions(&mut app)?;
-    assert_eq!(controls.len(), 2);
-    click(&mut app, handle, controls[1])?;
+    assert_eq!(controls.len(), 3);
+    copy_row(&mut app, controls[0])?;
+    click(&mut app, handle, controls[2])?;
     let cfg = Config::read()?;
     assert!(cfg.favorite_prompts.is_empty());
     assert_eq!(cfg.prompt_history, [text]);

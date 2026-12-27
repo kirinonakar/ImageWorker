@@ -429,13 +429,15 @@ impl Studio {
         Ok(())
     }
 
-    pub(super) fn interpolate(&mut self) -> Result<()> {
+    pub(super) fn filter_video(&mut self, upscale: bool) -> Result<()> {
         ensure!(!self.busy, t("이미 작업 중입니다", "Already working"));
         let input = self.result.clone().filter(|_| self.video_result && !self.source)
             .context(t("동영상을 열어주세요", "Open a video"))?;
-        let output = unique_path(self.cfg.output_dir().join(format!("iw_{}-film2x.mp4", file_stamp())));
+        let suffix = if upscale { "vsr2x" } else { "film2x" };
+        let output = unique_path(self.cfg.output_dir().join(format!("iw_{}-{suffix}.mp4", file_stamp())));
         self.cancel.store(false, Ordering::Relaxed);
-        self.commands.send(Command::Film {
+        self.commands.send(Command::VideoFilter {
+            upscale,
             root: self.cfg.root.clone(),
             cuda: self.cfg.cuda.clone(),
             input,
@@ -447,7 +449,11 @@ impl Studio {
         self.error = false;
         self.started = Some(Instant::now());
         self.progress = None;
-        self.status = t("FILM 준비 중…", "Preparing FILM…").into();
+        self.status = if upscale {
+            t("Kandinsky VSR 준비 중…", "Preparing Kandinsky VSR…")
+        } else {
+            t("FILM 준비 중…", "Preparing FILM…")
+        }.into();
         Ok(())
     }
 

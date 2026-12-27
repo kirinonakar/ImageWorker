@@ -54,7 +54,7 @@ struct Video {
     total: u64,
 }
 
-fn probe(input: &Path) -> Result<Video> {
+fn probe(input: &Path, fps_multiplier: u64) -> Result<Video> {
     let info = Command::new("ffprobe")
         .creation_flags(0x08000000)
         .args([
@@ -68,7 +68,7 @@ fn probe(input: &Path) -> Result<Video> {
         ])
         .arg(input)
         .output()
-        .context("FILM requires ffprobe on PATH")?;
+        .context("Video processing requires ffprobe on PATH")?;
     ensure!(
         info.status.success(),
         "ffprobe: {}",
@@ -80,7 +80,7 @@ fn probe(input: &Path) -> Result<Video> {
     let mut height = video["height"].as_u64().context("Missing video height")?;
     ensure!(
         (1..=8192).contains(&width) && (1..=8192).contains(&height),
-        "Unsupported FILM dimensions"
+        "Unsupported video dimensions"
     );
     for entry in video["side_data_list"].as_array().into_iter().flatten() {
         if entry["rotation"].as_i64().unwrap_or(0).rem_euclid(180) == 90 {
@@ -92,7 +92,7 @@ fn probe(input: &Path) -> Result<Video> {
         .find_map(|key| {
             let (n, d) = video[key].as_str()?.split_once('/')?;
             let (n, d) = (n.parse::<u32>().ok()?, d.parse::<u32>().ok()?);
-            (n > 0 && d > 0).then(|| format!("{}/{d}", u64::from(n) * 2))
+            (n > 0 && d > 0).then(|| format!("{}/{d}", u64::from(n) * fps_multiplier))
         })
         .context("Invalid video frame rate")?;
     Ok(Video {
@@ -194,12 +194,103 @@ pub fn interpolate(
     progress: impl Fn(String) -> bool + Send,
 ) -> Result<()> {
     let weights = find_weights(root)?;
+    let mut cmd = cuda_command(exe, cuda)?;
+    cmd.arg("film-worker").arg(weights);
+    run_filter(cmd, input, output, 1, stop, progress)
+}
+
+pub const VSR_MODEL: &str = "Kandinsky-6.0-VSR-2.0-distilled2steps-Q8_0.gguf";
+pub const VSR_VAE: &str = "vae/kandinsky6_vsr2_kvae_bf16.safetensors";
+pub const VSR_LATENT: &str =
+    "latent_upscale_models/kandinsky6_vsr2_latent_upscaler_x2_x4_bf16.safetensors";
+
+pub fn upscale(
+    exe: &Path,
+    root: &Path,
+    cuda: &Path,
+    input: &Path,
+    output: &Path,
+    stop: &AtomicBool,
+    progress: impl Fn(String) -> bool + Send,
+) -> Result<()> {
+    let mut cmd = cuda_command(exe, cuda)?;
+    // The native kernels expect the exact tensor layouts in the pinned release.
+    // Reject partial downloads before mapping the weights in the worker.
+    for (path, size) in [
+        (root.join("unet").join(VSR_MODEL), 1_517_321_824u64),
+        (root.join(VSR_VAE), 3_477_800_286),
+        (root.join(VSR_LATENT), 7_308_101_968),
+    ] {
+        let meta = path.metadata().with_context(|| {
+            crate::tr!(
+                "Kandinsky VSR 모델을 찾지 못했습니다: {}",
+                "Missing Kandinsky VSR model: {}",
+                path.display()
+            )
+        })?;
+        ensure!(
+            meta.is_file() && meta.len() == size,
+            "{}",
+            crate::tr!(
+                "Kandinsky VSR 모델 파일 크기가 맞지 않습니다: {}",
+                "Unexpected Kandinsky VSR model size: {}",
+                path.display()
+            )
+        );
+        cmd.arg(path);
+    }
+    run_filter(cmd, input, output, 2, stop, progress)
+}
+
+fn cuda_command(exe: &Path, cuda: &Path) -> Result<Command> {
+    let cuda = if cuda.as_os_str().is_empty() {
+        Path::new(crate::session::DEFAULT_CUDA)
+    } else {
+        cuda
+    };
+    let mut paths = vec![cuda.to_owned()];
+    paths.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+    let mut cmd = Command::new(exe);
+    cmd.env("PATH", std::env::join_paths(paths)?);
+    Ok(cmd)
+}
+
+fn run_filter(
+    mut cmd: Command,
+    input: &Path,
+    output: &Path,
+    scale: u32,
+    stop: &AtomicBool,
+    progress: impl Fn(String) -> bool + Send,
+) -> Result<()> {
+    let stage = if scale == 1 { "film" } else { "vsr" };
     let Video {
         width,
         height,
         rate,
         total,
-    } = probe(input)?;
+    } = probe(input, if scale == 1 { 2 } else { 1 })?;
+    let (out_w, out_h) = (width * scale, height * scale);
+    if scale == 2 {
+        let w = width.next_multiple_of(16).max(256);
+        let h = height.next_multiple_of(16).max(256);
+        ensure!(
+            w * h <= 1920 * 1088,
+            "{}",
+            crate::tr!(
+                "VSR 입력 크기는 16픽셀 정렬 후 최대 2.09 MP입니다 ({}×{})",
+                "VSR input exceeds 2.09 MP after alignment ({}×{})",
+                w,
+                h
+            )
+        );
+    }
+    ensure!(
+        out_w <= 8192 && out_h <= 8192,
+        "Output too large: {out_w}×{out_h}"
+    );
     let dir = output.parent().context("Missing output directory")?;
     std::fs::create_dir_all(dir)?;
     let tmp = tempfile::Builder::new()
@@ -232,32 +323,19 @@ pub fn interpolate(
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .spawn()
-            .context("FILM decoder")?,
+            .context("Video decoder")?,
     );
-    let cuda = if cuda.as_os_str().is_empty() {
-        Path::new(crate::session::DEFAULT_CUDA)
-    } else {
-        cuda
-    };
-    let mut paths = vec![cuda.to_owned()];
-    paths.extend(std::env::split_paths(
-        &std::env::var_os("PATH").unwrap_or_default(),
-    ));
     let mut filter = Process(
-        Command::new(exe)
-            .creation_flags(0x08000000)
-            .env("PATH", std::env::join_paths(paths)?)
-            .arg("film-worker")
-            .arg(weights)
+        cmd.creation_flags(0x08000000)
             .arg(width.to_string())
             .arg(height.to_string())
             .stdin(decoder.0.stdout.take().unwrap())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .context("FILM CUDA worker")?,
+            .context("Video CUDA worker")?,
     );
-    let pix = if (width | height) % 2 == 0 {
+    let pix = if (out_w | out_h) % 2 == 0 {
         "yuv420p"
     } else {
         "yuv444p"
@@ -271,7 +349,7 @@ pub fn interpolate(
                 "-pix_fmt",
                 "rgb24",
                 "-s",
-                &format!("{width}x{height}"),
+                &format!("{out_w}x{out_h}"),
                 "-framerate",
                 &rate,
                 "-i",
@@ -303,7 +381,7 @@ pub fn interpolate(
             .stdin(filter.0.stdout.take().unwrap())
             .stdout(Stdio::null())
             .spawn()
-            .context("FILM encoder")?,
+            .context("Video encoder")?,
     );
     let stderr = filter.0.stderr.take().unwrap();
     let ok = thread::scope(|scope| -> Result<bool> {
@@ -311,13 +389,16 @@ pub fn interpolate(
             let mut diagnostic = String::new();
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
                 if let Some(frame) = line.strip_prefix("frame ") {
-                    if !progress(format!("film {frame} {total}")) {
+                    if !progress(format!("{stage} {frame} {total}")) {
                         stop.store(true, Ordering::Relaxed);
                         break;
                     }
-                } else if diagnostic.len() < 4096 {
+                } else {
                     diagnostic.push_str(&line);
                     diagnostic.push('\n');
+                    if diagnostic.len() > 4096 {
+                        diagnostic.drain(..diagnostic.ceil_char_boundary(diagnostic.len() - 4096));
+                    }
                 }
             }
             diagnostic
@@ -326,7 +407,7 @@ pub fn interpolate(
         // before the reader thread is joined.
         let mut pipeline = [decoder, filter, encoder];
         loop {
-            ensure!(!stop.load(Ordering::Relaxed), "FILM cancelled");
+            ensure!(!stop.load(Ordering::Relaxed), "Video processing cancelled");
             let mut complete = true;
             for child in &mut pipeline {
                 match child.0.try_wait()? {
@@ -338,7 +419,7 @@ pub fn interpolate(
                         errors.rewind()?;
                         let mut detail = String::new();
                         errors.by_ref().take(2048).read_to_string(&mut detail)?;
-                        anyhow::bail!("FILM ({status}): {message}{detail}");
+                        anyhow::bail!("{stage} ({status}): {message}{detail}");
                     }
                     None => complete = false,
                     _ => {}
@@ -346,13 +427,13 @@ pub fn interpolate(
             }
             if complete {
                 log.join()
-                    .map_err(|_| anyhow::anyhow!("FILM progress failed"))?;
+                    .map_err(|_| anyhow::anyhow!("Video progress failed"))?;
                 return Ok(!stop.load(Ordering::Relaxed));
             }
             thread::sleep(Duration::from_millis(50));
         }
     })?;
-    ensure!(ok, "FILM cancelled");
+    ensure!(ok, "Video processing cancelled");
     tmp.persist_noclobber(output)?;
     Ok(())
 }

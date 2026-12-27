@@ -81,11 +81,12 @@ impl Studio {
                 }
                 cx.notify()
             }))
-            .capture_key_down(cx.listener(|s, event: &KeyDownEvent, _, cx| {
+            .capture_key_down(cx.listener(|s, event: &KeyDownEvent, window, cx| {
                 if s.prompt_list.is_some() {
                     cx.stop_propagation();
                     if event.keystroke.key == "escape" {
                         s.prompt_list = None;
+                        s.prompt.read(cx).focus.clone().focus(window, cx);
                         cx.notify();
                     }
                     return;
