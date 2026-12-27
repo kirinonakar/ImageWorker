@@ -3,8 +3,10 @@ setlocal
 cd /d "%~dp0"
 set "VS=C:\Program Files\Microsoft Visual Studio\18\Community"
 call "%VS%\VC\Auxiliary\Build\vcvars64.bat" -vcvars_ver=14.44 || exit /b 1
-rem Use UTF-8 for MSVC, including the host compiler launched by NVCC.
-set "CL=%CL% /utf-8"
+rem MSVC and NVCC host passes: UTF-8 and ignore unknown pragmas (e.g. GCC).
+set "CL=%CL% /utf-8 /wd4068"
+rem NVCC: unused variables in template specializations (177), UCRT INFINITY cast (221).
+set "NVCC_PREPEND_FLAGS=--diag-suppress=177,221 %NVCC_PREPEND_FLAGS%"
 set "CUDA_PATH=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0"
 set "PATH=%CUDA_PATH%\bin;%VS%\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja;%PATH%"
 cmake -S native/sd -B native/cuda -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=120-real -DSD_CUDA=ON -DSD_BUILD_SHARED_LIBS=ON -DSD_BUILD_EXAMPLES=OFF -DSD_OPENSSL=OFF -DSD_WEBP=OFF -DSD_WEBM=OFF -DGGML_CUDA_GRAPHS=ON || exit /b 1
