@@ -82,10 +82,13 @@ The **Wiring** column shows the default file pairing for each model. Open **Mode
 - Both Pika presets use `p-h3-image_text_encoder_int8_convrot.safetensors` with its built-in H3 connector. The bundled engine cannot load the block scales in the original Qwen3-VL 32B NVFP4-AWQ encoder.
 - For Wan, T2V runs without input and I2V opens a first frame; Pika Flex FL2VA and MiniMax-H3 FL2VA accept no image (text to video), one image (first frame), or two images (first and last frames). Open both images together, or select the first thumbnail and Ctrl-click the last. The preview shows their order. Each image is center-cropped to fit the output without stretching. REF2VA uses its images as references, not as endpoints.
 - SDXL defaults to 832×1216, Euler Ancestral (`euler_a`), Normal (`normal`) and CLIP skip 2. Saved dimensions and presets take precedence. SD 1.5 uses 512×512 and enables Batched CFG by default. Existing saved presets retain their CFG setting. Most other image models use 1024×1024. SDXL, MOSS, Z-Image, Krea 2, FLUX.1, and similar models use a base image and denoise strength. Dedicated inpaint models require a mask. Ideogram, Qwen, FLUX.3, and MiniMax-H3 Image pass the input as a reference image; denoise strength is unused in that case, and drawing a rectangle adds an instruction to match its position, lighting, perspective, and texture. Strict region masking is applied during the final compositing step. Edit capability and required LoRAs differ by model.
-- Kandinsky ImageSR 2.0 reads official weights and ComfyUI BF16/FP8 files without conversion, and requires the FLUX VAE (`ae.safetensors`). Models with only 19 saved timesteps use the lowest usable noise value (0.07) for 1× refinement; 2× and 4× keep their existing settings.
-- Enable **Hires fix 1.5×** in the SDXL or SD 1.5 settings. The second pass uses nearest-exact latent upscaling, 20 steps, CFG 5 and denoising strength 0.6 with the selected sampler and scheduler.
 - LTX 2.5: Use the distilled transformer in `diffusion_models`, `gemma4-12b-with-proj-ltx-2.5-*` in `text_encoders`, and both `ltx-2.5-video-vae-conv-bf16.safetensors` and `ltx-2.5-audio-vae-bf16.safetensors` in `vae`. The native decoder requires the **Conv** video VAE. Leave the input empty for T2V, open one image for I2V, or select two images in first/last order for FLF2V.
 - Install the optional LTX 2.5 spatial ×2 model in `latent_upscale_models` for a half-size draft and three refinement steps in all three modes. Set the **final** dimensions (even numbers, 64–4096). For example, 1920×1080 uses a 960×544 draft and a 1920×1088 internal canvas, then removes four rows at the top and bottom to save exactly 1920×1080 without stretching. In FLF2V both input images guide both passes. Without the upscaler, use multiples of 32 for a single full-resolution pass. That pass is also used for 32-aligned outputs if padding would exceed the video size limit. Frame count stays 8n+1.
+
+### Upscale and resize
+
+- The upscaler scan covers the `upscale_models`, `upscalers`, and `esrgan` folders (RealESRGAN, MoSR) and Kandinsky ImageSR in `diffusion_models`. Kandinsky ImageSR 2.0 reads official weights and ComfyUI BF16/FP8 files without conversion, and requires the FLUX VAE (`ae.safetensors`). Models with only 19 saved timesteps use the lowest usable noise value (0.07) for 1× refinement; 2× and 4× keep their existing settings.
+- Enable **Hires fix 1.5×** in the SDXL or SD 1.5 settings. The second pass uses nearest-exact latent upscaling, 20 steps, CFG 5 and denoising strength 0.6 with the selected sampler and scheduler.
 
 ### FILM frame interpolation
 
@@ -114,8 +117,6 @@ Run from the distribution folder in PowerShell. `--root` temporarily overrides t
 ```
 
 Model names can be a full ID or any unique substring. Existing files are never overwritten. Without `-o`, a unique filename is generated. When a path has no format, its extension decides the format. With `--count`, the first image resolves the seed (saved setting, `--seed`, or random for `-1`) and each following image increments it by 1, like the GUI. `--sage`, `--batched-cfg`, `--tile`, and `--vram 12` are also supported.
-
-The upscaler scan covers the `upscale_models`, `upscalers`, and `esrgan` folders (RealESRGAN, MoSR) and Kandinsky ImageSR in `diffusion_models`. Use `--upscale <id>` and `--upscale-scale <factor>` (0 keeps the model's native scale) with `generate`, or run `iw.exe upscale -i input -m <id> --scale <factor>` standalone.
 
 ### Batch Mode
 
