@@ -116,6 +116,51 @@ impl Drop for Process {
     }
 }
 
+pub fn capture_last_frame(input: &Path, output: &Path, stop: &AtomicBool) -> Result<()> {
+    let dir = output.parent().context("Missing output directory")?;
+    std::fs::create_dir_all(dir)?;
+    // Decode through EOF in presentation order. Retry from the beginning if
+    // seeking near EOF fails or lands beyond the video in a longer audio track.
+    for seek in [true, false] {
+        let tmp = tempfile::Builder::new()
+            .suffix(".png")
+            .tempfile_in(dir)?
+            .into_temp_path();
+        let mut cmd = Command::new("ffmpeg");
+        cmd.creation_flags(0x08000000)
+            .args(["-nostdin", "-v", "error", "-xerror", "-y"]);
+        if seek {
+            cmd.args(["-sseof", "-1"]);
+        }
+        let mut child = Process(
+            cmd.arg("-i")
+                .arg(input)
+                .args(["-map", "0:V:0", "-fps_mode", "passthrough", "-update", "1"])
+                .arg(&tmp)
+                .spawn()
+                .context(crate::tr!(
+                    "FFmpeg가 PATH에 필요합니다",
+                    "FFmpeg must be on PATH"
+                ))?,
+        );
+        let status = loop {
+            ensure!(!stop.load(Ordering::Relaxed), "Cancelled");
+            if let Some(status) = child.0.try_wait()? {
+                break status;
+            }
+            thread::sleep(Duration::from_millis(25));
+        };
+        if status.success() && tmp.metadata()?.len() > 0 {
+            tmp.persist_noclobber(output)?;
+            return Ok(());
+        }
+    }
+    anyhow::bail!(crate::tr!(
+        "마지막 프레임을 읽지 못했습니다",
+        "Could not decode the last frame"
+    ))
+}
+
 pub fn find_weights(root: &Path) -> Result<std::path::PathBuf> {
     const NAME: &str = "film_net_fp32.pt";
     // Prefer the usual locations when several model collections are present.

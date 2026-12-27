@@ -110,6 +110,19 @@ impl Studio {
             })
             .when(video_open, |r| {
                 r.child(
+                    icon_button(
+                        "capture-last-frame",
+                        "\u{E722}",
+                        t("마지막 프레임 저장", "Capture last frame"),
+                    )
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        if let Err(e) = s.capture_last_frame() {
+                            s.fail(e);
+                        }
+                        cx.notify()
+                    })),
+                )
+                .child(
                     button("film-2x", t("프레임 보간 2× (FILM)", "Interpolate 2× (FILM)"), false)
                         .on_click(cx.listener(|s, _, _, cx| {
                             if let Err(e) = s.interpolate() {

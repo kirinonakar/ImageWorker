@@ -135,11 +135,19 @@ impl Studio {
                     _ => {}
                 }
             }
-            Event::Interpolated(result) => {
+            Event::VideoExported(result) => {
                 self.busy = false;
                 self.started = None;
                 self.progress = None;
                 match result {
+                    Ok(path) if !film::is_video(&path) => {
+                        self.status = tr!(
+                            "마지막 프레임 저장 완료   ·   {}",
+                            "Last frame saved   ·   {}",
+                            path.display()
+                        );
+                        self.remember(path, false);
+                    }
                     Ok(path) => {
                         self.remember(path.clone(), true);
                         self.result_input = None;

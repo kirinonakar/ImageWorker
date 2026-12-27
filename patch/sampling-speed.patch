@@ -1,0 +1,578 @@
+diff --git a/src/core/ggml_runner.h b/src/core/ggml_runner.h
+index 113e10a..bc319a7 100644
+--- a/src/core/ggml_runner.h
++++ b/src/core/ggml_runner.h
+@@ -99,6 +99,23 @@ struct GGMLRunnerContext {
+     // Attention mask -> its F16 copy and block classes for the quantized attention kernels.
+     std::map<std::pair<ggml_tensor*, int>, std::pair<ggml_tensor*, ggml_tensor*>> sage_mask_cache;
+ 
++    // Predictor leaf IDs are valid only within the current sampling session.
++    uint64_t condition_id = 0;
++
++    template<class Build>
++    ggml_tensor* fixed_condition(const char* stage, Build&& build) const {
++        if (!condition_id) {
++            return build();
++        }
++        const auto key = std::string(stage) + "." + std::to_string(condition_id);
++        if (auto* cached = load_cache_tensor(key)) {
++            return cached;
++        }
++        auto* result = build();
++        persist_cache_tensor(key, result);
++        return result;
++    }
++
+     void capture_tensor(const std::string& name, ggml_tensor* tensor) {
+         if (debug_tensors == nullptr || tensor == nullptr) {
+             return;
+diff --git a/src/dgl/models/dit.cpp b/src/dgl/models/dit.cpp
+index a536bdb..8630e37 100644
+--- a/src/dgl/models/dit.cpp
++++ b/src/dgl/models/dit.cpp
+@@ -389,6 +389,7 @@ namespace sd::dgl::models {
+         auto first          = [](const auto& tensors) { return tensors.empty() ? nullptr : &tensors.front(); };
+ 
+         DiffusionParams params;
++        params.condition_id = step.prefix_id;
+         params.x                       = &input;
+         params.timesteps               = &timesteps;
+         params.context                 = present(condition.c_crossattn);
+@@ -446,6 +447,18 @@ namespace sd::dgl::models {
+         }
+         diffusion_model->clear_device_memory_error();
+         auto result = diffusion_model->compute(n_threads, params);
++        // Qwen manages its own KV retry. Other fixed-condition caches are
++        // optional, so a tight VRAM budget must still allow the original graph.
++        if (result.empty() && params.condition_id && version() != VERSION_QWEN_IMAGE_2_1 &&
++            diffusion_model->last_compute_status() == GGML_STATUS_ALLOC_FAILED) {
++            diffusion_model->free_cache_ctx_and_buffer();
++            diffusion_model->clear_device_memory_error();
++            params.condition_id = 0;
++            if (auto* h3 = std::get_if<MiniMaxH3DiffusionExtra>(&params.extra)) {
++                h3->prefix_id = 0;
++            }
++            result = diffusion_model->compute(n_threads, params);
++        }
+         if (result.empty()) {
+             const auto& error = diffusion_model->device_memory_error();
+             if (!error.empty()) {
+diff --git a/src/dgl/ops/predictor.cpp b/src/dgl/ops/predictor.cpp
+index b9b97f9..8e95f66 100644
+--- a/src/dgl/ops/predictor.cpp
++++ b/src/dgl/ops/predictor.cpp
+@@ -228,7 +228,11 @@ namespace sd::dgl::ops {
+                     resources.add_windows(model->controls, windows.controls);
+                     resources.add_windows(model->ip_adapters, windows.ip_adapters);
+                     resources.add_windows(model->pulid, windows.pulid);
+-                } else if (model->dit().version() == VERSION_QWEN_IMAGE_2_1 || sd_version_is_minimax_h3(model->dit().version())) {
++                } else if (model->dit().version() == VERSION_QWEN_IMAGE_2_1 || sd_version_is_minimax_h3(model->dit().version()) ||
++                           sd_version_is_anima(model->dit().version()) || model->dit().version() == VERSION_KREA2 ||
++                           model->dit().version() == VERSION_Z_IMAGE || model->dit().version() == VERSION_MOSS_IMAGE ||
++                           model->dit().version() == VERSION_FLUX3 || model->dit().version() == VERSION_IDEOGRAM4 ||
++                           model->dit().version() == VERSION_IDEOGRAM4_6) {
+                     // This leaf's text, image slots and references are fixed for the sample.
+                     resources.prefix_ids.emplace(model, resources.prefix_ids.size() + 1);
+                 }
+diff --git a/src/model/diffusion/anima.hpp b/src/model/diffusion/anima.hpp
+index 8ec5075..34e9852 100644
+--- a/src/model/diffusion/anima.hpp
++++ b/src/model/diffusion/anima.hpp
+@@ -520,26 +520,28 @@ namespace Anima {
+             auto embedded_timestep = t_embedding_norm->forward(ctx, timestep_proj);
+ 
+             if (t5_ids != nullptr) {
+-                auto adapted_context = llm_adapter->forward(ctx, encoder_hidden_states, t5_ids, adapter_q_pe, adapter_k_pe);
+-                if (t5_weights != nullptr) {
+-                    auto w = t5_weights;
+-                    if (ggml_n_dims(w) == 1) {
+-                        w = ggml_reshape_3d(ctx->ggml_ctx, w, 1, w->ne[0], 1);
++                encoder_hidden_states = ctx->fixed_condition("anima.adapter", [&] {
++                    auto adapted_context = llm_adapter->forward(ctx, encoder_hidden_states, t5_ids, adapter_q_pe, adapter_k_pe);
++                    if (t5_weights != nullptr) {
++                        auto w = t5_weights;
++                        if (ggml_n_dims(w) == 1) {
++                            w = ggml_reshape_3d(ctx->ggml_ctx, w, 1, w->ne[0], 1);
++                        }
++                        w               = ggml_repeat_4d(ctx->ggml_ctx, w, adapted_context->ne[0], adapted_context->ne[1], adapted_context->ne[2], 1);
++                        adapted_context = ggml_mul(ctx->ggml_ctx, adapted_context, w);
+                     }
+-                    w               = ggml_repeat_4d(ctx->ggml_ctx, w, adapted_context->ne[0], adapted_context->ne[1], adapted_context->ne[2], 1);
+-                    adapted_context = ggml_mul(ctx->ggml_ctx, adapted_context, w);
+-                }
+-                if (adapted_context->ne[1] < 512) {
+-                    auto pad_ctx    = ggml_ext_zeros(ctx,
+-                                                     adapted_context->ne[0],
+-                                                     512 - adapted_context->ne[1],
+-                                                     adapted_context->ne[2],
+-                                                     1);
+-                    adapted_context = ggml_concat(ctx->ggml_ctx, adapted_context, pad_ctx, 1);
+-                } else if (adapted_context->ne[1] > 512) {
+-                    adapted_context = ggml_ext_slice(ctx, adapted_context, 1, 0, 512);
+-                }
+-                encoder_hidden_states = adapted_context;
++                    if (adapted_context->ne[1] < 512) {
++                        auto pad_ctx    = ggml_ext_zeros(ctx,
++                                                         adapted_context->ne[0],
++                                                         512 - adapted_context->ne[1],
++                                                         adapted_context->ne[2],
++                                                         1);
++                        adapted_context = ggml_concat(ctx->ggml_ctx, adapted_context, pad_ctx, 1);
++                    } else if (adapted_context->ne[1] > 512) {
++                        adapted_context = ggml_ext_slice(ctx, adapted_context, 1, 0, 512);
++                    }
++                    return adapted_context;
++                });
+             }
+ 
+             sd::ggml_graph_cut::mark_graph_cut(x, "anima.prelude", "x");
+@@ -641,7 +643,8 @@ namespace Anima {
+                                  const sd::Tensor<float>& context_tensor                  = {},
+                                  const sd::Tensor<int32_t>& t5_ids_tensor                 = {},
+                                  const sd::Tensor<float>& t5_weights_tensor               = {},
+-                                 const std::vector<sd::Tensor<float>>& ref_latents_tensor = {}) {
++                                 const std::vector<sd::Tensor<float>>& ref_latents_tensor = {},
++                                 uint64_t condition_id = 0) {
+             ggml_tensor* x          = make_input(x_tensor);
+             ggml_tensor* timesteps  = make_input(timesteps_tensor);
+             ggml_tensor* context    = make_optional_input(context_tensor);
+@@ -696,7 +699,8 @@ namespace Anima {
+                 }));
+             }
+ 
+-            auto runner_ctx = get_context();
++            auto runner_ctx = get_context(gf);
++            runner_ctx.condition_id = condition_id;
+             auto out        = net.forward(&runner_ctx,
+                                           x,
+                                           timesteps,
+@@ -718,9 +722,10 @@ namespace Anima {
+                                   const sd::Tensor<float>& context                  = {},
+                                   const sd::Tensor<int32_t>& t5_ids                 = {},
+                                   const sd::Tensor<float>& t5_weights               = {},
+-                                  const std::vector<sd::Tensor<float>>& ref_latents = {}) {
++                                  const std::vector<sd::Tensor<float>>& ref_latents = {},
++                                  uint64_t condition_id = 0) {
+             auto get_graph = [&]() -> ggml_cgraph* {
+-                return build_graph(x, timesteps, context, t5_ids, t5_weights, ref_latents);
++                return build_graph(x, timesteps, context, t5_ids, t5_weights, ref_latents, condition_id);
+             };
+             return restore_trailing_singleton_dims(GGMLRunner::compute(get_graph, n_threads, false), x.dim());
+         }
+@@ -737,7 +742,8 @@ namespace Anima {
+                            tensor_or_empty(diffusion_params.context),
+                            tensor_or_empty(extra->t5_ids),
+                            tensor_or_empty(extra->t5_weights),
+-                           diffusion_params.ref_latents ? *diffusion_params.ref_latents : empty_ref_latents);
++                           diffusion_params.ref_latents ? *diffusion_params.ref_latents : empty_ref_latents,
++                           diffusion_params.condition_id);
+         }
+     };
+ }  // namespace Anima
+diff --git a/src/model/diffusion/flux3.hpp b/src/model/diffusion/flux3.hpp
+index 7d33bdf..d0c2b52 100644
+--- a/src/model/diffusion/flux3.hpp
++++ b/src/model/diffusion/flux3.hpp
+@@ -86,15 +86,17 @@ namespace Flux3 {
+             return std::dynamic_pointer_cast<Linear>(blocks[name])->forward(ctx, x);
+         }
+ 
+-        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* pe, const std::vector<Flux::ModulationOut>& mods, const std::vector<int64_t>& lengths) {
++        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* pe, const std::vector<Flux::ModulationOut>& mods, const std::vector<int64_t>& lengths, bool image_only = false) {
+             auto gc            = ctx->ggml_ctx;
+             ggml_tensor* x_mod = nullptr;
+-            int64_t offset     = 0;
+-            for (size_t i = 0; i < lengths.size(); ++i) {
++            // Join the small trailing text stream first to avoid copying the
++            // full image twice when the sequence includes a reference.
++            int64_t offset = x->ne[1];
++            for (size_t i = lengths.size(); i-- > 0;) {
++                offset -= lengths[i];
+                 auto part = token_slice(gc, x, offset, lengths[i]);
+                 part      = Flux::modulate(ctx, ggml_norm(gc, part, 1e-6f), mods[i].shift, mods[i].scale);
+-                x_mod     = x_mod ? ggml_concat(gc, x_mod, part, 1) : part;
+-                offset += lengths[i];
++                x_mod     = x_mod ? ggml_concat(gc, part, x_mod, 1) : part;
+             }
+             const int64_t head_dim = x->ne[0] / heads;
+             ggml_tensor *q, *k, *v;
+@@ -119,15 +121,21 @@ namespace Flux3 {
+             q                = norm->query_norm(ctx, q);
+             k                = norm->key_norm(ctx, k);
+             auto attn        = Rope::attention(ctx, q, k, v, pe, nullptr);
++            // All keys and values contribute to attention. Only image rows
++            // reach the output projection after the last joint block.
++            if (image_only) {
++                attn  = token_slice(gc, attn, 0, lengths.front());
++                x_mod = token_slice(gc, x_mod, 0, lengths.front());
++            }
+             auto mlp         = ggml_ext_silu_act(ctx, linear(ctx, "mlp_in", x_mod));
+             auto update      = ggml_add(gc, linear(ctx, "attn_out", attn), linear(ctx, "mlp_out", mlp));
+             ggml_tensor* out = nullptr;
+-            offset           = 0;
+-            for (size_t i = 0; i < lengths.size(); ++i) {
++            offset           = update->ne[1];
++            for (size_t i = image_only ? 1 : lengths.size(); i-- > 0;) {
++                offset -= lengths[i];
+                 auto part = ggml_mul(gc, token_slice(gc, update, offset, lengths[i]), mods[i].gate);
+                 part      = ggml_add(gc, token_slice(gc, x, offset, lengths[i]), part);
+-                out       = out ? ggml_concat(gc, out, part, 1) : part;
+-                offset += lengths[i];
++                out       = out ? ggml_concat(gc, part, out, 1) : part;
+             }
+             return out;
+         }
+@@ -190,21 +198,26 @@ namespace Flux3 {
+                 auto early       = std::dynamic_pointer_cast<Flux::Modulation>(blocks["early_stream_modulations." + mode])->forward(ctx, vec)[0];
+                 single_mods.push_back(std::dynamic_pointer_cast<Flux::Modulation>(blocks["single_stream_modulations." + mode])->forward(ctx, vec)[0]);
+                 lengths.push_back(inputs[m]->ne[1]);
+-                auto h                 = std::dynamic_pointer_cast<Linear>(blocks[mode == "txt" ? "txt_in" : "emb_in." + mode])->forward(ctx, inputs[m]);
+-                auto mode_pe           = ggml_view_4d(gc, pe, 2, 2, 64, lengths.back(), pe->nb[1], pe->nb[2], pe->nb[3], offset * pe->nb[3]);
+                 const std::string base = mode == "txt" ? "txt_mode_blocks." : "content_mode_blocks." + mode + ".";
+-                for (int i = 0; i < config.depth; ++i) {
+-                    h = std::dynamic_pointer_cast<Block>(blocks[base + std::to_string(i)])->forward(ctx, h, mode_pe, {early}, {lengths.back()});
+-                    if (i + 1 < config.depth) {
+-                        sd::ggml_graph_cut::mark_graph_cut(h, "flux3." + base + std::to_string(i), "h");
++                auto encode = [&] {
++                    auto h       = std::dynamic_pointer_cast<Linear>(blocks[mode == "txt" ? "txt_in" : "emb_in." + mode])->forward(ctx, inputs[m]);
++                    auto mode_pe = ggml_view_4d(gc, pe, 2, 2, 64, lengths.back(), pe->nb[1], pe->nb[2], pe->nb[3], offset * pe->nb[3]);
++                    for (int i = 0; i < config.depth; ++i) {
++                        h = std::dynamic_pointer_cast<Block>(blocks[base + std::to_string(i)])->forward(ctx, h, mode_pe, {early}, {lengths.back()});
++                        if (i + 1 < config.depth) {
++                            sd::ggml_graph_cut::mark_graph_cut(h, "flux3." + base + std::to_string(i), "h");
++                        }
+                     }
+-                }
++                    return h;
++                };
++                // Flow-map conditioning also depends on the target timestep.
++                auto h = m == 0 || config.flow_map ? encode() : ctx->fixed_condition(mode.c_str(), encode);
+                 joint = joint ? ggml_concat(gc, joint, h, 1) : h;
+                 sd::ggml_graph_cut::mark_graph_cut(joint, "flux3." + base + "joint", "joint");
+                 offset += lengths.back();
+             }
+             for (int i = 0; i < config.single_depth; ++i) {
+-                joint = std::dynamic_pointer_cast<Block>(blocks["single_blocks." + std::to_string(i)])->forward(ctx, joint, pe, single_mods, lengths);
++                joint = std::dynamic_pointer_cast<Block>(blocks["single_blocks." + std::to_string(i)])->forward(ctx, joint, pe, single_mods, lengths, i + 1 == config.single_depth);
+                 sd::ggml_graph_cut::mark_graph_cut(joint, "flux3.single_blocks." + std::to_string(i), "joint");
+             }
+             auto out = std::dynamic_pointer_cast<Flux::LastLayer>(blocks["final_layer.image"])->forward(ctx, token_slice(gc, joint, 0, lengths[0]), image_vec);
+@@ -240,7 +253,8 @@ namespace Flux3 {
+             GGML_ASSERT(!config.flow_map || extra->target_timestep);
+             auto get_graph = [&]() {
+                 auto gf         = new_graph_custom(FLUX_GRAPH_SIZE);
+-                auto runner_ctx = get_context();
++                auto runner_ctx = get_context(gf);
++                runner_ctx.condition_id = params.condition_id;
+                 auto x          = make_input(*params.x);
+                 auto text       = make_input(*params.context);
+                 GGML_ASSERT(x->ne[3] == 1 && text->ne[2] == 1);
+diff --git a/src/model/diffusion/ideogram4.hpp b/src/model/diffusion/ideogram4.hpp
+index eac8092..98cfd97 100644
+--- a/src/model/diffusion/ideogram4.hpp
++++ b/src/model/diffusion/ideogram4.hpp
+@@ -446,8 +446,10 @@ namespace Ideogram4 {
+                 if (ggml_n_dims(context) < 3) {
+                     context = ggml_reshape_3d(ctx->ggml_ctx, context, context->ne[0], context->ne[1], 1);
+                 }
+-                context = interleave_hidden_state_layers(ctx->ggml_ctx, context);
+-                h       = llm_cond_proj->forward(ctx, llm_cond_norm->forward(ctx, context));
++                h = ctx->fixed_condition("ideogram.text", [&] {
++                    auto layers = interleave_hidden_state_layers(ctx->ggml_ctx, context);
++                    return llm_cond_proj->forward(ctx, llm_cond_norm->forward(ctx, layers));
++                });
+             }
+ 
+             if (!references.empty()) {
+@@ -544,7 +546,8 @@ namespace Ideogram4 {
+                                  const sd::Tensor<float>& timesteps_tensor,
+                                  const sd::Tensor<float>& context_tensor,
+                                  const std::vector<sd::Tensor<float>>* reference_latents,
+-                                 bool use_uncond_model = false) {
++                                 bool use_uncond_model = false,
++                                 uint64_t condition_id = 0) {
+             ggml_cgraph* gf        = new_graph_custom(IDEOGRAM4_GRAPH_SIZE);
+             ggml_tensor* x         = make_input(x_tensor);
+             ggml_tensor* timesteps = make_input(timesteps_tensor);
+@@ -579,7 +582,8 @@ namespace Ideogram4 {
+             int64_t pos_len  = cond_len + grid_h * grid_w;
+             int64_t head_dim = config.emb_dim / config.num_heads;
+ 
+-            auto runner_ctx = get_context();
++            auto runner_ctx = get_context(gf);
++            runner_ctx.condition_id = condition_id;
+             sd::PECacheKey pe_key("ideogram4.pe");
+             pe_key.add(grid_h).add(grid_w).add(x->ne[3]).add(context_len).add(head_dim).add(pos_len).add(config.rope_theta);
+             pe_key.add(config.mrope_section).add(circular_x_enabled).add(circular_y_enabled);
+@@ -621,9 +625,10 @@ namespace Ideogram4 {
+                                   const sd::Tensor<float>& timesteps,
+                                   const sd::Tensor<float>& context,
+                                   const std::vector<sd::Tensor<float>>* references,
+-                                  bool use_uncond_model = false) {
++                                  bool use_uncond_model = false,
++                                  uint64_t condition_id = 0) {
+             auto get_graph = [&]() -> ggml_cgraph* {
+-                return build_graph(x, timesteps, context, references, use_uncond_model);
++                return build_graph(x, timesteps, context, references, use_uncond_model, condition_id);
+             };
+             return restore_trailing_singleton_dims(GGMLRunner::compute(get_graph, n_threads, false), x.dim());
+         }
+@@ -655,7 +660,8 @@ namespace Ideogram4 {
+                            *diffusion_params.timesteps,
+                            tensor_or_empty(diffusion_params.context),
+                            diffusion_params.ref_latents,
+-                           use_uncond_model);
++                           use_uncond_model,
++                           diffusion_params.condition_id);
+         }
+     };
+ }  // namespace Ideogram4
+diff --git a/src/model/diffusion/krea2.hpp b/src/model/diffusion/krea2.hpp
+index 4c3f5d9..adeda47 100644
+--- a/src/model/diffusion/krea2.hpp
++++ b/src/model/diffusion/krea2.hpp
+@@ -669,8 +669,9 @@ namespace Krea2 {
+                 tvec_0          = tproj->forward(ctx, t_0);
+             }
+ 
+-            auto txt        = txtfusion->forward(ctx, context);
+-            txt             = txtmlp->forward(ctx, txt);
++            auto txt = ctx->fixed_condition("krea2.text", [&] {
++                return txtmlp->forward(ctx, txtfusion->forward(ctx, context));
++            });
+             int64_t txt_len = txt->ne[1];
+ 
+             auto hidden_states = ggml_concat(ctx->ggml_ctx, txt, img, 1);
+@@ -740,7 +741,8 @@ namespace Krea2 {
+                                  const sd::Tensor<float>& context_tensor,
+                                  const std::vector<sd::Tensor<float>>& ref_latents_tensor = {},
+                                  Rope::RefIndexMode ref_index_mode                        = Rope::RefIndexMode::FIXED,
+-                                 bool force_ref_timestep_zero                             = false) {
++                                 bool force_ref_timestep_zero                             = false,
++                                 uint64_t condition_id = 0) {
+             ggml_cgraph* gf        = new_graph_custom(KREA2_GRAPH_SIZE);
+             ggml_tensor* x         = make_input(x_tensor);
+             ggml_tensor* timesteps = make_input(timesteps_tensor);
+@@ -772,7 +774,8 @@ namespace Krea2 {
+                 return sd::Tensor<float>({2, 2, config.axes_dim_sum / 2, pos_len}, std::move(pe_vec));
+             }));
+ 
+-            auto runner_ctx  = get_context();
++            auto runner_ctx  = get_context(gf);
++            runner_ctx.condition_id = condition_id;
+             ggml_tensor* out = model.forward(&runner_ctx, x, timesteps, context, pe, ref_latents, force_ref_timestep_zero);
+             ggml_build_forward_expand(gf, out);
+             return gf;
+@@ -784,9 +787,10 @@ namespace Krea2 {
+                                   const sd::Tensor<float>& context,
+                                   const std::vector<sd::Tensor<float>>& ref_latents = {},
+                                   Rope::RefIndexMode ref_index_mode                 = Rope::RefIndexMode::FIXED,
+-                                  bool force_ref_timestep_zero                      = false) {
++                                  bool force_ref_timestep_zero                      = false,
++                                  uint64_t condition_id = 0) {
+             auto get_graph = [&]() -> ggml_cgraph* {
+-                return build_graph(x, timesteps, context, ref_latents, ref_index_mode, force_ref_timestep_zero);
++                return build_graph(x, timesteps, context, ref_latents, ref_index_mode, force_ref_timestep_zero, condition_id);
+             };
+             return restore_trailing_singleton_dims(GGMLRunner::compute(get_graph, n_threads, false), x.dim());
+         }
+@@ -801,7 +805,8 @@ namespace Krea2 {
+                            *diffusion_params.timesteps,
+                            tensor_or_empty(diffusion_params.context),
+                            diffusion_params.ref_latents ? *diffusion_params.ref_latents : empty_ref_latents,
+-                           diffusion_params.ref_index_mode, diffusion_params.force_ref_timestep_zero);
++                           diffusion_params.ref_index_mode, diffusion_params.force_ref_timestep_zero,
++                           diffusion_params.condition_id);
+         }
+     };
+ }  // namespace Krea2
+diff --git a/src/model/diffusion/minimax_h3.hpp b/src/model/diffusion/minimax_h3.hpp
+index 9bca326..6a7133c 100644
+--- a/src/model/diffusion/minimax_h3.hpp
++++ b/src/model/diffusion/minimax_h3.hpp
+@@ -1080,7 +1080,10 @@ namespace MiniMaxH3 {
+                                         curve_upper_indices,
+                                         curve_fractions);
+             sd::ggml_graph_cut::mark_graph_cut(t_emb, "minimax_h3.prelude", "t_emb");
+-            auto pe = build_rope(ctx, position_ids);
++            // Position IDs depend on the fixed reference and output layout, not sigma.
++            auto pe = ctx->fixed_condition("minimax_h3.rope", [&] {
++                return build_rope(ctx, position_ids);
++            });
+             if (modulation_indices) {
+                 modulation_indices = ggml_cont(ctx->ggml_ctx, modulation_indices);
+                 sd::ggml_graph_cut::mark_graph_cut(modulation_indices, "minimax_h3.prelude", "modulation_indices");
+@@ -1574,6 +1577,7 @@ namespace MiniMaxH3 {
+             }
+             auto graph                      = new_graph_custom(graph_size);
+             auto runner_ctx                 = get_context(graph);
++            runner_ctx.condition_id         = prefix_id;
+             ggml_tensor* modulation_indices = nullptr;
+ #ifndef SD_USE_UPSTREAM_GGML
+             if (!token_indices && sd_backend_is_cuda_family(runner_ctx.backend)) {
+diff --git a/src/model/diffusion/model.hpp b/src/model/diffusion/model.hpp
+index 79d22ed..5e8ab11 100644
+--- a/src/model/diffusion/model.hpp
++++ b/src/model/diffusion/model.hpp
+@@ -171,6 +171,7 @@ struct DiffusionParams {
+     Rope::RefRoPEAnchor ref_rope_anchor               = Rope::RefRoPEAnchor::MODEL_DEFAULT;
+     bool force_ref_timestep_zero                      = false;
+     DiffusionExtraParams extra                        = std::monostate{};
++    uint64_t condition_id                             = 0;
+ };
+ 
+ template <typename T>
+diff --git a/src/model/diffusion/moss_image.hpp b/src/model/diffusion/moss_image.hpp
+index 213cf06..ac417f9 100644
+--- a/src/model/diffusion/moss_image.hpp
++++ b/src/model/diffusion/moss_image.hpp
+@@ -187,11 +187,14 @@ namespace MOSSImage {
+             };
+             auto x                  = embed_image(image);
+             const int64_t image_len = x->ne[1];
+-            text                    = linear("text_embedder.proj", text);
+-            auto text_pe            = ggml_ext_slice(ctx, pe, 3, image_len, image_len + text->ne[1], false);
+-            for (int i = 0; i < 2; ++i) {
+-                text = std::dynamic_pointer_cast<TextBlock>(blocks["text_embedder.blocks." + std::to_string(i)])->forward(ctx, text, text_pe);
+-            }
++            text = ctx->fixed_condition("moss.text", [&] {
++                text         = linear("text_embedder.proj", text);
++                auto text_pe = ggml_ext_slice(ctx, pe, 3, image_len, image_len + text->ne[1], false);
++                for (int i = 0; i < 2; ++i) {
++                    text = std::dynamic_pointer_cast<TextBlock>(blocks["text_embedder.blocks." + std::to_string(i)])->forward(ctx, text, text_pe);
++                }
++                return text;
++            });
+             x                       = ggml_concat(c, x, text, 1);
+             const int64_t ref_start = x->ne[1];
+             for (auto* ref : refs) {
+@@ -323,6 +326,7 @@ namespace MOSSImage {
+                 auto time = ggml_new_tensor_2d(compute_ctx, GGML_TYPE_F32, config.freq_dim, time_count);
+                 set_backend_tensor_data(time, time_data.data());
+                 auto ctx = get_context(gf);
++                ctx.condition_id = inputs.condition_id;
+                 ggml_build_forward_expand(gf, model.forward(&ctx, x, time, text, pe, skip, refs, rows));
+                 return gf;
+             };
+diff --git a/src/model/diffusion/qwen_image_2_1.hpp b/src/model/diffusion/qwen_image_2_1.hpp
+index c95b878..e9a6802 100644
+--- a/src/model/diffusion/qwen_image_2_1.hpp
++++ b/src/model/diffusion/qwen_image_2_1.hpp
+@@ -222,17 +222,37 @@ namespace Qwen {
+                 auto prefix_k = ctx->load_cache_tensor(cache.name + ".k");
+                 auto prefix_v = ctx->load_cache_tensor(cache.name + ".v");
+                 GGML_ASSERT(prefix_k != nullptr && prefix_v != nullptr);
+-                if (prefix_k->type != k->type) {
+-                    prefix_k = ggml_cast(ctx->ggml_ctx, prefix_k, k->type);
++                // Automatic F16 caching already verified Flash Attention at unit scale.
++                // Append only the new rows in its input type, without expanding the
++                // entire prefix to F32 and then converting it back on every step.
++                if (cache.flash_attn_used && ctx->attn_type == SDAttentionType::FLASH &&
++                    prefix_k->type == GGML_TYPE_F16 && prefix_v->type == GGML_TYPE_F16 &&
++                    q->ne[3] == 1 && v->ne[3] == 1 && sd_backend_is(ctx->backend, "CUDA")) {
++                    auto gc = ctx->ggml_ctx;
++                    auto pk = ggml_reshape_4d(gc, prefix_k, dim_head, cache.prefix_length, heads, 1);
++                    auto pv = ggml_reshape_4d(gc, prefix_v, dim_head, heads, cache.prefix_length, 1);
++                    auto keys = ggml_concat(gc, pk, ggml_cast(gc, k, GGML_TYPE_F16), 1);
++                    auto values = ggml_concat(gc, pv, ggml_cast(gc, v, GGML_TYPE_F16), 2);
++                    auto attn = ggml_flash_attn_ext(gc, q, keys, ggml_permute(gc, values, 0, 2, 1, 3),
++                                                    nullptr, 1.f / sqrt((float)dim_head), 0.f, 0.f);
++                    if (ggml_backend_supports_op(ctx->backend, attn)) {
++                        ggml_prec_set_acc(attn, GGML_PREC_F32);
++                        result = ggml_reshape_3d(gc, attn, dim_head * heads, q->ne[1], 1);
++                    }
+                 }
+-                if (prefix_v->type != v->type) {
+-                    prefix_v = ggml_cast(ctx->ggml_ctx, prefix_v, v->type);
++                if (!result) {
++                    if (prefix_k->type != k->type) {
++                        prefix_k = ggml_cast(ctx->ggml_ctx, prefix_k, k->type);
++                    }
++                    if (prefix_v->type != v->type) {
++                        prefix_v = ggml_cast(ctx->ggml_ctx, prefix_v, v->type);
++                    }
++                    prefix_k = ggml_reshape_4d(ctx->ggml_ctx, prefix_k, dim_head, cache.prefix_length, heads, k->ne[3]);
++                    prefix_v = ggml_reshape_4d(ctx->ggml_ctx, prefix_v, dim_head, heads, cache.prefix_length, v->ne[3]);
++                    k        = ggml_concat(ctx->ggml_ctx, prefix_k, k, 1);
++                    v        = ggml_concat(ctx->ggml_ctx, prefix_v, v, 2);
++                    result   = attend(q, k, v, nullptr);
+                 }
+-                prefix_k = ggml_reshape_4d(ctx->ggml_ctx, prefix_k, dim_head, cache.prefix_length, heads, k->ne[3]);
+-                prefix_v = ggml_reshape_4d(ctx->ggml_ctx, prefix_v, dim_head, heads, cache.prefix_length, v->ne[3]);
+-                k        = ggml_concat(ctx->ggml_ctx, prefix_k, k, 1);
+-                v        = ggml_concat(ctx->ggml_ctx, prefix_v, v, 2);
+-                result   = attend(q, k, v, nullptr);
+             } else {
+                 for (size_t i = 0; i < segments.size(); ++i) {
+                     const auto& segment = segments[i];
+diff --git a/src/model/diffusion/z_image.hpp b/src/model/diffusion/z_image.hpp
+index 58c7c12..d055994 100644
+--- a/src/model/diffusion/z_image.hpp
++++ b/src/model/diffusion/z_image.hpp
+@@ -888,12 +888,15 @@ namespace ZImage {
+ 
+             ggml_tensor* img_pre_refiner = img;
+ 
+-            for (int i = 0; i < config.num_refiner_layers; i++) {
+-                auto block = std::dynamic_pointer_cast<JointTransformerBlock>(blocks["context_refiner." + std::to_string(i)]);
++            txt = ctx->fixed_condition("z_image.text", [&] {
++                for (int i = 0; i < config.num_refiner_layers; i++) {
++                    auto block = std::dynamic_pointer_cast<JointTransformerBlock>(blocks["context_refiner." + std::to_string(i)]);
+ 
+-                txt = block->forward(ctx, txt, txt_pe, nullptr, nullptr);
+-                sd::ggml_graph_cut::mark_graph_cut(txt, "z_image.context_refiner." + std::to_string(i), "txt");
+-            }
++                    txt = block->forward(ctx, txt, txt_pe, nullptr, nullptr);
++                    sd::ggml_graph_cut::mark_graph_cut(txt, "z_image.context_refiner." + std::to_string(i), "txt");
++                }
++                return txt;
++            });
+ 
+             for (int i = 0; i < config.num_refiner_layers; i++) {
+                 auto block = std::dynamic_pointer_cast<JointTransformerBlock>(blocks["noise_refiner." + std::to_string(i)]);
+@@ -1040,7 +1043,8 @@ namespace ZImage {
+                                  Rope::RefIndexMode ref_index_mode                        = Rope::RefIndexMode::FIXED,
+                                  const sd::Tensor<float>& control_latent_tensor           = {},
+                                  float control_strength                                   = 0.f,
+-                                 const std::vector<ZImageControlInput>* external_controls = nullptr) {
++                                 const std::vector<ZImageControlInput>* external_controls = nullptr,
++                                 uint64_t condition_id = 0) {
+             size_t graph_size = Z_IMAGE_GRAPH_SIZE;
+             if (external_controls) {
+                 graph_size += external_controls->size() * size_t(Z_IMAGE_GRAPH_SIZE);
+@@ -1085,7 +1089,8 @@ namespace ZImage {
+                 int pos_len = static_cast<int>(pe_vec.size() / config.axes_dim_sum / 2);
+                 return sd::Tensor<float>({2, 2, config.axes_dim_sum / 2, pos_len}, std::move(pe_vec));
+             }));
+-            auto runner_ctx = get_context();
++            auto runner_ctx = get_context(gf);
++            runner_ctx.condition_id = condition_id;
+ 
+             ggml_tensor* out = z_image.forward(&runner_ctx,
+                                                x,
+@@ -1110,12 +1115,13 @@ namespace ZImage {
+                                   Rope::RefIndexMode ref_index_mode                 = Rope::RefIndexMode::FIXED,
+                                   const sd::Tensor<float>& control_latent           = {},
+                                   float control_strength                            = 0.f,
+-                                  const std::vector<ZImageControlInput>* controls   = nullptr) {
++                                  const std::vector<ZImageControlInput>* controls   = nullptr,
++                                  uint64_t condition_id = 0) {
+             // x: [N, in_channels, h, w]
+             // timesteps: [N, ]
+             // context: [N, max_position, hidden_size]
+             auto get_graph = [&]() -> ggml_cgraph* {
+-                return build_graph(x, timesteps, context, ref_latents, ref_index_mode, control_latent, control_strength, controls);
++                return build_graph(x, timesteps, context, ref_latents, ref_index_mode, control_latent, control_strength, controls, condition_id);
+             };
+ 
+             return restore_trailing_singleton_dims(GGMLRunner::compute(get_graph, n_threads, false), x.dim());
+@@ -1141,7 +1147,8 @@ namespace ZImage {
+                            diffusion_params.ref_index_mode,
+                            control_latent,
+                            control_strength,
+-                           z_image_extra ? z_image_extra->controls : nullptr);
++                           z_image_extra ? z_image_extra->controls : nullptr,
++                           diffusion_params.condition_id);
+         }
+ 
+         void test() {

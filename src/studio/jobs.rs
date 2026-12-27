@@ -400,6 +400,24 @@ impl Studio {
             None => Ok(()),
         }
     }
+    pub(super) fn capture_last_frame(&mut self) -> Result<()> {
+        ensure!(!self.busy, t("이미 작업 중입니다", "Already working"));
+        let input = self.result.clone().filter(|_| self.video_result && !self.source)
+            .context(t("동영상을 열어주세요", "Open a video"))?;
+        let output = unique_path(self.cfg.output_dir().join(format!("iw_{}-last.png", file_stamp())));
+        self.cancel.store(false, Ordering::Relaxed);
+        self.commands.send(Command::CaptureLastFrame {
+            input,
+            output: std::path::absolute(output)?,
+        })?;
+        self.busy = true;
+        self.error = false;
+        self.started = Some(Instant::now());
+        self.progress = None;
+        self.status = t("마지막 프레임 저장 중…", "Saving last frame…").into();
+        Ok(())
+    }
+
     pub(super) fn interpolate(&mut self) -> Result<()> {
         ensure!(!self.busy, t("이미 작업 중입니다", "Already working"));
         let input = self.result.clone().filter(|_| self.video_result && !self.source)

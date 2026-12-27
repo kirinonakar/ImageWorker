@@ -20,6 +20,7 @@ pub(super) enum Command {
     /// 업스케일 작업과, 업스케일 대상이 현재 결과였는지 여부.
     Upscale(UpscaleJob, bool),
     Resize(ResizeJob),
+    CaptureLastFrame { input: PathBuf, output: PathBuf },
     Film {
         root: PathBuf,
         cuda: PathBuf,
@@ -40,7 +41,7 @@ pub(super) enum Event {
     Enhanced(u64, Result<String>),
     Upscaled(Result<Value>, PathBuf, bool),
     Resized(Result<Value>, ResizeJob),
-    Interpolated(Result<PathBuf>),
+    VideoExported(Result<PathBuf>),
     /// 동영상 디코더 준비 결과. 세션 번호와, Ok면 프레임 수신자가 들어 있다.
     Video(u64, PathBuf, Result<VideoData>),
     Cleared,
@@ -111,6 +112,10 @@ pub(super) fn spawn_worker(
                     });
                     let _ = send.send_blocking(Event::Upscaled(result, input, from_result));
                 }
+                Command::CaptureLastFrame { input, output } => {
+                    let result = imageworker::film::capture_last_frame(&input, &output, &stop);
+                    let _ = send.send_blocking(Event::VideoExported(result.map(|_| output)));
+                }
                 Command::Film { root, cuda, input, output } => {
                     session.clear();
                     let result = (|| {
@@ -119,7 +124,7 @@ pub(super) fn spawn_worker(
                             send.send_blocking(Event::Progress(s)).is_ok()
                         })
                     })();
-                    let _ = send.send_blocking(Event::Interpolated(result.map(|_| output)));
+                    let _ = send.send_blocking(Event::VideoExported(result.map(|_| output)));
                 }
                 Command::Resize(job) => {
                     let result = media::resize_image(
