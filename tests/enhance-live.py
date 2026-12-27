@@ -34,7 +34,7 @@ def main():
     opts = ap.parse_args()
     root = Path(__file__).resolve().parents[1]
     dist = opts.dist.resolve()
-    prompts = (root/"src/lib.rs").read_text(encoding="utf-8")
+    prompts = (root/"src/enhance.rs").read_text(encoding="utf-8")
     system = re.search(r'pub const ENHANCE_SYSTEM_PROMPT: &str = r#"(.*?)"#;', prompts, re.S)[1]
     env = {**os.environ, "PATH": opts.cuda + os.pathsep + os.environ["PATH"], "IMAGEWORKER_LANG":"en"}
     base = dict(llm_path=str(opts.model.resolve()), tokenizer=str(dist/"tokenizer_qwen3.5.json"),

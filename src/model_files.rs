@@ -1,4 +1,6 @@
-use super::*;
+use crate::{Catalog, Config, Model, Settings, tr};
+use anyhow::{Result, ensure};
+use std::{collections::BTreeMap, path::{Path, PathBuf}};
 
 #[derive(Debug)]
 pub struct ModelFile {
@@ -263,6 +265,8 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Lora, Request, model::WAN_T2V};
+    use std::fs;
     fn fixture(root: &Path, names: &[&str]) -> Result<Config> {
         for name in names {
             let p = root.join(name);

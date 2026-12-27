@@ -1,0 +1,132 @@
+use crate::{
+    Catalog, Config, DEFAULT_NEGATIVE, Job, Settings, Upscale, file_stamp, tr, unique_path,
+};
+use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Request {
+    pub model: String,
+    pub prompt: String,
+    pub negative: String,
+    pub input: Option<PathBuf>,
+    pub refs: Vec<PathBuf>,
+    pub mask: Option<PathBuf>,
+    pub region: Option<[u32; 4]>,
+    pub output: Option<PathBuf>,
+    pub output_dir: Option<PathBuf>,
+    pub settings: BTreeMap<String, serde_json::Value>,
+}
+impl Request {
+    pub fn job(self, cat: &Catalog, cfg: &Config) -> Result<Job> {
+        ensure!(
+            !(self.output.is_some() && self.output_dir.is_some()),
+            "{}",
+            tr!(
+                "output과 output_dir 중 하나만 지정하세요",
+                "Specify either output or output_dir"
+            )
+        );
+        let m = cat.find(&self.model)?;
+        let mut v = serde_json::to_value(cfg.settings(m))?;
+        // CLI·MCP는 요청에서 업스케일을 명시한 경우에만 업스케일한다.
+        v["upscale"] = "".into();
+        if !self.settings.contains_key("format")
+            && let Some(ext) = self
+                .output
+                .as_ref()
+                .and_then(|p| p.extension())
+                .and_then(|x| x.to_str())
+        {
+            let ext = ext.to_ascii_lowercase();
+            v["format"] = if ext == "jpg" {
+                "jpeg".into()
+            } else {
+                ext.into()
+            };
+        }
+        if !cfg.presets.contains_key(&m.id)
+            && !self.settings.contains_key("width")
+            && !self.settings.contains_key("height")
+            && let Some((w, h)) = self.input.as_deref().and_then(|p| m.input_size(p))
+        {
+            v["width"] = w.into();
+            v["height"] = h.into();
+        }
+        v.as_object_mut().unwrap().extend(self.settings);
+        let mut s: Settings = serde_json::from_value(v)?;
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        if s.seed == -1 {
+            s.seed = (stamp % 2147483647) as i64
+        }
+        let dir = self.output_dir.unwrap_or_else(|| cfg.output_dir());
+        let output = self
+            .output
+            .unwrap_or_else(|| unique_path(dir.join(format!("iw_{}.{}", file_stamp(), s.format))));
+        let mut adapters = vec![];
+        for l in &s.loras {
+            adapters.push((
+                cat.loras
+                    .get(&l.name)
+                    .context(tr!("LoRA 누락 {}", "Missing LoRA {}", l.name))?
+                    .clone(),
+                l.weight,
+                l.high,
+            ))
+        }
+        let upscale = if s.upscale.trim().is_empty() {
+            None
+        } else {
+            let ups = cat.upscaler(&s.upscale)?;
+            ensure!(
+                !m.video(),
+                "{}",
+                tr!(
+                    "동영상 모델은 업스케일할 수 없습니다",
+                    "Video models cannot be upscaled"
+                )
+            );
+            if ups.diffusion() {
+                ensure!(
+                    matches!(s.upscale_scale, 0. | 1. | 2. | 4.),
+                    "{}",
+                    tr!(
+                        "Kandinsky ImageSR 배율은 0(기본 2), 1, 2, 4만 지원합니다",
+                        "Kandinsky ImageSR supports only scales 0 (default 2), 1, 2, and 4"
+                    )
+                );
+            }
+            Some(Upscale {
+                path: ups.path.clone(),
+                diffusion: ups.diffusion(),
+                vae: ups.vae.clone(),
+                scale: s.upscale_scale,
+            })
+        };
+        let job = Job {
+            model: m.clone(),
+            settings: s,
+            prompt: self.prompt,
+            negative: if self.negative.trim().is_empty() {
+                DEFAULT_NEGATIVE.to_string()
+            } else {
+                self.negative
+            },
+            input: self.input,
+            refs: self.refs,
+            mask: self.mask,
+            region: self.region,
+            output: std::path::absolute(output)?,
+            adapters,
+            upscale,
+        };
+        job.validate()?;
+        Ok(job)
+    }
+}

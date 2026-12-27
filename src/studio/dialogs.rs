@@ -122,6 +122,33 @@ impl Studio {
                     .border_1()
                     .border_color(rgb(BORDER))
                     .child(
+                        menu_item("menu-root", t("모델 폴더", "Model folder"), false).on_click(
+                            cx.listener(|s, _, _, cx| {
+                                s.settings_open = false;
+                                s.pick(Pick::Root, cx);
+                                cx.notify()
+                            }),
+                        ),
+                    )
+                    .child(
+                        menu_item("menu-out", t("출력 폴더", "Output folder"), false).on_click(
+                            cx.listener(|s, _, _, cx| {
+                                s.settings_open = false;
+                                s.pick(Pick::Output, cx);
+                                cx.notify()
+                            }),
+                        ),
+                    )
+                    .child(
+                        menu_item("menu-cuda", t("CUDA 경로", "CUDA path"), false).on_click(
+                            cx.listener(|s, _, _, cx| {
+                                s.settings_open = false;
+                                s.pick(Pick::Cuda, cx);
+                                cx.notify()
+                            }),
+                        ),
+                    )
+                    .child(
                         menu_item("menu-model-files", t("모델 설정", "Model settings"), self.model_editor.is_some())
                             .on_click(cx.listener(|s, _, _, cx| {
                                 s.settings_open = false;
@@ -150,33 +177,6 @@ impl Studio {
                                 s.check_environment();
                                 cx.notify()
                             })),
-                    )
-                    .child(
-                        menu_item("menu-cuda", t("CUDA 경로", "CUDA path"), false).on_click(
-                            cx.listener(|s, _, _, cx| {
-                                s.settings_open = false;
-                                s.pick(Pick::Cuda, cx);
-                                cx.notify()
-                            }),
-                        ),
-                    )
-                    .child(
-                        menu_item("menu-root", t("모델 폴더", "Model folder"), false).on_click(
-                            cx.listener(|s, _, _, cx| {
-                                s.settings_open = false;
-                                s.pick(Pick::Root, cx);
-                                cx.notify()
-                            }),
-                        ),
-                    )
-                    .child(
-                        menu_item("menu-out", t("출력 폴더", "Output folder"), false).on_click(
-                            cx.listener(|s, _, _, cx| {
-                                s.settings_open = false;
-                                s.pick(Pick::Output, cx);
-                                cx.notify()
-                            }),
-                        ),
                     ),
             )
     }

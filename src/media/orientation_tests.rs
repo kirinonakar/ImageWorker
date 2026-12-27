@@ -1,6 +1,7 @@
 #[path = "../../tests/fixtures/orientation.rs"]
 mod fixture;
 use super::*;
+use crate::Config;
 
 #[test]
 fn exif_orients_dimensions_and_pixels_in_all_still_formats() -> Result<()> {

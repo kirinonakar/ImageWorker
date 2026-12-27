@@ -1,7 +1,8 @@
 //! Spatial ×2 runs on a half-size, 32-pixel-aligned latent-grid canvas.
 //! Keep the requested field of view: extend keyframe edges and remove exactly
 //! the same pixels after decoding, rather than stretching the endpoints/video.
-use crate::{Family, Model, Result, VIDEO_PIXEL_BUDGET, ensure, tr};
+use crate::{Family, Model, VIDEO_PIXEL_BUDGET, tr};
+use anyhow::{Result, ensure};
 use image::RgbImage;
 use std::path::Path;
 

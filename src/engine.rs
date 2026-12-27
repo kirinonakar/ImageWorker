@@ -1,7 +1,16 @@
 //! Private ABI for stable-diffusion.cpp b76a6c3. Only loaded by the child process.
-use crate::*;
+use crate::{
+    Family, Job, Model, Settings, TextJob, Upscale, UpscaleJob, ltx, media, prefetch, sysmon,
+    upscale::kandinsky_short_schedule,
+};
+use anyhow::{Context, Result, bail, ensure};
 use libloading::Library;
 use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
     ffi::{CStr, CString, c_char, c_void},
     ptr::null_mut,
     slice,
