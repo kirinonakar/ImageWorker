@@ -80,6 +80,12 @@ fn generated_file_status_uses_saved_pixels_and_follows_preview_tabs() -> Result<
     let generated = format!("{name}   ·   1344 × 768 (0.98MP)");
     handle.update(&mut app, |s, _, cx| -> Result<()> {
         assert!(s.busy);
+        assert!(s.status_text().contains("1 / "));
+        assert!(!s.timing().unwrap().contains('–'));
+        s.event(Event::Progress("loading 100 100".into()), cx);
+        s.event(Event::Progress("preparing 0 0".into()), cx);
+        assert!(s.status_text().contains("2 / "));
+        assert!(!s.timing().unwrap().contains('–'));
         // Metadata may describe the sampling canvas rather than the final crop/hires output.
         s.event(
             Event::Done(
@@ -93,6 +99,7 @@ fn generated_file_status_uses_saved_pixels_and_follows_preview_tabs() -> Result<
             cx,
         );
         assert!(!s.source && !s.busy);
+        assert!(s.timing().is_none());
         let done = s.status_text();
         assert!(done.ends_with(&generated), "{done}");
         assert!(done.contains("47219") && done.contains("2.50"));

@@ -295,7 +295,9 @@ impl Studio {
         self.loading = display_name(&first.model.id);
         self.diffusion_upscale = false;
         self.cancel.store(false, Ordering::Relaxed);
+        let generation = progress::Generation::new(&first, self.warm, self.previous_generation.as_ref());
         self.commands.send(Command::Render(vec![first]))?;
+        self.generation = Some(generation);
         self.busy = true;
         self.error = false;
         self.started = Some(Instant::now());

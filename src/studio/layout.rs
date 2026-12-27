@@ -190,6 +190,9 @@ impl Studio {
     }
 
     pub(super) fn status_text(&self) -> String {
+        if let Some(job) = &self.generation && !self.error {
+            return format!("{}   ·   {}", job.stage_number(), self.status);
+        }
         if self.video_result && !self.source && !self.error
             && let Some(info) = self.video_info
             && let Some(name) = self.result.as_ref().and_then(|path| path.file_name())

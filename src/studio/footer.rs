@@ -14,6 +14,16 @@ impl Studio {
     pub(super) fn timing(&self) -> Option<String> {
         let started = self.started?;
         let elapsed = started.elapsed();
+        if let Some(job) = &self.generation {
+            let left = job.remaining(elapsed.as_secs_f64()).ceil();
+            return Some(tr!(
+                "경과 {}   ·   남음 약 {}   ·   예상 총 {}",
+                "Elapsed {}   ·   Left ~{}   ·   Est. total {}",
+                fmt_duration(elapsed),
+                fmt_duration(Duration::from_secs_f64(left)),
+                fmt_duration(elapsed + Duration::from_secs_f64(left)),
+            ));
+        }
         let (remain, total) = match self.progress {
             Some((_, done, total)) if done > 0 && total > 0 => {
                 let steps = total.saturating_sub(done);
@@ -31,7 +41,10 @@ impl Studio {
         ))
     }
     pub(super) fn percent(&self) -> Option<f32> {
-        self.started?;
+        let start = self.started?;
+        if let Some(job) = &self.generation {
+            return Some(job.percent(start.elapsed().as_secs_f64()));
+        }
         Some(match self.progress {
             Some((_, done, total)) if total > 0 => {
                 (done as f32 / total as f32 * 100.).clamp(0., 100.)

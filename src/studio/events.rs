@@ -98,6 +98,14 @@ impl Studio {
             Event::Progress(s) => {
                 let mut words = s.split_whitespace();
                 let stage = words.next().unwrap_or_default();
+                if let (Some(job), Some(start)) = (&mut self.generation, self.started) {
+                    let done = words.next().and_then(|w| w.parse().ok()).unwrap_or(0);
+                    let total = words.next().and_then(|w| w.parse().ok()).unwrap_or(0);
+                    job.update(stage, done, total, start.elapsed().as_secs_f64());
+                    self.status = job.caption(stage, done, total, &self.loading);
+                    cx.notify();
+                    return;
+                }
                 let phase = if self.diffusion_upscale && stage != "loading" {
                     // The DGL tile pipeline alternates vae_encode/vae_decode per tile;
                     // keep one steady label while the diffusion upscaler runs.
@@ -163,6 +171,13 @@ impl Studio {
                 }
             }
             Event::Done(result, input, last) => {
+                let elapsed = self.started.map_or(0., |start| start.elapsed().as_secs_f64());
+                if let Some(mut job) = self.generation.take()
+                    && result.is_ok()
+                {
+                    job.finish(elapsed);
+                    self.previous_generation = Some(job);
+                }
                 self.busy = !last;
                 self.warm = result.is_ok();
                 self.progress = None;
@@ -173,7 +188,7 @@ impl Studio {
                         let mut prefix = tr!(
                             "완료   ·   {:.2}초   ·   Seed {}   ·   ",
                             "Done   ·   {:.2}s   ·   Seed {}   ·   ",
-                            v["seconds"].as_f64().unwrap_or_default(),
+                            elapsed.max(v["seconds"].as_f64().unwrap_or_default()),
                             v["seed"]
                         );
                         self.result_input = input;

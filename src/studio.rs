@@ -13,6 +13,7 @@ mod layout;
 mod model_files;
 mod playback;
 mod preview;
+mod progress;
 mod settings;
 mod sidebar;
 mod toolbar;
@@ -185,6 +186,8 @@ pub(super) struct Studio {
     /// 확장으로 덮어쓰기 전 프롬프트. 되돌리기에 사용한다.
     prompt_undo: Option<String>,
     started: Option<Instant>,
+    generation: Option<progress::Generation>,
+    previous_generation: Option<progress::Generation>,
     progress: Option<(&'static str, u32, u32)>,
     loading: String,
     diffusion_upscale: bool,
@@ -384,6 +387,8 @@ impl Studio {
             enhance_seq: 0,
             prompt_undo: None,
             started: None,
+            generation: None,
+            previous_generation: None,
             progress: None,
             loading: String::new(),
             diffusion_upscale: false,

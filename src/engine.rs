@@ -622,6 +622,7 @@ impl Engine {
             } else {
                 a.sd_generate_image
             };
+            report("conditioning", 0, 0);
             a.check(generate(ctx, opts.1.0, &mut result))?;
             ensure!(
                 !result.is_null(),
@@ -665,6 +666,7 @@ impl Engine {
                 metadata["width"] = output.0.into();
                 metadata["height"] = output.1.into();
                 metadata["audio"] = (sound.is_some() && s.format == "mp4").into();
+                report("saving", 0, 0);
                 media::save_video_centered(
                     &j.output,
                     &s.format,
@@ -716,6 +718,7 @@ impl Engine {
             };
             metadata["width"] = pixels.width().into();
             metadata["height"] = pixels.height().into();
+            report("saving", 0, 0);
             if upscaled {
                 media::replace_image(&j.output, &s.format, pixels)?;
             } else {
@@ -948,7 +951,6 @@ impl Engine {
             opts.set(k, p.to_string_lossy().as_ref())?
         }
         opts.set("backend", "cuda0")?;
-        opts.set("max_vram", generation_vram(model.video(), s.vram))?;
         opts.set("auto_fit", true)?;
         // When the 22B INT8 transformer fits, staging the next component on
         // the host competes with mapped reads. Keep layer streaming on smaller GPUs.
@@ -961,6 +963,17 @@ impl Engine {
                 .and_then(|p| fs::metadata(p).ok())
                 .is_some_and(|m| m.len() <= 21 << 30)
             && free >= 28 << 30;
+        // At 1280x704x121 the larger second pass can page under WDDM with
+        // the native ~28 GiB budget. Keep direct loads but allow layer eviction.
+        let budget = if self.resident_ltx
+            && model.files.contains_key("ltx_spatial")
+            && free < 32 << 30
+        {
+            "26".to_owned()
+        } else {
+            generation_vram(model.video(), s.vram)
+        };
+        opts.set("max_vram", budget)?;
         if self.resident_ltx || (adapters.is_empty() && direct_load(model, s, free)) {
             opts.set("disable_prefetch", true)?;
         }

@@ -1,0 +1,38 @@
+diff --git a/src/model_loader.cpp b/src/model_loader.cpp
+index eed0092..bbc953f 100644
+--- a/src/model_loader.cpp
++++ b/src/model_loader.cpp
+@@ -2,4 +2,5 @@
+ #include <atomic>
+ #include <chrono>
++#include <condition_variable>
+ #include <cinttypes>
+ #include <cstdarg>
+@@ -1275,4 +1276,6 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+ 
+         std::atomic<size_t> tensor_idx(0);
++        std::mutex progress_mutex;
++        std::condition_variable progress_ready;
+         std::atomic<bool> failed(false);
+         std::vector<std::thread> workers;
+@@ -1314,4 +1317,10 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+                     int64_t t0, t1;
+                     size_t idx = tensor_idx.fetch_add(1);
++                    // Wake the monitor on the last claim. The joins below still
++                    // wait for all transfers, even when a batch takes < 200 ms.
++                    if (log_progress && idx + 1 == tensors_to_process.size()) {
++                        std::lock_guard<std::mutex> guard(progress_mutex);
++                        progress_ready.notify_one();
++                    }
+                     if (idx >= tensors_to_process.size() || failed) {
+                         break;
+@@ -1501,5 +1510,8 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+                                   bytes_processed.load(),
+                                   elapsed_seconds);
+-            std::this_thread::sleep_for(std::chrono::milliseconds(total_tensors_to_process <= 4 ? 10 : 200));
++            std::unique_lock<std::mutex> lock(progress_mutex);
++            progress_ready.wait_for(lock, std::chrono::milliseconds(total_tensors_to_process <= 4 ? 10 : 200), [&] {
++                return tensor_idx.load() >= tensors_to_process.size() || failed;
++            });
+         }
+ 

@@ -1332,6 +1332,17 @@ impl TextJob {
     }
 }
 impl Job {
+    /// Additional sampling pass requested by the generation graph.
+    pub fn refinement_steps(&self) -> Option<u32> {
+        let s = &self.settings;
+        if s.hires_fix {
+            Some(self.model.hires_fix_params().0 as u32)
+        } else {
+            ltx::plan(&self.model, (s.width, s.height), s.frames)
+                .ok().flatten().map(|_| 3)
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         let s = &self.settings;
         let m = &self.model;
