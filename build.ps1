@@ -18,17 +18,18 @@ if (!(Test-Path "$sd/.git")) {
     if ($LASTEXITCODE) { throw "Failed to select the supported C ABI" }
 }
 if ((git -C $sd rev-parse HEAD) -ne $commit) {throw "Please use stable-diffusion.cpp $commit"}
-# prompt-enhance.patch extends the original text-generation patch. On an
-# already upgraded checkout, validate its underlay in a disposable Git index,
-# never by reversing a patch in the user's native source or staging area.
-function Test-EnhanceUnderlay($base, $overlay) {
+# Check overlapping patches in an isolated index, leaving both the native
+# working tree and the user's staging area untouched.
+function Test-PatchUnderlay($base, $overlay) {
     if ((Invoke-GitQuiet @('-C',$sd,'apply','--reverse','--check',$overlay)) -ne 0) { return $false }
     $previous=$env:GIT_INDEX_FILE
-    $tmp=Join-Path ([IO.Path]::GetTempPath()) ("iw-enhance-index-" + [Guid]::NewGuid())
+    $tmp=Join-Path ([IO.Path]::GetTempPath()) ("iw-patch-index-" + [Guid]::NewGuid())
     try {
         $env:GIT_INDEX_FILE=$tmp
         if (Invoke-GitQuiet @('-C',$sd,'read-tree','HEAD')) { return $false }
-        if (Invoke-GitQuiet @('-C',$sd,'add','-u','--','src/conditioning','src/dgl','src/model/te')) { return $false }
+        $paths = git -C $sd apply --numstat $base $overlay | ForEach-Object { ($_ -split "`t",3)[2] } | Sort-Object -Unique
+        if ($LASTEXITCODE -or !$paths) { return $false }
+        if (Invoke-GitQuiet (@('-C',$sd,'add','--') + $paths)) { return $false }
         if (Invoke-GitQuiet @('-C',$sd,'apply','--cached','--reverse',$overlay)) { return $false }
         return ((Invoke-GitQuiet @('-C',$sd,'apply','--cached','--reverse','--check',$base)) -eq 0)
     } finally {
@@ -38,11 +39,12 @@ function Test-EnhanceUnderlay($base, $overlay) {
 }
 $patchDir=Join-Path $PSScriptRoot 'patch'
 $patched=$false
-foreach ($name in 'stable-diffusion.patch','kandinsky.patch','hires-cfg.patch','video-offload.patch','sage-attention.patch','prompt-enhance.patch','film.patch','cuda-attention-layout.patch','wan-single-frame.patch','sampling-speed.patch') {
+foreach ($name in 'stable-diffusion.patch','kandinsky.patch','hires-cfg.patch','video-offload.patch','sage-attention.patch','prompt-enhance.patch','film.patch','cuda-attention-layout.patch','wan-single-frame.patch','sampling-speed.patch','flux-qwen.patch') {
     $patch=Join-Path $patchDir $name
     if (!(Test-Path $patch)) { throw "Missing $patch" }
     if ((Invoke-GitQuiet @('-C', $sd, 'apply', '--reverse', '--check', $patch)) -ne 0) {
-        if ($name -eq 'stable-diffusion.patch' -and (Test-EnhanceUnderlay $patch (Join-Path $patchDir 'prompt-enhance.patch'))) { continue }
+        if ($name -eq 'stable-diffusion.patch' -and (Test-PatchUnderlay $patch (Join-Path $patchDir 'prompt-enhance.patch'))) { continue }
+        if ($name -eq 'sampling-speed.patch' -and (Test-PatchUnderlay $patch (Join-Path $patchDir 'flux-qwen.patch'))) { continue }
         git -C $sd apply $patch
         if ($LASTEXITCODE) { throw "Failed to apply $name" }
         $patched=$true

@@ -1,0 +1,313 @@
+diff --git a/src/core/cuda/modulate.cu b/src/core/cuda/modulate.cu
+index 9397dbb..f4dac3a 100644
+--- a/src/core/cuda/modulate.cu
++++ b/src/core/cuda/modulate.cu
+@@ -33,10 +33,12 @@ namespace SD_CUDA_NAMESPACE {
+             }
+         }
+ 
+-        template <bool Shift>
++        template <bool Shift, bool Flux3 = false>
+         static __global__ void modulate_rows(const float4* x, const float4* scale, const float4* shift, float4* dst, int64_t row_mask, int64_t count) {
+             for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count; i += int64_t(blockDim.x) * gridDim.x) {
+-                const int64_t col = i & row_mask;
++                // FLUX.3 has 3072 channels. A constant divisor avoids the generic
++                // four-axis stride calculation without changing FP32 rounding.
++                const int64_t col = Flux3 ? i % (3072 / 4) : (i & row_mask);
+                 const float4 a    = x[i];
+                 const float4 s    = scale[col];
+                 float4 value      = make_float4(__fadd_rn(a.x, __fmul_rn(a.x, s.x)), __fadd_rn(a.y, __fmul_rn(a.y, s.y)),
+@@ -275,12 +277,13 @@ namespace SD_CUDA_NAMESPACE {
+             const auto is_broadcast_row = [&](const ggml_tensor* tensor) {
+                 return tensor->ne[0] == width && ggml_nelements(tensor) == width && aligned_contiguous(tensor);
+             };
+-            if (width >= 4 && !(width & (width - 1)) && aligned_contiguous(x) &&
++            if (width >= 4 && (width == 3072 || !(width & (width - 1))) && aligned_contiguous(x) &&
+                 is_broadcast_row(scale) && (!shift || is_broadcast_row(shift)) &&
+                 reinterpret_cast<uintptr_t>(output) % 16 == 0) {
+                 const auto vectors    = p.count / 4;
+                 const unsigned blocks = unsigned(std::min<int64_t>((vectors + 255) / 256, 65535));
+-                auto kernel           = shift ? modulate_rows<true> : modulate_rows<false>;
++                auto kernel           = width == 3072 ? (shift ? modulate_rows<true, true> : modulate_rows<false, true>)
++                                                      : (shift ? modulate_rows<true> : modulate_rows<false>);
+                 kernel<<<blocks, 256, 0, stream>>>(static_cast<const float4*>(x->data), static_cast<const float4*>(scale->data),
+                                                    shift ? static_cast<const float4*>(shift->data) : nullptr,
+                                                    reinterpret_cast<float4*>(output), width / 4 - 1, vectors);
+diff --git a/src/core/cuda/registration.cu b/src/core/cuda/registration.cu
+index 548846d..f9d1011 100644
+--- a/src/core/cuda/registration.cu
++++ b/src/core/cuda/registration.cu
+@@ -1,4 +1,100 @@
+ #include "runtime.h"
++#if !defined(SD_CUDA_VENDOR_HIP) && !defined(SD_CUDA_VENDOR_MUSA)
++#include "core/ggml_extensions.h"
++#include "core/flux3_residual.h"
++
++namespace sd_cuda {
++    // One warp copies a 128-channel token. Prefix data is already half
++    // precision. Only the new FP32 rows need the original round-to-nearest cast.
++    template<bool Value>
++    static __global__ void append_kv(const half* prefix, const float* tail, half* dst,
++                                     int64_t cached, int64_t added) {
++        const int64_t row = int64_t(blockIdx.x) * 8 + threadIdx.x / 32;
++        if (row >= cached + added)
++            return;
++        const int64_t head = blockIdx.y;
++        const bool old = row < cached;
++        const int64_t pos = old ? row : row - cached;
++        const int64_t src = Value ? pos * gridDim.y + head : head * (old ? cached : added) + pos;
++        const int64_t offset = src * 32 + threadIdx.x % 32;
++        const int64_t out = (head * (cached + added) + row) * 32 + threadIdx.x % 32;
++        if (old) {
++            reinterpret_cast<uint2*>(dst)[out] = reinterpret_cast<const uint2*>(prefix)[offset];
++        } else {
++            const float4 x = reinterpret_cast<const float4*>(tail)[offset];
++            reinterpret_cast<half2*>(dst)[2 * out] = __floats2half2_rn(x.x, x.y);
++            reinterpret_cast<half2*>(dst)[2 * out + 1] = __floats2half2_rn(x.z, x.w);
++        }
++    }
++
++    static ggml_status append_execute(const ggml_ext_execution_context* e, ggml_tensor* const* nodes, int, void*, void*) {
++        ggml_ext_gpu_context context;
++        if (!cuda_context(e->backend, &context))
++            return GGML_STATUS_FAILED;
++        const auto* dst = nodes[0];
++        const bool value = ggml_ext_op_get(dst) == sd_ggml_append_kv_op(true);
++        auto kernel = value ? append_kv<true> : append_kv<false>;
++        const dim3 grid(unsigned((dst->ne[1] + 7) / 8), unsigned(dst->ne[2]));
++        kernel<<<grid, 256, 0, static_cast<CUDAStream>(context.stream)>>>(
++            static_cast<const half*>(dst->src[0]->data), static_cast<const float*>(dst->src[1]->data),
++            static_cast<half*>(dst->data), dst->src[0]->ne[value ? 2 : 1], dst->src[1]->ne[value ? 2 : 1]);
++        return cuda_last_error() == cuda_success ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
++    }
++
++    // Three blocks cover one 3072-channel row. Apply the appropriate gate
++    // directly while summing the projections, without temporary stream copies.
++    static __global__ void flux3_residual(const float4* a, const float4* b, const float4* x,
++                                          const float4* image, const float4* ref, const float4* text,
++                                          float4* out, Flux3Ranges range) {
++        const unsigned row = blockIdx.x / 3;
++        const unsigned col = (blockIdx.x % 3) * 256 + threadIdx.x;
++        const int64_t i = int64_t(row) * 768 + col;
++        const float4 g = (row < range.image_end ? image : row < range.reference_end ? ref : text)[col];
++        const float4 u = a[i], v = b[i], r = x[i];
++        out[i] = make_float4(__fadd_rn(r.x, __fmul_rn(__fadd_rn(u.x, v.x), g.x)),
++                             __fadd_rn(r.y, __fmul_rn(__fadd_rn(u.y, v.y), g.y)),
++                             __fadd_rn(r.z, __fmul_rn(__fadd_rn(u.z, v.z), g.z)),
++                             __fadd_rn(r.w, __fmul_rn(__fadd_rn(u.w, v.w), g.w)));
++    }
++
++    static void register_flux3(ggml_backend_dev_t device) {
++        ggml_ext_kernel_desc desc = {};
++        desc.abi_version = GGML_EXT_ABI_VERSION;
++        desc.name = "sd.flux3_residual.cuda.v1";
++        desc.op = GGML_OP_CUSTOM;
++        desc.custom_op = sd_flux3_residual_op();
++        desc.priority = 100;
++        desc.supports = [](ggml_backend_dev_t, const ggml_tensor*, void*) { return true; };
++        desc.execute = [](const ggml_ext_execution_context* e, ggml_tensor* const* nodes, int, void*, void*) {
++            ggml_ext_gpu_context context;
++            if (!cuda_context(e->backend, &context))
++                return GGML_STATUS_FAILED;
++            auto* dst = nodes[0];
++            auto src = [&](int n) { return static_cast<const float4*>(dst->src[n]->data); };
++            Flux3Ranges range;
++            memcpy(&range, ggml_ext_op_attributes(dst), sizeof(range));
++            flux3_residual<<<unsigned(dst->ne[1] * 3), 256, 0, static_cast<CUDAStream>(context.stream)>>>(
++                src(0), src(1), src(2), src(3), src(4), src(5), static_cast<float4*>(dst->data), range);
++            return cuda_last_error() == cuda_success ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
++        };
++        GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
++    }
++
++    static void register_append_kv(ggml_backend_dev_t device) {
++        for (bool value : {false, true}) {
++            ggml_ext_kernel_desc desc = {};
++            desc.abi_version = GGML_EXT_ABI_VERSION;
++            desc.name = value ? "sd.append_value.cuda.v1" : "sd.append_key.cuda.v1";
++            desc.op = GGML_OP_CUSTOM;
++            desc.custom_op = sd_ggml_append_kv_op(value);
++            desc.priority = 100;
++            desc.supports = [](ggml_backend_dev_t, const ggml_tensor*, void*) { return true; };
++            desc.execute = append_execute;
++            GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
++        }
++    }
++}
++#endif
+ 
+ #ifdef SD_CUDA_CUTE_ATTENTION
+ void sd_ggml_register_cuda_i8_gated_residual(ggml_backend_dev_t device);
+@@ -38,6 +134,10 @@ namespace SD_CUDA_NAMESPACE {
+             return;
+         register_affine(device);
+         register_modulate(device);
++#if !defined(SD_CUDA_VENDOR_HIP) && !defined(SD_CUDA_VENDOR_MUSA)
++        register_append_kv(device);
++        register_flux3(device);
++#endif
+         register_i8(device);
+         register_requantize(device);
+         register_i8_lora_merge(device);
+diff --git a/src/core/flux3_residual.h b/src/core/flux3_residual.h
+new file mode 100644
+index 0000000..506f952
+--- /dev/null
++++ b/src/core/flux3_residual.h
+@@ -0,0 +1,35 @@
++#pragma once
++#ifndef SD_USE_UPSTREAM_GGML
++#include "ggml-ext.h"
++
++struct Flux3Ranges {
++    int64_t image_end;
++    int64_t reference_end;
++};
++
++inline ggml_ext_op_t sd_flux3_residual_op() {
++    static const ggml_ext_op_desc desc = {
++        GGML_EXT_ABI_VERSION, "sd.flux3_residual.v1", sizeof(Flux3Ranges),
++        [](ggml_tensor* const* inputs, int count, const void* attrs, ggml_ext_tensor_desc* out) {
++            if (count != 6 || !attrs)
++                return false;
++            for (int i = 0; i < count; ++i) {
++                const auto* t = inputs[i];
++                if (!t || t->type != GGML_TYPE_F32 || t->ne[0] != 3072 || t->view_offs % 16 ||
++                    !ggml_is_matrix(t) || !ggml_is_contiguous(t) || (i >= 3 && t->ne[1] != 1))
++                    return false;
++            }
++            const auto* range = static_cast<const Flux3Ranges*>(attrs);
++            const auto rows = inputs[0]->ne[1];
++            if (range->image_end < 0 || range->reference_end < range->image_end || range->reference_end > rows ||
++                inputs[1]->ne[1] != rows || inputs[2]->ne[1] < rows || rows > 0x7fffffff / 3)
++                return false;
++            out->type = GGML_TYPE_F32;
++            for (int i = 0; i < 4; ++i)
++                out->ne[i] = inputs[0]->ne[i];
++            return true;
++        }};
++    static const auto op = ggml_ext_register_op(&desc);
++    return op;
++}
++#endif
+diff --git a/src/core/ggml_extensions.cpp b/src/core/ggml_extensions.cpp
+index 8fd22ef..9c0168c 100644
+--- a/src/core/ggml_extensions.cpp
++++ b/src/core/ggml_extensions.cpp
+@@ -89,6 +89,38 @@ static bool indexed_modulation_infer(ggml_tensor* const* inputs, int count, cons
+     return true;
+ }
+ 
++// Convert the new tokens and append them to the cached prefix in the
++// contiguous [head_dim, tokens, heads] layout expected by CUDA attention.
++template<bool Value>
++static bool append_kv_infer(ggml_tensor* const* inputs, int count, const void*, ggml_ext_tensor_desc* out) {
++    if (count != 2 || !inputs[0] || !inputs[1])
++        return false;
++    auto prefix = inputs[0];
++    auto tail   = inputs[1];
++    constexpr int tokens = Value ? 2 : 1;
++    constexpr int heads  = Value ? 1 : 2;
++    if (prefix->type != GGML_TYPE_F16 || tail->type != GGML_TYPE_F32 ||
++        !ggml_is_contiguous(prefix) || !ggml_is_contiguous(tail) ||
++        prefix->ne[0] != 128 || tail->ne[0] != 128 || prefix->ne[3] != 1 || tail->ne[3] != 1 ||
++        prefix->ne[heads] != tail->ne[heads] || prefix->ne[heads] > 65535)
++        return false;
++    out->type  = GGML_TYPE_F16;
++    out->ne[0] = 128;
++    out->ne[1] = prefix->ne[tokens] + tail->ne[tokens];
++    out->ne[2] = prefix->ne[heads];
++    out->ne[3] = 1;
++    return true;
++}
++
++ggml_ext_op_t sd_ggml_append_kv_op(bool value) {
++    static const ggml_ext_op_desc k = {GGML_EXT_ABI_VERSION, "sd.append_key.v1", 0, append_kv_infer<false>};
++    static const ggml_ext_op_desc v = {GGML_EXT_ABI_VERSION, "sd.append_value.v1", 0, append_kv_infer<true>};
++    static const auto key_op = ggml_ext_register_op(&k);
++    static const auto val_op = ggml_ext_register_op(&v);
++    GGML_ASSERT(key_op && val_op);
++    return value ? val_op : key_op;
++}
++
+ ggml_ext_op_t sd_ggml_indexed_modulation_op(bool residual) {
+     static const ggml_ext_op_desc mod  = {GGML_EXT_ABI_VERSION, "sd.indexed_modulate.v1", 0, indexed_modulation_infer<false>};
+     static const ggml_ext_op_desc gate = {GGML_EXT_ABI_VERSION, "sd.indexed_residual.v1", 0, indexed_modulation_infer<true>};
+diff --git a/src/core/ggml_extensions.h b/src/core/ggml_extensions.h
+index 9b37362..f768727 100644
+--- a/src/core/ggml_extensions.h
++++ b/src/core/ggml_extensions.h
+@@ -10,6 +10,7 @@ void sd_ggml_rotate_convrot(float* values, int64_t width, int group);
+ #include "ggml-ext.h"
+ 
+ ggml_ext_op_t sd_ggml_modulate_op();
++ggml_ext_op_t sd_ggml_append_kv_op(bool value);
+ 
+ bool sd_ggml_modulate_describe(const ggml_tensor* node);
+ 
+diff --git a/src/model/diffusion/flux3.hpp b/src/model/diffusion/flux3.hpp
+index d0c2b52..38f4263 100644
+--- a/src/model/diffusion/flux3.hpp
++++ b/src/model/diffusion/flux3.hpp
+@@ -2,6 +2,7 @@
+ #define __SD_MODEL_DIFFUSION_FLUX3_HPP__
+ 
+ #include "core/pe_cache.h"
++#include "core/flux3_residual.h"
+ #include "model/diffusion/flux.hpp"
+ 
+ namespace Flux3 {
+@@ -128,7 +129,22 @@ namespace Flux3 {
+                 x_mod = token_slice(gc, x_mod, 0, lengths.front());
+             }
+             auto mlp         = ggml_ext_silu_act(ctx, linear(ctx, "mlp_in", x_mod));
+-            auto update      = ggml_add(gc, linear(ctx, "attn_out", attn), linear(ctx, "mlp_out", mlp));
++            auto mlp_out     = linear(ctx, "mlp_out", mlp);
++            auto attn_out    = linear(ctx, "attn_out", attn);
++#ifndef SD_USE_UPSTREAM_GGML
++            if (x->ne[0] == 3072 && sd_backend_is(ctx->backend, "CUDA")) {
++                // One stream in early blocks, then image, optional reference and text.
++                Flux3Ranges range{lengths.front(), lengths.front()};
++                if (!image_only && lengths.size() == 3)
++                    range.reference_end += lengths[1];
++                ggml_tensor* inputs[] = {attn_out, mlp_out, x, mods.front().gate,
++                                         mods.size() == 3 ? mods[1].gate : mods.front().gate, mods.back().gate};
++                auto result = ggml_ext_op_create(gc, sd_flux3_residual_op(), inputs, 6, &range);
++                if (result && ggml_backend_supports_op(ctx->backend, result))
++                    return result;
++            }
++#endif
++            auto update = ggml_add(gc, attn_out, mlp_out);
+             ggml_tensor* out = nullptr;
+             offset           = update->ne[1];
+             for (size_t i = image_only ? 1 : lengths.size(); i-- > 0;) {
+diff --git a/src/model/diffusion/qwen_image_2_1.hpp b/src/model/diffusion/qwen_image_2_1.hpp
+index e9a6802..f98af6f 100644
+--- a/src/model/diffusion/qwen_image_2_1.hpp
++++ b/src/model/diffusion/qwen_image_2_1.hpp
+@@ -231,9 +231,22 @@ namespace Qwen {
+                     auto gc = ctx->ggml_ctx;
+                     auto pk = ggml_reshape_4d(gc, prefix_k, dim_head, cache.prefix_length, heads, 1);
+                     auto pv = ggml_reshape_4d(gc, prefix_v, dim_head, heads, cache.prefix_length, 1);
+-                    auto keys = ggml_concat(gc, pk, ggml_cast(gc, k, GGML_TYPE_F16), 1);
+-                    auto values = ggml_concat(gc, pv, ggml_cast(gc, v, GGML_TYPE_F16), 2);
+-                    auto attn = ggml_flash_attn_ext(gc, q, keys, ggml_permute(gc, values, 0, 2, 1, 3),
++                    auto append = [&](ggml_tensor* prefix, ggml_tensor* tail, bool value) {
++#ifndef SD_USE_UPSTREAM_GGML
++                        if (dim_head == 128 && heads <= 65535 && tail->type == GGML_TYPE_F32 &&
++                            ggml_is_contiguous(tail) && tail->view_offs % 16 == 0) {
++                            ggml_tensor* inputs[] = {prefix, tail};
++                            auto packed = ggml_ext_op_create(gc, sd_ggml_append_kv_op(value), inputs, 2, nullptr);
++                            if (packed && ggml_backend_supports_op(ctx->backend, packed))
++                                return packed;
++                        }
++#endif
++                        auto joined = ggml_concat(gc, prefix, ggml_cast(gc, tail, GGML_TYPE_F16), value ? 2 : 1);
++                        return value ? ggml_permute(gc, joined, 0, 2, 1, 3) : joined;
++                    };
++                    auto keys = append(pk, k, false);
++                    auto values = append(pv, v, true);
++                    auto attn = ggml_flash_attn_ext(gc, q, keys, values,
+                                                     nullptr, 1.f / sqrt((float)dim_head), 0.f, 0.f);
+                     if (ggml_backend_supports_op(ctx->backend, attn)) {
+                         ggml_prec_set_acc(attn, GGML_PREC_F32);
