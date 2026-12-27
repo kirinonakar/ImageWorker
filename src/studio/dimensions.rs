@@ -267,7 +267,14 @@ impl Studio {
         )
     }
 
+    pub(super) fn sync_orientation(&mut self, w: u32, h: u32) {
+        if w != h {
+            self.landscape = w > h;
+        }
+    }
+
     fn set_dims(&mut self, w: u32, h: u32, cx: &mut Context<Self>) {
+        self.sync_orientation(w, h);
         for (k, v) in [("width", w), ("height", h)] {
             let updated = self
                 .fields
@@ -281,7 +288,7 @@ impl Studio {
     pub(super) fn sync_size(&mut self, mp: f32, cx: &mut Context<Self>) {
         let (w, h) = size_from(mp, self.aspect.0, self.aspect.1);
         self.set_dims(w, h, cx);
-        self.remember_size(mp, w, h, cx);
+        self.remember_size(mp, cx);
     }
     pub(super) fn set_aspect(&mut self, rw: f32, rh: f32, cx: &mut Context<Self>) {
         let preset = RATIOS
@@ -306,9 +313,9 @@ impl Studio {
         self.mp.update(cx, |f, cx| f.set_text(text, cx));
         self.set_dims(w, h, cx);
         let mp = self.mp_synced.parse().unwrap_or(1.);
-        self.remember_size(mp, w, h, cx);
+        self.remember_size(mp, cx);
     }
-    fn remember_size(&mut self, mp: f32, w: u32, h: u32, cx: &mut Context<Self>) {
+    fn remember_size(&mut self, mp: f32, cx: &mut Context<Self>) {
         if self
             .cat
             .models
@@ -320,7 +327,7 @@ impl Studio {
         let size = SizeChoice {
             mp,
             ratio: [self.aspect.0, self.aspect.1],
-            landscape: w > h,
+            landscape: self.landscape,
         };
         if self.cfg.size == Some(size) {
             return;
@@ -341,28 +348,28 @@ impl Studio {
         self.mp_synced = text.clone();
         self.mp.update(cx, |f, cx| f.set_text(text, cx));
         let (w, h) = size_from(mp, self.aspect.0, self.aspect.1);
+        self.landscape = saved.landscape; // only authoritative for square dimensions
         self.set_dims(w, h, cx);
     }
 
-    fn toggle_orientation(&mut self, ratio_was_open: bool, cx: &mut Context<Self>) {
+    fn toggle_orientation(&mut self, cx: &mut Context<Self>) {
         let (w, h) = self.pixel_size(cx);
         if w == h {
-            // A square has no long axis to swap. Offer both orientations without
-            // inventing a new aspect ratio or checking an unchanged square.
-            self.open_choice = (!ratio_was_open).then_some("ratio");
+            self.landscape = !self.landscape;
         } else {
             self.set_aspect(self.aspect.1, self.aspect.0, cx);
             self.set_dims(h, w, cx); // avoid re-rounding the two axes
-            let mp = self.mp.read(cx).text().trim().parse::<f32>().unwrap_or(1.);
-            self.remember_size(mp.max(0.05), h, w, cx);
         }
+        self.open_choice = None;
+        let mp = self.mp.read(cx).text().trim().parse::<f32>().unwrap_or(1.);
+        self.remember_size(mp.max(0.05), cx);
         cx.notify();
     }
 
     pub(super) fn size_controls(&self, cx: &mut Context<Self>) -> Div {
         let mp = self.mp.read(cx).text().trim().parse::<f32>().unwrap_or(1.);
         let (w, h) = self.pixel_size(cx);
-        let landscape = w > h;
+        let landscape = self.landscape;
         let open = self.open_choice == Some("ratio");
         let current = ratio_name(self.aspect.0, self.aspect.1);
         let mut block = column().gap(px(6.)).child(
@@ -390,7 +397,7 @@ impl Studio {
                     .accessibility_id("landscape")
                     .aria_label(t("가로", "Landscape"))
                     .aria_toggled(landscape.into())
-                    .on_click(cx.listener(move |s, _, _, cx| s.toggle_orientation(open, cx))),
+                    .on_click(cx.listener(|s, _, _, cx| s.toggle_orientation(cx))),
                 ),
         );
         let mut anchor = div().relative().child(
@@ -434,8 +441,8 @@ impl Studio {
             // 가로 모드는 7개(312px)가 다 보이도록 여유를 둔다.
             let mut list = Self::choice_popup("ratio", "ratios", 320., cx).top(relative(1.));
             for (i, (name, rw, rh)) in RATIOS.into_iter().enumerate() {
-                // A square has no orientation: offer every preset from 1:1.
-                if (w > h && rw < rh) || (w < h && rw > rh) {
+                // The square preset is available in both lists.
+                if (landscape && rw < rh) || (!landscape && rw > rh) {
                     continue;
                 }
                 let (pw, ph) = size_from(mp, rw as f32, rh as f32);

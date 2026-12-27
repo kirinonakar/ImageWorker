@@ -13,7 +13,7 @@ pub const ROOT: &str = r"D:\ComfyUI_windows_portable\ComfyUI\models";
 pub struct SizeChoice {
     pub mp: f32,
     pub ratio: [f32; 2],
-    /// Written for older readers; the GUI derives orientation from pixel dimensions.
+    /// Preset-list orientation for a square output; otherwise determined by pixel dimensions.
     #[serde(default)]
     pub landscape: bool,
 }
@@ -25,7 +25,7 @@ pub struct Workflow {
     pub negative: String,
     pub count: u32,
     pub enhance: bool,
-    /// Backward-compatible projection of settings.width > settings.height, not an override.
+    /// Preset-list orientation for a square workflow; ignored on non-square outputs.
     #[serde(default)]
     pub landscape: bool,
 }

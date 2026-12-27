@@ -176,6 +176,8 @@ pub(super) struct Studio {
     resize_mp: Field,
     ratio: Field,
     aspect: (f32, f32),
+    /// Preset-list orientation. Non-square output sets it; a square leaves it editable.
+    landscape: bool,
     /// 펼쳐 둔 선택지 항목(비율·샘플러·스케줄러). 한 번에 하나만 연다.
     open_choice: Option<&'static str>,
     mp_synced: String,
@@ -389,6 +391,7 @@ impl Studio {
             error: false,
             stats: sysmon::Status::default(),
             aspect: (1., 1.),
+            landscape: false,
             open_choice: None,
             mp_synced: String::new(),
             ratio_synced: String::new(),

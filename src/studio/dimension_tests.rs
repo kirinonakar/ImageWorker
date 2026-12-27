@@ -69,10 +69,10 @@ fn video_aspect_fit_balances_area_and_ratio_and_respects_native_limits() {
 
 // Inspect the actual painted checkbox (beside the MP field, above the aspect selector),
 // including its active color, instead of just asserting the width comparison in isolation.
-fn checkbox(
+fn orientation_row(
     app: &mut HeadlessAppContext,
     handle: WindowHandle<Studio>,
-) -> Result<(Point<Pixels>, bool)> {
+) -> Result<(Point<Pixels>, bool, Point<Pixels>)> {
     app.run_until_parked();
     app.update_window(handle.into(), |_, window, cx| {
         window.draw(cx).clear(cx);
@@ -118,8 +118,56 @@ fn checkbox(
                 .iter()
                 .any(|&c| button.background == solid_background(rgb(c)))
         );
-        (point(px(center.x.0 / scale), px(center.y.0 / scale)), on)
+        let anchor = ratio.center();
+        (
+            point(px(center.x.0 / scale), px(center.y.0 / scale)),
+            on,
+            point(px(anchor.x.0 / scale), px(anchor.y.0 / scale)),
+        )
     })
+}
+fn checkbox(
+    app: &mut HeadlessAppContext,
+    handle: WindowHandle<Studio>,
+) -> Result<(Point<Pixels>, bool)> {
+    orientation_row(app, handle).map(|(pos, checked, _)| (pos, checked))
+}
+
+fn choose_preset(
+    app: &mut HeadlessAppContext,
+    handle: WindowHandle<Studio>,
+    index: usize,
+) -> Result<()> {
+    let (_, _, anchor) = orientation_row(app, handle)?;
+    click(app, handle, anchor)?;
+    assert_eq!(handle.update(app, |s, _, _| s.open_choice)?, Some("ratio"));
+    let option = app.update_window(handle.into(), |_, w, cx| {
+        w.draw(cx).clear(cx);
+        let scale = w.scale_factor();
+        let mut rows: Vec<_> = w
+            .painted_quads()
+            .into_iter()
+            .filter(|q| {
+                [0x232b36, 0x1d3a57]
+                    .iter()
+                    .any(|&c| q.background == solid_background(rgb(c)))
+                    && q.bounds.size.width.0 > 200. * scale
+            })
+            .map(|q| q.bounds)
+            .collect();
+        rows.sort_by_key(|b| b.origin.y);
+        rows.dedup();
+        assert_eq!(
+            rows.len(),
+            7,
+            "one square plus six presets of the chosen orientation"
+        );
+        let center = rows[index].center();
+        point(px(center.x.0 / scale), px(center.y.0 / scale))
+    })?;
+    click(app, handle, option)?;
+    assert_eq!(handle.update(app, |s, _, _| s.open_choice)?, None);
+    Ok(())
 }
 pub(super) fn click(
     app: &mut HeadlessAppContext,
@@ -375,45 +423,61 @@ fn landscape_follows_output_pixels() -> Result<()> {
     check(&mut app, size_from(1., 2., 3.))?;
     edit(&mut app, true, "21:9")?;
     check(&mut app, size_from(1., 21., 9.))?;
+    // Wide -> 1:1 stays checked. The checkbox alone never opens the menu or
+    // changes MP/aspect/pixels, and the next menu click offers the chosen list.
+    let square_state = |app: &mut HeadlessAppContext, checked: bool| -> Result<Point<Pixels>> {
+        let (pos, on) = checkbox(app, handle)?;
+        assert_eq!(on, checked);
+        handle.update(app, |s, _, cx| {
+            let expected = size_from(1., 1., 1.);
+            let settings = s.read(cx).unwrap();
+            assert_eq!((settings.width, settings.height), expected);
+            assert_eq!(s.mp.read(cx).text(), "1");
+            assert_eq!(s.aspect.0 / s.aspect.1, 1.);
+            assert_eq!(s.open_choice, None);
+        })?;
+        Ok(pos)
+    };
+    choose_preset(&mut app, handle, 0)?; // 1:1 from 21:9
+    pos = square_state(&mut app, true)?;
+    click(&mut app, handle, pos)?;
+    square_state(&mut app, false)?;
+    choose_preset(&mut app, handle, 1)?; // portrait list
+    check(&mut app, size_from(1., 4., 5.))?;
+    choose_preset(&mut app, handle, 0)?; // 1:1 from 4:5
+    pos = square_state(&mut app, false)?;
+    click(&mut app, handle, pos)?;
+    square_state(&mut app, true)?;
+
+    // A saved square retains its list on reload; incompatible old flags on
+    // rectangles are ignored (checked at startup above).
+    app.advance_clock(Duration::from_millis(410));
+    app.run_until_parked();
+    assert!(Config::read()?.size.unwrap().landscape);
+    handle.update(&mut app, |s, _, cx| {
+        s.landscape = false;
+        s.apply_saved_size(cx);
+        cx.notify();
+    })?;
+    square_state(&mut app, true)?;
+    choose_preset(&mut app, handle, 1)?; // landscape list
+    check(&mut app, size_from(1., 5., 4.))?;
+
+    // Even when a near-square custom ratio rounds to equal pixel dimensions,
+    // toggling only changes the list preference, not the custom ratio.
     edit(&mut app, true, "1.04:1")?;
     edit(&mut app, false, "0.05")?;
     let square = size_from(0.05, 1.04, 1.);
-    assert_eq!(
-        square.0, square.1,
-        "this nominally wide ratio rounds to a square"
-    );
-    pos = check(&mut app, square)?;
+    assert_eq!(square.0, square.1);
+    let (pos, on) = checkbox(&mut app, handle)?;
+    assert!(on);
     click(&mut app, handle, pos)?;
-    assert_eq!(
-        handle.update(&mut app, |s, _, _| s.open_choice)?,
-        Some("ratio")
-    );
-    check(&mut app, square)?;
-    click(&mut app, handle, pos)?;
-    assert_eq!(handle.update(&mut app, |s, _, _| s.open_choice)?, None);
-    click(&mut app, handle, pos)?;
-    // A wide preset remains reachable from a square without having to fake a checked state.
-    let option = app.update_window(handle.into(), |_, w, cx| {
-        w.draw(cx).clear(cx);
-        let scale = w.scale_factor();
-        let mut rows: Vec<_> = w
-            .painted_quads()
-            .into_iter()
-            .filter(|q| {
-                [0x232b36, 0x1d3a57]
-                    .iter()
-                    .any(|&c| q.background == solid_background(rgb(c)))
-                    && q.bounds.size.width.0 > 200. * scale
-            })
-            .map(|q| q.bounds)
-            .collect();
-        rows.sort_by_key(|b| b.origin.y);
-        rows.dedup();
-        let center = rows[1].center(); // 5:4 after 1:1
-        point(px(center.x.0 / scale), px(center.y.0 / scale))
+    assert!(!checkbox(&mut app, handle)?.1);
+    handle.update(&mut app, |s, _, cx| {
+        assert_eq!(s.pixel_size(cx), square);
+        assert_eq!(s.aspect, (1.04, 1.));
+        assert_eq!(s.open_choice, None);
     })?;
-    click(&mut app, handle, option)?;
-    check(&mut app, size_from(0.05, 5., 4.))?;
     // Input matching uses the actual source pixels; opening this image alone is not a size change.
     let path = home().join("portrait.png");
     image::RgbImage::new(320, 512).save(&path)?;
@@ -441,7 +505,7 @@ fn landscape_follows_output_pixels() -> Result<()> {
         s.select(1, cx);
         cx.notify()
     })?;
-    pos = check(&mut app, (848, 464))?;
+    let pos = check(&mut app, (848, 464))?;
     click(&mut app, handle, pos)?;
     check(&mut app, (464, 848))?;
     Ok(())

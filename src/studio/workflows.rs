@@ -11,7 +11,7 @@ impl Studio {
         settings.validate(model)?;
         Ok(Workflow {
             model: model.id.clone(),
-            landscape: settings.width > settings.height,
+            landscape: self.landscape,
             settings,
             prompt: self.prompt.read(cx).text(),
             negative: self.negative.read(cx).text(),
@@ -87,6 +87,7 @@ impl Studio {
         }
         self.activate_model(i);
         // Restore exact dimensions and upscaler, skipping automatic input and preset overrides.
+        self.landscape = w.landscape; // load_fields corrects stale flags on non-square outputs
         self.load_fields(w.settings, cx);
         self.prefetch_selected();
         self.prompt.update(cx, |f, cx| f.set_text(w.prompt, cx));
@@ -329,6 +330,20 @@ fn workflow_round_trip() -> Result<()> {
         assert_eq!(restored.prompt, "하늘\nblue");
         assert_eq!(restored.negative, "blur");
         assert!(s.cfg.presets.is_empty());
+
+        // A square workflow has no intrinsic long axis: restore its saved list.
+        let mut square = restored;
+        square.settings.width = 1024;
+        square.settings.height = 1024;
+        for wide in [false, true] {
+            square.landscape = wide;
+            s.cfg.workflows.insert("square".into(), square.clone());
+            s.landscape = !wide;
+            s.load_workflow("square", cx)?;
+            assert_eq!(s.pixel_size(cx), (1024, 1024));
+            assert_eq!(s.snapshot_workflow(cx)?.landscape, wide);
+        }
+        s.cfg.workflows.remove("square");
         Ok(())
     })??;
     for (page, deleting) in [

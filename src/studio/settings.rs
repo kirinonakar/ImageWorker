@@ -128,6 +128,7 @@ impl Studio {
         self.apply_input_size(cx);
     }
     pub(super) fn load_fields(&mut self, s: Settings, cx: &mut Context<Self>) {
+        self.sync_orientation(s.width, s.height);
         self.fields.clear();
         for (k, v) in json!(&s).as_object().unwrap() {
             if v.is_number() || k == "sampler" || k == "scheduler" {
