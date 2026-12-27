@@ -36,7 +36,7 @@ description: Use the ImageWorker iw.exe CLI to list models and run image generat
 | `--mask <path>` | White changes, black keeps, gray blends proportionally |
 | `--region x,y,w,h` | Edit rectangle in output coordinates (within output bounds) |
 | `-o, --output <path>` | Output file; an existing file is an error |
-| `--width`, `--height` | 64–4096, multiple of 16 |
+| `--width`, `--height` | Final dimensions, 64–4096. LTX 2.5 with its spatial ×2 model accepts even sizes; without it, use multiples of 32. Other models require multiples of 16. |
 | `--steps` | 1–200 |
 | `--cfg` | 0–50 |
 | `--strength` | (0, 1] |

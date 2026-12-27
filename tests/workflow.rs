@@ -390,6 +390,11 @@ fn mcp_generate_describes_reference_inputs() -> Result<()> {
     let schema = &generate["inputSchema"];
     assert_eq!(schema["required"], json!(["model", "prompt"]));
     let props = &schema["properties"];
+    for dimension in ["width", "height"] {
+        let spec = &props["settings"]["properties"][dimension];
+        assert_eq!(spec["multipleOf"], 2);
+        assert!(spec["description"].as_str().unwrap().contains("multiples of 32"));
+    }
     let input = props["input"]["description"].as_str().unwrap();
     assert!(input.contains("first reference (<Picture 1>)"));
     assert!(input.contains("not a URL or base64"));

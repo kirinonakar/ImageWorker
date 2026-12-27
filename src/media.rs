@@ -1063,10 +1063,26 @@ pub fn save_video(
     bytes: &[u8],
     audio: Option<Sound>,
 ) -> Result<()> {
+    save_video_centered(path, format, (w, h), (w, h), fps, bytes, audio)
+}
+
+/// Crop in the existing encoder pipeline instead of copying the full clip.
+/// The centered RGB crop is applied before chroma subsampling; audio is unchanged.
+pub(crate) fn save_video_centered(
+    path: &Path,
+    format: &str,
+    (w, h): (u32, u32),
+    (ow, oh): (u32, u32),
+    fps: u32,
+    bytes: &[u8],
+    audio: Option<Sound>,
+) -> Result<()> {
     ensure!(
         fps > 0
-            && w > 0
-            && h > 0
+            && ow > 0
+            && oh > 0
+            && ow <= w
+            && oh <= h
             && !bytes.is_empty()
             && bytes.len().is_multiple_of(w as usize * h as usize * 3),
         "{}",
@@ -1112,6 +1128,12 @@ pub fn save_video(
         .arg(file.path())
         .args(["-c:a", "aac"]);
         sound = Some(file);
+    }
+    if (w, h) != (ow, oh) {
+        cmd.args([
+            "-vf",
+            &format!("crop={ow}:{oh}:{}:{}:exact=1", (w - ow) / 2, (h - oh) / 2),
+        ]);
     }
     cmd.args(match format {
         "mp4" => &[
@@ -1374,6 +1396,103 @@ mod region_tests {
 #[cfg(test)]
 mod video_tests {
     use super::*;
+    use image::Rgb;
+
+    #[test]
+    fn encoder_center_crop_keeps_frame_geometry_and_audio() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("center.mp4");
+        let (w, h) = (128u32, 128u32);
+        let (ow, oh) = (82u32, 74u32);
+        let (x0, y0) = ((w - ow) / 2, (h - oh) / 2); // odd offsets, before 4:2:0
+        let frame = RgbImage::from_fn(w, h, |x, y| {
+            let inside = (x0..x0 + ow).contains(&x) && (y0..y0 + oh).contains(&y);
+            let value = if !inside {
+                243
+            } else if x < x0 + 24 && y < y0 + 32 {
+                177
+            } else {
+                42
+            };
+            Rgb([value; 3])
+        });
+        let video = frame.as_raw().repeat(4);
+        let silence = vec![0u8; 24_000 * 4];
+        save_video_centered(
+            &path,
+            "mp4",
+            (w, h),
+            (ow, oh),
+            8,
+            &video,
+            Some(Sound {
+                rate: 48_000,
+                channels: 1,
+                samples: &silence,
+            }),
+        )?;
+        let probe = Command::new("ffprobe")
+            .args([
+                "-loglevel",
+                "error",
+                "-count_frames",
+                "-show_entries",
+                "stream=codec_type,width,height,avg_frame_rate,nb_read_frames,sample_rate,channels",
+                "-of",
+                "json",
+            ])
+            .arg(&path)
+            .output()?;
+        ensure!(
+            probe.status.success(),
+            "ffprobe: {}",
+            String::from_utf8_lossy(&probe.stderr)
+        );
+        let info: serde_json::Value = serde_json::from_slice(&probe.stdout)?;
+        let streams = info["streams"].as_array().unwrap();
+        let v = streams.iter().find(|s| s["codec_type"] == "video").unwrap();
+        assert_eq!(
+            (v["width"].as_u64(), v["height"].as_u64()),
+            (Some(ow as u64), Some(oh as u64))
+        );
+        assert_eq!(v["nb_read_frames"], "4");
+        assert_eq!(v["avg_frame_rate"], "8/1");
+        let a = streams.iter().find(|s| s["codec_type"] == "audio").unwrap();
+        assert_eq!(a["sample_rate"], "48000");
+        assert_eq!(a["channels"], 1);
+        let decoded = Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(&path)
+            .args([
+                "-frames:v",
+                "1",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgb24",
+                "pipe:1",
+            ])
+            .output()?;
+        ensure!(
+            decoded.status.success(),
+            "ffmpeg: {}",
+            String::from_utf8_lossy(&decoded.stderr)
+        );
+        let rgb = RgbImage::from_raw(ow, oh, decoded.stdout).unwrap();
+        for &(x, y, expected) in &[
+            (0, 0, 177),
+            (23, 31, 177),
+            (24, 32, 42),
+            (ow - 1, oh - 1, 42),
+        ] {
+            assert!(
+                rgb[(x, y)][0].abs_diff(expected) <= 10,
+                "({x},{y}): {:?}",
+                rgb[(x, y)]
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn parses_video_metadata_and_handles_missing_fields() {

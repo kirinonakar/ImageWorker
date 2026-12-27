@@ -457,7 +457,7 @@ impl Engine {
         j.validate()?;
         self.text_ctx = None;
         fs::create_dir_all(j.output.parent().unwrap())?;
-        let inputs = media::Inputs::new(j)?;
+        let mut inputs = media::Inputs::new(j)?;
         let s = &j.settings;
         let video = j.model.video();
         let warm = self.context(&j.model, s, &j.adapters)?;
@@ -489,22 +489,20 @@ impl Engine {
                 .as_ref()
                 .map_or((s.width, s.height), |img| img.dimensions())
         };
-        // T2V and I2V use a half-size draft. FLF2V runs directly at output size.
-        let spatial = j.model.files.get("ltx_spatial").filter(|_| {
-            j.model.family == Family::Ltx25
-                && inputs.refs.is_empty()
-                && width % 64 == 0
-                && height % 64 == 0
-                && width >= 128
-                && height >= 128
-        });
-        let scale = if spatial.is_some() { 2 } else { 1 };
-        opts.set("width", width / scale)?;
-        opts.set("height", height / scale)?;
-        if let Some(path) = spatial {
+        let spatial = ltx::plan(&j.model, (width, height), s.frames)?;
+        let (draft_w, draft_h) = spatial.map_or((width, height), |p| p.draft());
+        opts.set("width", draft_w)?;
+        opts.set("height", draft_h)?;
+        if let Some(pass) = spatial {
+            // Pass full, padded endpoints once. The native video_ltx/video_hires
+            // graphs fit and VAE-encode each at its own resolution, including
+            // a last-frame guide at frames - 1 in *both* sampling passes.
+            for image in inputs.rgb.iter_mut().chain(&mut inputs.refs) {
+                pass.pad_keyframe(image)?;
+            }
             opts.set("hires.enabled", true)?;
             opts.set("hires.upscaler", "model")?;
-            opts.set("hires.model_path", path.to_string_lossy().as_ref())?;
+            opts.set("hires.model_path", pass.model.to_string_lossy().as_ref())?;
             opts.set("hires.scale", 2.0)?;
             opts.set("hires.steps", 3)?;
             let sigmas = [0.85_f32, 0.725, 0.4219, 0.];
@@ -559,8 +557,9 @@ impl Engine {
             opts.set("vae_tiling.target_overlap", 0.25)?;
         }
         if self.resident_ltx && s.tile && s.frames <= 121 {
-            opts.set("vae_tiling.tile_size_w", ltx_tile(width))?;
-            opts.set("vae_tiling.tile_size_h", ltx_tile(height))?;
+            let (cw, ch) = spatial.map_or((width, height), |p| p.canvas);
+            opts.set("vae_tiling.tile_size_w", ltx_tile(cw))?;
+            opts.set("vae_tiling.tile_size_h", ltx_tile(ch))?;
             opts.set("vae_tiling.target_overlap", 0.25)?;
         }
         if video {
@@ -574,12 +573,12 @@ impl Engine {
                 refs.extend(inputs.refs.iter());
                 opts.tensors("ref_images", 3, &refs)?
             } else {
-                opts.tensor("init_image", 3, width, height, rgb)?;
+                opts.tensor("init_image", 3, rgb.width(), rgb.height(), rgb)?;
                 if !video || j.model.family == Family::Ltx25 {
                     opts.set("strength", s.strength)?;
                 }
                 if j.model.accepts_end_frame() && let Some(last) = inputs.refs.first() {
-                    opts.tensor("end_image", 3, width, height, last)?;
+                    opts.tensor("end_image", 3, last.width(), last.height(), last)?;
                     if j.model.family == Family::Ltx25 {
                         opts.set("sample.eta", 0.0)?;
                     }
@@ -644,16 +643,33 @@ impl Engine {
                         samples: a.bytes(v.audio.data, &owned)?,
                     })
                 };
-                metadata["frames"] = (a.sd_tensor_dim)(v.data, 3).into();
-                metadata["fps"] = v.fps.into();
-                metadata["width"] = (a.sd_tensor_dim)(v.data, 1).into();
-                metadata["height"] = (a.sd_tensor_dim)(v.data, 2).into();
-                metadata["audio"] = (sound.is_some() && s.format == "mp4").into();
-                media::save_video(
-                    &j.output,
-                    &s.format,
+                let canvas = (
                     (a.sd_tensor_dim)(v.data, 1) as u32,
                     (a.sd_tensor_dim)(v.data, 2) as u32,
+                );
+                let output = if let Some(pass) = spatial {
+                    ensure!(
+                        canvas == pass.canvas,
+                        "Unexpected LTX spatial output: {canvas:?}, expected {:?}",
+                        pass.canvas
+                    );
+                    metadata["ltx_spatial"] = serde_json::json!({
+                        "draft": pass.draft(), "canvas": canvas, "refine_steps": 3
+                    });
+                    pass.output
+                } else {
+                    canvas
+                };
+                metadata["frames"] = (a.sd_tensor_dim)(v.data, 3).into();
+                metadata["fps"] = v.fps.into();
+                metadata["width"] = output.0.into();
+                metadata["height"] = output.1.into();
+                metadata["audio"] = (sound.is_some() && s.format == "mp4").into();
+                media::save_video_centered(
+                    &j.output,
+                    &s.format,
+                    canvas,
+                    output,
                     v.fps as u32,
                     pixels,
                     sound,

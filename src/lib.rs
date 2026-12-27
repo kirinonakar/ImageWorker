@@ -10,6 +10,7 @@ use std::{
 use walkdir::WalkDir;
 pub mod engine;
 pub mod film;
+mod ltx;
 pub mod media;
 pub mod prefetch;
 pub mod session;
@@ -1601,17 +1602,26 @@ impl Settings {
                 "Hires fix is available only for SDXL and SD 1.5"
             )
         );
-        ensure!(
-            (64..=4096).contains(&s.width)
-                && (64..=4096).contains(&s.height)
-                && s.width.is_multiple_of(16)
-                && s.height.is_multiple_of(16),
-            "{}",
-            tr!(
-                "가로·세로는 64~4096 사이 16의 배수",
-                "Width and height must be multiples of 16 between 64 and 4096"
-            )
-        );
+        if m.family == Ltx25 {
+            ltx::plan(m, (s.width, s.height), s.frames)?;
+            ensure!(
+                s.frames % 8 == 1,
+                "{}",
+                tr!("LTX 2.5는 8n+1 프레임이 필요합니다", "LTX 2.5 requires 8n+1 frames")
+            );
+        } else {
+            ensure!(
+                (64..=4096).contains(&s.width)
+                    && (64..=4096).contains(&s.height)
+                    && s.width.is_multiple_of(16)
+                    && s.height.is_multiple_of(16),
+                "{}",
+                tr!(
+                    "가로·세로는 64~4096 사이 16의 배수",
+                    "Width and height must be multiples of 16 between 64 and 4096"
+                )
+            );
+        }
         ensure!(
             (1..=200).contains(&s.steps)
                 && (0.0..=50.).contains(&s.cfg)
@@ -1625,22 +1635,12 @@ impl Settings {
                 "steps / cfg / strength / vram / seed out of range"
             )
         );
-        if m.family == Ltx25 {
-            ensure!(
-                s.width % 32 == 0 && s.height % 32 == 0 && s.frames % 8 == 1,
-                "{}",
-                tr!(
-                    "LTX 2.5는 가로·세로 32의 배수, 프레임 수 8n+1이 필요합니다",
-                    "LTX 2.5 requires multiples of 32 and 8n+1 frames"
-                )
-            );
-        }
         if m.video() {
             ensure!(
                 matches!(s.format.as_str(), "mp4" | "webp" | "avif")
                     && (1..=60).contains(&s.fps)
                     && (2..=481).contains(&s.frames)
-                    && s.width as u64 * s.height as u64 * s.frames as u64 <= 512_000_000,
+                    && s.width as u64 * s.height as u64 * s.frames as u64 <= ltx::VIDEO_PIXEL_BUDGET,
                 "{}",
                 tr!("동영상 설정 범위 오류", "Video settings out of range")
             );

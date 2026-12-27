@@ -776,7 +776,7 @@ fn tools() -> Value {
     let empty = json!({"type":"object","properties":{},"additionalProperties":false});
     let mut props = json!({});
     for k in ["width", "height"] {
-        props[k] = json!({"type":"integer","minimum":64,"maximum":4096,"multipleOf":16,"description":"Output pixels, 64-4096 and a multiple of 16"})
+        props[k] = json!({"type":"integer","minimum":64,"maximum":4096,"multipleOf":2,"description":"Final output pixels, 64-4096. LTX 2.5 with the spatial x2 model accepts even dimensions; without it, use multiples of 32. For other models use multiples of 16."})
     }
     for k in ["steps", "seed", "frames", "fps"] {
         props[k] = json!({"type":"integer"})
@@ -801,7 +801,7 @@ fn tools() -> Value {
         r#"Example: {"model":"pika_h3_flex_ref2va","prompt":"The character in <Picture 1> walks through the scene in <Picture 2>.","input":"D:/images/character.png","refs":["D:/images/scene.png"]}. "#,
         "For FL2VA (Pika/MiniMax-H3) and LTX 2.5, input is the first frame and refs contains at most one last frame. ",
         "Mask white edits, black preserves. Region is [x,y,w,h] at output resolution. ",
-        "Output size is settings.width x settings.height in pixels, each 64-4096 and a multiple of 16; video models also require width*height*frames <= 512000000. ",
+        "Output size is settings.width x settings.height in pixels, each 64-4096. Use multiples of 16 except for LTX 2.5: even sizes with the spatial x2 model, multiples of 32 without it. For LTX x2, both endpoints guide both passes and padding is cropped off before export. Video models also require width*height*frames <= 512000000. ",
         "Omitted width or height uses the model default, saved preset, or input image size. output is the destination file; output_dir is the destination folder for auto-named files. ",
         "Image png/jpeg/webp, video mp4/webp/avif. background true queues the job and returns a job_id immediately; poll job_status for progress and the result path. Returns output path and seed."
     );
