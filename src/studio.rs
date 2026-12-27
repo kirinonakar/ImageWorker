@@ -62,6 +62,7 @@ enum HistoryKind {
     Image,
     Animation,
     Video,
+    VideoResult,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -104,6 +105,7 @@ pub(super) struct Studio {
     result_status: String,
     /// 결과를 만들 때 쓴 원본 입력. 브러시는 현재 입력이 아니라 이 파일을 되살린다.
     result_input: Option<PathBuf>,
+    source_video: Option<PathBuf>,
     video_result: bool,
     video_info: Option<media::VideoInfo>,
     poster: Option<Arc<RenderImage>>,
@@ -342,6 +344,7 @@ impl Studio {
             result: None,
             result_status: String::new(),
             result_input: None,
+            source_video: None,
             video_result: false,
             video_info: None,
             poster: None,

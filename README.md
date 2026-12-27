@@ -8,7 +8,7 @@ An image and video generation app for Windows x64, built with Rust + GPUI. Infer
 
 ## Quick Start
 
-1. Launch `ImageWorker.exe` from the distribution folder. Keep `iw.exe`, `stable-diffusion.dll`, and `tokenizer_qwen3.5.json` in the same folder. This build targets SM120a for the RTX 50 series and requires CUDA 13 cuBLAS/cuBLASLt and the MSVC runtime.
+1. Launch `ImageWorker.exe` from the distribution folder. This build targets SM120a for the RTX 50 series and requires CUDA 13 cuBLAS/cuBLASLt and the MSVC runtime.
  - The default CUDA search path is `C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0\bin\x64`. Use **CUDA path** (In the option) to choose another folder containing the CUDA 13 runtime DLLs, such as `...\CUDA\v13.1\bin\x64` or PyTorch's `torch\lib`, or add other install locations to `PATH`.
 2. The default model folder is `D:\ComfyUI_windows_portable\ComfyUI\models`. Change it with **Model Folder** in the toolbar, or reselect the same folder to rescan. Model families are identified by file and folder names, so renaming files may change the reported list or pairings.
 3. Click a model name on the left to search for models. Click ☆ to pin a favorite above the other matching models, or ★ to unpin it. Favorites are saved in settings.json. **Save Model Settings** and **Restore Defaults** apply only to the current model. Enter `auto` for the sampler or scheduler to let the engine choose. A seed of `-1` is random. In sequential generation, the seed increments by 1 per image.

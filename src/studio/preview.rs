@@ -39,9 +39,9 @@ impl Studio {
             .overflow_hidden()
             .child(probe);
         let path = if self.source {
-            &self.input
+            self.source_video.as_ref().or(self.input.as_ref())
         } else {
-            &self.result
+            self.result.as_ref()
         };
         let Some(path) = path else {
             return panel.child(
@@ -106,7 +106,7 @@ impl Studio {
                 )
             }
         };
-        if !self.source && self.video_result {
+        if self.active_video().is_some() {
             return panel.child(self.player_view(path, w, h, cx));
         }
         if self.showing_references() {

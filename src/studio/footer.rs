@@ -59,9 +59,10 @@ impl Studio {
             .overflow_hidden()
             .children(self.history.iter().enumerate().map(|(i, (p, kind))| {
                 let path = p.clone();
-                let video = *kind == HistoryKind::Video;
+                let video_result = *kind == HistoryKind::VideoResult;
+                let video = video_result || *kind == HistoryKind::Video;
                 // 선택한 입력과 레퍼런스 이미지 썸네일을 모두 강조한다.
-                let active = self.selected_input(p);
+                let active = self.selected_input(p) || self.active_video() == Some(p);
                 div()
                     .id(("history", i))
                     .relative()
@@ -105,8 +106,12 @@ impl Studio {
                         )
                     })
                     .on_click(cx.listener(move |s, e: &ClickEvent, _, cx| {
-                        if video {
+                        if video_result {
                             s.show_video(path.clone(), "");
+                        } else if video {
+                            if let Err(e) = s.set_image(path.clone(), false, cx) {
+                                s.fail(e);
+                            }
                         } else if s.reference()
                             && (e.modifiers().control || s.selected_input(&path))
                         {

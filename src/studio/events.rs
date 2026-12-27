@@ -45,7 +45,7 @@ impl Studio {
             Event::Status(s) => self.stats = s,
             Event::Enhanced(id, result) => self.finish_enhance(id, result, cx),
             Event::VideoInfo(path, info) => {
-                if self.video_result && self.result.as_ref() == Some(&path) {
+                if self.active_video() == Some(&path) {
                     self.video_info = Some(info);
                 }
             }
@@ -56,7 +56,7 @@ impl Studio {
                 let frame = Arc::new(RenderImage::new(vec![image::Frame::new(image)]));
                 // 히스토리 썸네일로도 쓴다.
                 self.thumbs.insert(path.clone(), frame.clone());
-                if self.result.as_ref() == Some(&path) {
+                if self.active_video() == Some(&path) {
                     self.poster = Some(frame);
                 }
             }

@@ -413,7 +413,7 @@ impl Studio {
     }
     pub(super) fn capture_last_frame(&mut self) -> Result<()> {
         ensure!(!self.busy, t("이미 작업 중입니다", "Already working"));
-        let input = self.result.clone().filter(|_| self.video_result && !self.source)
+        let input = self.active_video().cloned()
             .context(t("동영상을 열어주세요", "Open a video"))?;
         let output = unique_path(self.cfg.output_dir().join(format!("iw_{}-last.png", file_stamp())));
         self.cancel.store(false, Ordering::Relaxed);
@@ -431,7 +431,7 @@ impl Studio {
 
     pub(super) fn filter_video(&mut self, upscale: bool) -> Result<()> {
         ensure!(!self.busy, t("이미 작업 중입니다", "Already working"));
-        let input = self.result.clone().filter(|_| self.video_result && !self.source)
+        let input = self.active_video().cloned()
             .context(t("동영상을 열어주세요", "Open a video"))?;
         let suffix = if upscale { "vsr2x" } else { "film2x" };
         let output = unique_path(self.cfg.output_dir().join(format!("iw_{}-{suffix}.mp4", file_stamp())));

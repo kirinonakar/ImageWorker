@@ -28,9 +28,11 @@ impl Studio {
     }
 
     /// 하단 썸네일 목록에 경로를 추가한다. 이미 있으면 맨 앞으로 옮긴다.
-    pub(super) fn remember(&mut self, path: PathBuf, video: bool) {
+    pub(super) fn remember(&mut self, path: PathBuf, video_result: bool) {
         self.history.retain(|(p, _)| p != &path);
-        let kind = if video || film::is_video(&path) {
+        let kind = if video_result {
+            HistoryKind::VideoResult
+        } else if film::is_video(&path) {
             HistoryKind::Video
         } else if playback::animation::animated(&path) {
             HistoryKind::Animation
@@ -67,7 +69,9 @@ impl Studio {
             return;
         }
         if source {
-            if self.showing_references() {
+            if let Some(path) = &self.source_video {
+                self.status = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            } else if self.showing_references() {
                 self.show_reference_status();
             } else if let Some(path) = &self.input {
                 self.status = self.input_status(path);
@@ -78,6 +82,7 @@ impl Studio {
     }
 
     pub(super) fn input(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
+        self.source_video = None;
         self.source_seq += 1;
         self.source_frame = None;
         self.avif_size = None;
@@ -134,7 +139,7 @@ impl Studio {
     pub(super) fn open(&mut self, mask: bool, cx: &mut Context<Self>) {
         self.pick(Pick::Image(mask), cx)
     }
-    fn validate_image(path: &std::path::Path) -> Result<()> {
+    pub(super) fn validate_image(path: &std::path::Path) -> Result<()> {
         let ext = path
             .extension()
             .and_then(|x| x.to_str())
@@ -151,6 +156,32 @@ impl Studio {
         );
         Ok(())
     }
+    pub(super) fn open_media(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) -> Result<()> {
+        let Some((first, rest)) = paths.split_first() else {
+            return Ok(());
+        };
+        if !paths.iter().any(|p| film::is_video(p)) {
+            if !rest.is_empty() && self.reference() {
+                return self.set_references(paths.to_vec(), cx);
+            }
+        } else {
+            // 혼합 선택은 각 파일을 독립된 원본으로 취급한다.
+            for path in rest.iter().take(11).rev() {
+                self.remember(path.clone(), false);
+                if film::is_video(path) && !self.thumbs.contains_key(path) {
+                    let send = self.events.clone();
+                    let path = path.clone();
+                    thread::spawn(move || {
+                        if let Ok(frame) = media::video_poster(&path) {
+                            let _ = send.send_blocking(Event::Poster(path, frame));
+                        }
+                    });
+                }
+            }
+        }
+        self.set_image(first.clone(), false, cx)
+    }
+
     pub(super) fn set_image(
         &mut self,
         path: PathBuf,
@@ -159,8 +190,11 @@ impl Studio {
     ) -> Result<()> {
         if !mask && film::is_video(&path) {
             self.input(None, cx);
-            self.remember(path.clone(), true);
-            self.show_video(path, "");
+            self.remember(path.clone(), false);
+            self.error = false;
+            self.status = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            self.source_video = Some(path);
+            self.switch_view(true);
             return Ok(());
         }
         Self::validate_image(&path)?;
@@ -296,7 +330,7 @@ impl Studio {
             };
             let _ = this.update(cx, |s, cx| {
                 if matches!(kind, Pick::Image(false)) && picked.len() > 1 && s.reference() {
-                    if let Err(e) = s.set_references(picked, cx) {
+                    if let Err(e) = s.open_media(&picked, cx) {
                         s.fail(e)
                     }
                     cx.notify();

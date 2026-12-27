@@ -227,7 +227,7 @@ impl Studio {
                     player.height = data.height;
                     player.fps = data.fps;
                     player.duration = data.duration;
-                    if !self.source {
+                    if !self.source || self.source_video.is_some() {
                         self.video_info = Some(player.info());
                     }
                     // 오디오는 재생 중일 때만 시작한다. 일시정지 상태면 재개할 때 연다.
@@ -375,7 +375,7 @@ impl Studio {
                 }
                 Some(Ok(frame)) => {
                     let image = Arc::new(RenderImage::new(vec![image::Frame::new(frame.pixels)]));
-                    if self.source && player.frame.is_none() {
+                    if self.source && player.animation && player.frame.is_none() {
                         self.thumbs.insert(player.path.clone(), image.clone());
                     }
                     player.frame = Some(image);
@@ -473,6 +473,14 @@ impl Studio {
         self.start_stream(path, Some(info), time, playing);
         cx.notify()
     }
+    pub(super) fn active_video(&self) -> Option<&PathBuf> {
+        if self.source {
+            self.source_video.as_ref()
+        } else {
+            self.result.as_ref().filter(|_| self.video_result)
+        }
+    }
+
     pub(super) fn autoplay(&mut self) {
         self.player = None;
         let path = if self.source {
@@ -483,6 +491,9 @@ impl Studio {
         if let Some(path) = path.as_ref().filter(|p| animation::animated(p)) {
             self.animation_loop = true;
             self.start_stream(path.clone(), None, 0., true);
+        }
+        if let Some(path) = self.active_video().cloned() {
+            self.load_video_preview(path);
         }
     }
 
@@ -508,15 +519,18 @@ impl Studio {
         self.status.clone_from(&self.result_status);
         self.result = Some(path.clone());
         self.video_result = true;
-        self.video_info = None;
         if self.source {
             self.switch_view(false);
         } else {
             self.autoplay();
         }
-        self.poster = self.thumbs.get(&path).cloned();
         self.brush = None;
         self.reset_view();
+    }
+
+    fn load_video_preview(&mut self, path: PathBuf) {
+        self.video_info = None;
+        self.poster = self.thumbs.get(&path).cloned();
         let need_poster = self.poster.is_none();
         let animation = self.player.is_some();
         let send = self.events.clone();
@@ -569,7 +583,7 @@ impl Studio {
             .overflow_hidden()
             .cursor_pointer()
             .on_click(cx.listener(|s, _, _, cx| {
-                if let Some(path) = s.result.clone().filter(|_| s.video_result) {
+                if let Some(path) = s.active_video().cloned() {
                     s.toggle_play(&path, cx);
                 }
             }))
@@ -637,7 +651,7 @@ impl Studio {
                         .px(px(0.))
                         .font_family(ICON_FONT)
                         .on_click(cx.listener(|s, _, _, cx| {
-                            if let Some(path) = s.result.clone().filter(|_| s.video_result) {
+                            if let Some(path) = s.active_video().cloned() {
                                 s.toggle_play(&path, cx);
                             }
                         })),
@@ -740,5 +754,49 @@ fn autoplay_on_open_and_stop_on_replace() -> Result<()> {
             Ok(())
         })??;
     }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "render-tests"))]
+#[core::prelude::v1::test]
+fn video_source_and_result_tabs() -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    let dir = tempfile::tempdir()?;
+    let still = dir.path().join("still.png");
+    let clip = dir.path().join("source.mp4");
+    let output = dir.path().join("filtered.mp4");
+    image::RgbImage::new(96, 64).save(&still)?;
+    assert!(std::process::Command::new("ffmpeg")
+        .creation_flags(0x08000000)
+        .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=96x64:rate=8:duration=1"])
+        .arg(&clip)
+        .status()?
+        .success());
+    std::fs::copy(&clip, &output)?;
+    let mut app = HeadlessAppContext::new(gpui_platform::current_platform(true).text_system());
+    let handle = app.open_window(size(px(1240.), px(850.)), |_, cx| cx.new(Studio::new))?;
+    handle.update(&mut app, |s, _, cx| -> Result<()> {
+        s.set_image(clip.clone(), false, cx)?;
+        assert!(s.source && s.result.is_none() && !s.video_result);
+        assert_eq!(s.active_video(), Some(&clip));
+        s.open_media(&[still.clone(), clip.clone()], cx)?;
+        assert!(s.source && s.result.is_none() && s.active_video().is_none());
+        assert_eq!(s.input.as_ref(), Some(&still));
+        assert!(s.history[1].1 == HistoryKind::Video);
+        s.open_media(&[clip.clone(), still.clone()], cx)?;
+        assert!(s.source && s.result.is_none() && s.input.is_none());
+        assert_eq!(s.active_video(), Some(&clip));
+        s.event(Event::VideoExported(Ok(output.clone())), cx);
+        assert!(!s.source && s.history[0].1 == HistoryKind::VideoResult);
+        assert_eq!(s.active_video(), Some(&output));
+        s.select_preview_tab(true);
+        assert_eq!(s.active_video(), Some(&clip));
+        assert_eq!(s.status, "source.mp4");
+        s.select_preview_tab(false);
+        assert_eq!(s.active_video(), Some(&output));
+        s.input(None, cx);
+        assert!(s.source_video.is_none() && s.result.is_none());
+        Ok(())
+    })??;
     Ok(())
 }

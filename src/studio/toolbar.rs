@@ -3,11 +3,12 @@ use super::*;
 impl Studio {
     pub(super) fn toolbar(&self, cx: &mut Context<Self>) -> Div {
         let video = self.is_video();
+        let has_src = self.input.is_some() || self.source_video.is_some();
         let zoomable = (self.input.is_some() || self.result.is_some())
             && (self.source || !self.video_result)
             && !self.showing_references();
         // 동영상 재생 화면도 닫기 버튼으로 닫을 수 있게 한다.
-        let video_open = !self.source && self.video_result && self.result.is_some();
+        let video_open = self.active_video().is_some();
         row()
             .flex_none()
             .child(
@@ -18,7 +19,7 @@ impl Studio {
                     .font_family(ICON_FONT)
                     .on_click(cx.listener(|s, _, _, cx| s.open(false, cx))),
             )
-            .when(self.input.is_some() || video_open, |r| {
+            .when(has_src || video_open, |r| {
                 r.child(
                     button("close", t("닫기", "Close"), false).on_click(cx.listener(
                         |s, _, _, cx| {
@@ -28,10 +29,10 @@ impl Studio {
                     )),
                 )
             })
-            .when(self.input.is_some() || self.result.is_some(), |r| {
+            .when(has_src || self.result.is_some(), |r| {
                 // 원본/결과는 하나의 분할 버튼 그룹으로 묶어 보여 준다.
                 // 자식 배경은 둥근 테두리 밖으로 잘리지 않으므로 조각에 직접 안쪽 모서리를 준다.
-                let (has_src, has_result) = (self.input.is_some(), self.result.is_some());
+                let has_result = self.result.is_some();
                 let mut group = row()
                     .gap(px(0.))
                     .flex_none()
@@ -95,7 +96,7 @@ impl Studio {
                     })),
                 )
             })
-            .when(self.source && !video, |r| {
+            .when(self.source && !video && !video_open, |r| {
                 r.when(self.region.is_some() || self.mask.is_some(), |r| {
                     r.child(
                         button("reset-mask", t("선택 해제", "Clear selection"), false).on_click(

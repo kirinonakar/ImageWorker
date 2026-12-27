@@ -47,37 +47,12 @@ impl Studio {
             .bg(rgb(BG))
             .text_color(rgb(TEXT))
             .on_drop(cx.listener(|s, paths: &ExternalPaths, _, cx| {
-                if let Some(path) = paths.paths().first().filter(|p| film::is_video(p)) {
-                    if let Err(e) = s.set_image(path.clone(), false, cx) {
-                        s.fail(e);
-                    }
-                    cx.notify();
-                    return;
-                }
-                let images: Vec<PathBuf> = paths
-                    .paths()
-                    .iter()
-                    .filter(|p| {
-                        p.extension().and_then(|x| x.to_str()).is_some_and(|x| {
-                            matches!(
-                                x.to_ascii_lowercase().as_str(),
-                                "jpg" | "jpeg" | "png" | "webp" | "avif" | "gif"
-                            )
-                        })
-                    })
+                let media: Vec<_> = paths.paths().iter()
+                    .filter(|p| film::is_video(p) || Self::validate_image(p).is_ok())
                     .cloned()
                     .collect();
-                if images.is_empty() {
-                    return;
-                }
-                if images.len() > 1 && s.reference() {
-                    if let Err(e) = s.set_references(images, cx) {
-                        s.fail(e)
-                    }
-                } else {
-                    let path = images.into_iter().next().unwrap();
-                    s.remember(path.clone(), false);
-                    s.input(Some(path), cx);
+                if let Err(e) = s.open_media(&media, cx) {
+                    s.fail(e)
                 }
                 cx.notify()
             }))
@@ -202,9 +177,9 @@ impl Studio {
         if let Some(job) = &self.generation && !self.error {
             return format!("{}   ·   {}", job.stage_number(), self.status);
         }
-        if self.video_result && !self.source && !self.error
+        if !self.error
             && let Some(info) = self.video_info
-            && let Some(name) = self.result.as_ref().and_then(|path| path.file_name())
+            && let Some(name) = self.active_video().and_then(|path| path.file_name())
             && self.status.ends_with(name.to_string_lossy().as_ref())
         {
             return format!(
