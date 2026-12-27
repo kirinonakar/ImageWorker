@@ -27,6 +27,7 @@ try {
     @(
         '@echo off'
         ('call "{0}" -vcvars_ver={1} >nul || exit /b 1' -f $vc,$Toolset)
+        'set "CL=%CL% /utf-8"'
         ('set "PATH={0}\bin;%PATH%"' -f $Cuda)
         ('"{0}" -std=c++17 -arch={1} -O3 --use_fast_math -DNDEBUG -I"%~1" -I"{2}" "{3}" -o "%~2.exe"' -f $nvcc,$Arch,$include,$cu)
     ) | Set-Content -LiteralPath compile.cmd -Encoding ascii
