@@ -151,7 +151,7 @@ Send one JSON request per line to `iw.exe batch` on standard input. `output` set
 
 ## MCP
 
-Example stdio server configuration for an MCP client. **MCP Settings** in the GUI toolbar shows the same JSON resolved against the current executable location, with **Copy JSON** to copy it to the clipboard. Adjust the path if the executable lives elsewhere.
+Use **MCP Settings** → **Copy JSON** in the GUI to connect an MCP client, or adjust this stdio configuration:
 
 ```json
 {
@@ -164,15 +164,9 @@ Example stdio server configuration for an MCP client. **MCP Settings** in the GU
 }
 ```
 
-For an existing local video, call `video_upscale` (Kandinsky, 2× size) or `video_interpolate` (FILM, 2× fps). Example `tools/call` parameters:
+Supports image generation and editing, video generation, image and video upscaling, frame interpolation, and background jobs. Agents discover the available tools and their input schemas through `tools/list`.
 
-```json
-{"name":"video_interpolate","arguments":{"input":"D:/clips/source.mp4","output":"D:/clips/smooth.mp4","background":true}}
-```
-
-Use either `output` (a new MP4 path) or `output_dir` (auto-name in this folder), or omit both. For long clips use `background: true`: poll `job_status` with its `job_id` until `done`, then read `result.path`. `job_cancel` cancels queued or running filters. The filters use the same FIFO GPU queue as generation.
-
-The server also exposes `models`, `loras`, `upscalers`, `upscale`, `generate`, `release_memory`, `job_status`, and `job_cancel`. `generate` accepts `upscale` (upscaler model ID) and `upscale_scale` in its `settings`; `upscale` takes `input`, `model`, `scale`, `output`, `output_dir`, `format`, and `vram`. `generate` arguments match the batch JSON above. Absolute paths are recommended for input and output. MCP `generate` also accepts `output` (saved file) and `output_dir` (folder for auto-named files); without them, files go to the app's output folder or the folder given by `--output-dir` at server start, and the result returns the path, seed, resolution, time, and whether the cache was reused. Models and settings are read when the server starts; restart the MCP server after changing files or presets. If the model folder is missing or invalid the server still starts: `initialize` and `tools/list` work, and `models` (and other catalog tools) return the folder path with how to fix it. Add `--root <models folder>` to `args`, for example `["--root", "D:/ComfyUI/models", "mcp"]`, to serve a different folder. `generate` and `upscale` accept `background: true` to return a `job_id` immediately; poll `job_status` for progress (`stage`, `done`, `total`) and the result path, and call `job_cancel` to stop a queued or running job. GPU work runs on one dedicated thread in request order, so read-only tools, `ping`, and `notifications/cancelled` stay responsive while a job runs; requests with `_meta.progressToken` also receive `notifications/progress`.
+To use another model folder, set `"args": ["--root", "D:/ComfyUI/models", "mcp"]`. Reconnect the MCP server after changing models or presets.
 
 ## Memory and Speed
 
