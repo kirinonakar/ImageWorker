@@ -427,12 +427,14 @@ impl Studio {
             .child(self.size_controls(cx))
             .when(self.input.is_some(), |d| {
                 d.child(
-                    button("match", t("입력 크기에 맞추기", "Match input size"), false).on_click(
-                        cx.listener(|s, _, _, cx| {
+                    button("match", self.match_input_label(), false)
+                        .role(Role::Button)
+                        .accessibility_id("match")
+                        .aria_label(self.match_input_label())
+                        .on_click(cx.listener(|s, _, _, cx| {
                             s.match_input_size(cx);
                             cx.notify()
-                        }),
-                    ),
+                        })),
                 )
             })
             .when(model.is_some_and(Model::hires_fix_supported), |c| {

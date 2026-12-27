@@ -17,6 +17,7 @@ pub mod session;
 pub mod sysmon;
 
 pub const ROOT: &str = r"D:\ComfyUI_windows_portable\ComfyUI\models";
+pub const VIDEO_PIXEL_BUDGET: u64 = 512_000_000;
 pub const DEFAULT_NEGATIVE: &str =
     "worst quality, low quality, score_1, score_2, score_3, blurry, jpeg artifacts, extra limbs, mutated";
 static ENGLISH: AtomicBool = AtomicBool::new(false);
@@ -1640,7 +1641,7 @@ impl Settings {
                 matches!(s.format.as_str(), "mp4" | "webp" | "avif")
                     && (1..=60).contains(&s.fps)
                     && (2..=481).contains(&s.frames)
-                    && s.width as u64 * s.height as u64 * s.frames as u64 <= ltx::VIDEO_PIXEL_BUDGET,
+                    && s.width as u64 * s.height as u64 * s.frames as u64 <= VIDEO_PIXEL_BUDGET,
                 "{}",
                 tr!("동영상 설정 범위 오류", "Video settings out of range")
             );

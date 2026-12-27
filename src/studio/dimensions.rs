@@ -24,6 +24,70 @@ pub(super) fn size_from(mp: f32, rw: f32, rh: f32) -> (u32, u32) {
     let w = snap32((area * rw / rh).sqrt());
     (w, snap32(w as f32 * rh / rw))
 }
+
+/// Fit the selected video MP budget to the source aspect without inheriting
+/// its pixel dimensions. Search the output grid to minimize relative errors
+/// in both megapixels and aspect ratio.
+pub(super) fn video_size_from(
+    model: &Model,
+    mp: f32,
+    (iw, ih): (u32, u32),
+    frames: u32,
+) -> (u32, u32) {
+    let spatial = model.family == Family::Ltx25 && model.files.contains_key("ltx_spatial");
+    let align = match model.family {
+        Family::Ltx25 if spatial => 2, // LTX internally pads/crops the x2 pass
+        Family::Wan22 => 16,
+        _ => 32, // H3 (including Pika) and single-pass LTX
+    };
+    // Native video backends round the frame count up to their temporal grid.
+    let (step, start): (u32, u32) = match model.family {
+        Family::MiniMaxH3 => (17, 5),
+        Family::Ltx25 => (8, 1),
+        _ => (4, 1),
+    };
+    let frames = (frames.clamp(2, 481).max(start) - start).next_multiple_of(step) + start;
+    let limit = VIDEO_PIXEL_BUDGET / u64::from(frames);
+    let area =
+        (f64::from(mp) * f64::from(MEGAPIXEL)).clamp(64. * 64., (limit as f64).min(4096. * 4096.));
+    let ratio = (f64::from(iw.max(1)) / f64::from(ih.max(1))).clamp(1. / 64., 64.);
+    // If the requested aspect is too extreme for the supported dimensions,
+    // keep the area and use the closest achievable aspect.
+    let ideal_w = (area * ratio)
+        .sqrt()
+        .clamp((area / 4096.).max(64.), (area / 64.).min(4096.));
+    let ideal_h = area / ideal_w;
+    let mut best = (64, 64);
+    let mut error = f64::INFINITY;
+    for w in (64..=4096u32).step_by(align as usize) {
+        let cw = if spatial {
+            w.next_multiple_of(64).max(128)
+        } else {
+            w
+        };
+        // Respect the padded LTX canvas budget, rather than inadvertently
+        // switching the x2 workflow back to the single pass.
+        let max_h = ((limit / u64::from(cw)).min(4096)) as u32;
+        let max_h = if spatial { max_h / 64 * 64 } else { max_h };
+        let max_h = max_h / align * align;
+        if max_h < if spatial { 128 } else { 64 } {
+            continue;
+        }
+        // At each width the nearest valid heights bracket the ideal height.
+        // Squared log-size errors balance relative MP and aspect errors.
+        let low = ((ideal_h / f64::from(align)).floor() as u32 * align).clamp(64, max_h);
+        let high = (low + align).min(max_h);
+        for h in [low, high] {
+            let score =
+                (f64::from(w) / ideal_w).ln().powi(2) + (f64::from(h) / ideal_h).ln().powi(2);
+            if score < error {
+                error = score;
+                best = (w, h);
+            }
+        }
+    }
+    best
+}
 pub(super) fn gcd(a: u32, b: u32) -> u32 {
     if b == 0 { a } else { gcd(b, a % b) }
 }
@@ -111,11 +175,7 @@ impl Studio {
         let Some(path) = self.input.clone() else {
             return;
         };
-        let size = m.input_size(&path);
-        let aspect = m.auto_aspect();
-        if let Some((w, h)) = size {
-            self.set_size(w, h, cx);
-        } else if aspect {
+        if m.auto_aspect() {
             self.match_input_aspect(&path, cx);
         }
     }
@@ -129,16 +189,40 @@ impl Studio {
         {
             return;
         }
-        let Ok((iw, ih)) = media::dimensions(path) else {
+        self.set_video_input_aspect(path, cx);
+    }
+
+    fn set_video_input_aspect(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
+        let Some(model) = self.cat.models.get(self.current).filter(|m| m.video()) else {
             return;
         };
-        let Ok(s) = self.read(cx) else {
+        let (iw, ih) = match media::dimensions(path) {
+            Ok(size) => size,
+            Err(e) => {
+                self.fail(e);
+                return;
+            }
+        };
+        let Some(mp) = parse_mp(&self.mp.read(cx).text()) else {
             return;
         };
-        let mp = s.width as f32 * s.height as f32 / MEGAPIXEL;
-        let (w, h) = size_from(mp, iw as f32, ih as f32);
-        if (w, h) != (s.width, s.height) {
-            self.set_size(w, h, cx);
+        let frames = self
+            .field_number("frames", cx)
+            .unwrap_or(self.settings.frames as f32) as u32;
+        let (w, h) = video_size_from(model, mp, (iw, ih), frames);
+        let g = gcd(iw, ih).max(1);
+        self.set_aspect((iw / g) as f32, (ih / g) as f32, cx);
+        self.set_dims(w, h, cx);
+        // Keep the selected MP value unchanged, including on repeated clicks.
+        self.open_choice = None;
+        cx.notify();
+    }
+
+    pub(super) fn match_input_label(&self) -> &'static str {
+        if self.is_video() {
+            t("입력 비율에 맞추기", "Match Input Aspect Ratio")
+        } else {
+            t("입력 크기에 맞추기", "Match input size")
         }
     }
     /// 입력 이미지에 맞춰 출력 크기를 조정한다. 모델 전용 크기가 있으면 그 값을 쓴다.
@@ -149,39 +233,19 @@ impl Studio {
         let Some(model) = self.cat.models.get(self.current) else {
             return;
         };
-        let video = model.video();
-        let (w, h) = match model.input_size(&path) {
-            Some(size) => size,
-            None => match media::dimensions(&path) {
-                Ok((w, h)) => {
-                    let mut scale = (4096. / (w.max(h) as f32)).min(1.);
-                    // 동영상은 프레임 수까지 곱한 픽셀 예산(512M) 안으로 줄인다.
-                    let frames = if video {
-                        self.field_number("frames", cx).unwrap_or(1.).max(1.)
-                    } else {
-                        1.
-                    };
-                    let area = (512_000_000. / frames) / (w as f32 * h as f32);
-                    if video {
-                        scale = scale.min(area.sqrt());
-                    }
-                    let (mut mw, mut mh) = (snap32(w as f32 * scale), snap32(h as f32 * scale));
-                    if video {
-                        let frames = frames as u64;
-                        while (mw as u64) * (mh as u64) * frames > 512_000_000 && mw > 64 && mh > 64
-                        {
-                            scale *= 0.95;
-                            mw = snap32(w as f32 * scale);
-                            mh = snap32(h as f32 * scale);
-                        }
-                    }
-                    (mw, mh)
-                }
-                Err(e) => {
-                    self.fail(e.into());
-                    return;
-                }
-            },
+        if model.video() {
+            self.set_video_input_aspect(&path, cx);
+            return;
+        }
+        let (w, h) = match media::dimensions(&path) {
+            Ok((w, h)) => {
+                let scale = (4096. / (w.max(h) as f32)).min(1.);
+                (snap32(w as f32 * scale), snap32(h as f32 * scale))
+            }
+            Err(e) => {
+                self.fail(e.into());
+                return;
+            }
         };
         self.set_size(w, h, cx);
     }

@@ -24,7 +24,7 @@ Editing works on the whole image, a rectangle, or a painted mask. For edit model
 ### Input
 
 - **Open image or video** loads PNG, JPEG, WebP, or AVIF, or drag a file onto the window.
-- **Match Input Size** applies the closest supported resolution to the source image.
+- For image models, **Match Input Size** applies the closest supported resolution to the source image. For video models, **Match Input Aspect Ratio** keeps the selected MP and fits the primary input's aspect ratio, subject to model alignment and video size limits.
 - **Source** and **Result** keep the same zoom level and pan position when you switch. **☑ Frame** hides or shows the selection rectangle.
 - Right-click drag pans the image, and the mouse wheel zooms around the cursor.
 
