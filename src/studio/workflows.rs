@@ -11,12 +11,12 @@ impl Studio {
         settings.validate(model)?;
         Ok(Workflow {
             model: model.id.clone(),
+            landscape: settings.width > settings.height,
             settings,
             prompt: self.prompt.read(cx).text(),
             negative: self.negative.read(cx).text(),
             count: self.count,
             enhance: self.enhance,
-            landscape: self.landscape,
         })
     }
 
@@ -94,7 +94,6 @@ impl Studio {
         self.prompt_undo = None;
         self.count = w.count;
         self.enhance = w.enhance;
-        self.landscape = w.landscape;
         self.deleting_workflow = None;
         if !self.error {
             self.status = tr!("워크플로우 불러옴 · {}", "Workflow loaded · {}", name);
@@ -303,9 +302,12 @@ fn workflow_round_trip() -> Result<()> {
         s.workflow_name
             .update(cx, |f, cx| f.set_text("  풍경  ", cx));
         s.save_workflow(cx)?;
+        assert!(s.cfg.workflows["풍경"].landscape, "save the actual wide setting");
         s.prompt.update(cx, |f, cx| f.clear(cx));
         assert!(s.save_workflow(cx).is_err());
         s.cfg = Config::read()?;
+        // Old versions could persist an independently toggled, stale flag.
+        s.cfg.workflows.get_mut("풍경").unwrap().landscape = false;
         s.load(s.cat.models[0].defaults(), cx);
         s.count = 1;
         s.enhance = false;
@@ -317,6 +319,8 @@ fn workflow_round_trip() -> Result<()> {
             .insert("detail".into(), "detail.safetensors".into());
         s.load_workflow("풍경", cx)?;
         let restored = s.snapshot_workflow(cx)?;
+        assert!(restored.landscape);
+        assert_eq!(s.pixel_size(cx), (1152, 896));
         assert_eq!(restored.settings, s.cfg.workflows["풍경"].settings);
         assert_eq!(restored.settings.steps, 17);
         assert_eq!(restored.settings.loras[0].weight, 0.65);

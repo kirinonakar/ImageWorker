@@ -416,10 +416,10 @@ fn context_key(model: &Model, s: &Settings, adapters: &[(PathBuf, f32, bool)]) -
 }
 
 pub struct Engine {
-    ctx: Option<Owned>,
+    ctx: Option<(Owned, f64)>,
     resident_ltx: bool,
     large_wan_tiles: bool,
-    // Drop before Api (DLL). Never keep the 9B encoder alongside diffusion/upscaling.
+    // Standalone Enhance before the first generation. Drop both contexts before Api.
     text_ctx: Option<((PathBuf, PathBuf, u64), Owned)>,
     key: String,
     api: Api,
@@ -467,7 +467,7 @@ impl Engine {
             None
         };
         let a = &self.api;
-        let ctx = self.ctx.as_ref().unwrap().0;
+        let ctx = self.ctx.as_ref().unwrap().0.0;
         let opts = a.options(unsafe {
             if video {
                 (a.sd_vid_gen_opt_create)()
@@ -838,23 +838,27 @@ impl Engine {
         let input = dir.path().join("input.png");
         let output = dir.path().join("output.png");
         image.save(&input)?;
-        let files = BTreeMap::from([
-            ("diffusion_model_path".to_string(), dit.to_path_buf()),
-            ("vae_path".to_string(), vae.to_path_buf()),
-        ]);
-        let model = Model {
-            id: "kandinsky_imagesr".into(),
-            family: Family::Flux1,
-            files,
-            missing: vec![],
-            preset_lora: None,
-        };
-        let mut settings = model.defaults();
-        settings.vram = vram;
-        self.context(&model, &settings, &[])?;
+        // Both loaders in the script specify their own model paths. Reuse the
+        // worker's native resource manager, including for an inline upscale.
+        if self.shared_dgl(vram).is_none() {
+            let files = BTreeMap::from([
+                ("diffusion_model_path".to_string(), dit.to_path_buf()),
+                ("vae_path".to_string(), vae.to_path_buf()),
+            ]);
+            let model = Model {
+                id: "kandinsky_imagesr".into(),
+                family: Family::Flux1,
+                files,
+                missing: vec![],
+                preset_lora: None,
+            };
+            let mut settings = model.defaults();
+            settings.vram = vram;
+            self.context(&model, &settings, &[])?;
+        }
         let source = CString::new(kandinsky_upscale_script(dit, vae, &input, &output, factor))?;
         let a = &self.api;
-        let dgl = unsafe { (a.sd_ctx_get_dgl_ctx)(self.ctx.as_ref().unwrap().0) };
+        let dgl = self.shared_dgl(vram).unwrap_or(null_mut());
         ensure!(
             !dgl.is_null(),
             "{}",
@@ -967,12 +971,27 @@ impl Engine {
             (a.sd_ctx_set_progress_callback)(ctx, progress, null_mut(), null_mut())
         })?;
         *self.cancel.ctx.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctx as usize);
-        self.ctx = Some(owned);
+        self.ctx = Some((owned, s.vram));
         self.key = key;
         Ok(false)
     }
 
+    // sd_ctx owns this pointer. DGL keys components by loader arguments and
+    // file revision, evicting idle components under memory pressure. Mutating
+    // placement options on a live context would invalidate those resources.
+    fn shared_dgl(&self, vram: f64) -> Option<Ptr> {
+        let (ctx, budget) = self.ctx.as_ref()?;
+        if *budget != vram {
+            return None;
+        }
+        let dgl = unsafe { (self.api.sd_ctx_get_dgl_ctx)(ctx.0) };
+        (!dgl.is_null()).then_some(dgl)
+    }
+
     fn enhance_context(&mut self, j: &TextJob) -> Result<Ptr> {
+        if let Some(dgl) = self.shared_dgl(j.vram) {
+            return Ok(dgl);
+        }
         let key = (j.llm_path.clone(), j.tokenizer.clone(), j.vram.to_bits());
         if let Some((previous, ctx)) = &self.text_ctx && *previous == key {
             return Ok(ctx.0);

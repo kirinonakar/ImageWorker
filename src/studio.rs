@@ -26,7 +26,7 @@ use anyhow::{Context as _, Result, ensure};
 use async_channel::Sender;
 use brush::{BrushState, MASK_PANEL, PREVIEW_MAX};
 use dialogs::app_icon;
-use dimensions::{RATIOS, fmt_num, gcd, mp_text, parse_mp, parse_ratio, size_from, size_status};
+use dimensions::{fmt_num, gcd, mp_text, parse_mp, parse_ratio, size_from, size_status};
 use gpui::{Context, prelude::*, *};
 use imageworker::{tr, *};
 use inputs::Pick;
@@ -165,7 +165,6 @@ pub(super) struct Studio {
     resize_mp: Field,
     ratio: Field,
     aspect: (f32, f32),
-    landscape: bool,
     /// 펼쳐 둔 선택지 항목(비율·샘플러·스케줄러). 한 번에 하나만 연다.
     open_choice: Option<&'static str>,
     mp_synced: String,
@@ -369,7 +368,6 @@ impl Studio {
             error: false,
             stats: sysmon::Status::default(),
             aspect: (1., 1.),
-            landscape: false,
             open_choice: None,
             mp_synced: String::new(),
             ratio_synced: String::new(),

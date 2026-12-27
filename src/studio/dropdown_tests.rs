@@ -1,4 +1,5 @@
 use super::*;
+use crate::studio::dimensions::RATIOS;
 
 #[core::prelude::v1::test]
 fn dropdown_clicks_only_reach_the_visible_control() -> Result<()> {
@@ -91,6 +92,7 @@ fn dropdown_clicks_only_reach_the_visible_control() -> Result<()> {
         .center();
     let open = |app: &mut HeadlessAppContext| handle.update(app, |s, _, _| s.open_choice);
     for field in &fields {
+        let (dw, dh) = handle.update(&mut app, |s, _, cx| s.pixel_size(cx))?;
         click(&mut app, ratio)?;
         assert_eq!(open(&mut app)?, Some("ratio"));
         let mut options = rects(&mut app, &[0x232b36, 0x1d3a57])?;
@@ -116,7 +118,7 @@ fn dropdown_clicks_only_reach_the_visible_control() -> Result<()> {
         handle.update(&mut app, |s, _, _| {
             let (_, w, h) = RATIOS
                 .into_iter()
-                .filter(|&(_, w, h)| if s.landscape { w >= h } else { h >= w })
+                .filter(|&(_, w, h)| !(dw > dh && w < h || dw < dh && w > h))
                 .nth(index)
                 .unwrap();
             assert_eq!(

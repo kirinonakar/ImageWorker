@@ -186,6 +186,20 @@ impl Studio {
         self.set_size(w, h, cx);
     }
 
+    /// Read the same pixel dimensions that will be submitted for generation.
+    pub(super) fn pixel_size(&self, cx: &App) -> (u32, u32) {
+        let dim = |k: &str, fallback| {
+            self.fields
+                .get(k)
+                .and_then(|f| f.read(cx).text().trim().parse::<u32>().ok())
+                .unwrap_or(fallback)
+        };
+        (
+            dim("width", self.settings.width),
+            dim("height", self.settings.height),
+        )
+    }
+
     fn set_dims(&mut self, w: u32, h: u32, cx: &mut Context<Self>) {
         for (k, v) in [("width", w), ("height", h)] {
             let updated = self
@@ -200,30 +214,34 @@ impl Studio {
     pub(super) fn sync_size(&mut self, mp: f32, cx: &mut Context<Self>) {
         let (w, h) = size_from(mp, self.aspect.0, self.aspect.1);
         self.set_dims(w, h, cx);
-        self.remember_size(mp);
+        self.remember_size(mp, w, h);
     }
-    fn set_size(&mut self, w: u32, h: u32, cx: &mut Context<Self>) {
-        let g = gcd(w, h).max(1);
-        let (rw, rh) = ((w / g) as f32, (h / g) as f32);
+    pub(super) fn set_aspect(&mut self, rw: f32, rh: f32, cx: &mut Context<Self>) {
         let preset = RATIOS
             .iter()
             .find(|(_, pw, ph)| (*pw as f32 / *ph as f32 - rw / rh).abs() < 0.005);
-        self.aspect = preset.map_or((rw, rh), |(_, pw, ph)| (*pw as f32, *ph as f32));
+        // A close preset can label the control, but must not change a custom
+        // ratio on restore or when transposing it (notably near 1:1).
+        self.aspect = (rw, rh);
         let custom = if preset.is_some() {
             String::new()
         } else {
-            format!("{}:{}", rw as u32, rh as u32)
+            format!("{}:{}", fmt_num(rw), fmt_num(rh))
         };
         self.ratio_synced = custom.clone();
         self.ratio.update(cx, |f, cx| f.set_text(custom, cx));
+    }
+    fn set_size(&mut self, w: u32, h: u32, cx: &mut Context<Self>) {
+        let g = gcd(w, h).max(1);
+        self.set_aspect((w / g) as f32, (h / g) as f32, cx);
         let text = mp_text(w, h);
         self.mp_synced = text.clone();
         self.mp.update(cx, |f, cx| f.set_text(text, cx));
         self.set_dims(w, h, cx);
         let mp = self.mp_synced.parse().unwrap_or(1.);
-        self.remember_size(mp);
+        self.remember_size(mp, w, h);
     }
-    fn remember_size(&mut self, mp: f32) {
+    fn remember_size(&mut self, mp: f32, w: u32, h: u32) {
         if self
             .cat
             .models
@@ -235,7 +253,7 @@ impl Studio {
         let size = SizeChoice {
             mp,
             ratio: [self.aspect.0, self.aspect.1],
-            landscape: self.landscape,
+            landscape: w > h,
         };
         if self.cfg.size == Some(size) {
             return;
@@ -253,18 +271,7 @@ impl Studio {
         if !(mp.is_finite() && mp > 0. && rw.is_finite() && rh.is_finite() && rw > 0. && rh > 0.) {
             return;
         }
-        self.landscape = saved.landscape;
-        let preset = RATIOS
-            .iter()
-            .find(|(_, w, h)| (*w as f32 / *h as f32 - rw / rh).abs() < 0.005);
-        self.aspect = preset.map_or((rw, rh), |(_, w, h)| (*w as f32, *h as f32));
-        let custom = if preset.is_some() {
-            String::new()
-        } else {
-            format!("{}:{}", fmt_num(rw), fmt_num(rh))
-        };
-        self.ratio_synced = custom.clone();
-        self.ratio.update(cx, |f, cx| f.set_text(custom, cx));
+        self.set_aspect(rw, rh, cx);
         let text = fmt_num(mp);
         self.mp_synced = text.clone();
         self.mp.update(cx, |f, cx| f.set_text(text, cx));
@@ -272,15 +279,26 @@ impl Studio {
         self.set_dims(w, h, cx);
     }
 
+    fn toggle_orientation(&mut self, ratio_was_open: bool, cx: &mut Context<Self>) {
+        let (w, h) = self.pixel_size(cx);
+        if w == h {
+            // A square has no long axis to swap. Offer both orientations without
+            // inventing a new aspect ratio or checking an unchanged square.
+            self.open_choice = (!ratio_was_open).then_some("ratio");
+        } else {
+            self.set_aspect(self.aspect.1, self.aspect.0, cx);
+            self.set_dims(h, w, cx); // avoid re-rounding the two axes
+            let mp = self.mp.read(cx).text().trim().parse::<f32>().unwrap_or(1.);
+            self.remember_size(mp.max(0.05), h, w);
+        }
+        cx.notify();
+    }
+
     pub(super) fn size_controls(&self, cx: &mut Context<Self>) -> Div {
         let mp = self.mp.read(cx).text().trim().parse::<f32>().unwrap_or(1.);
-        let dim = |k: &str| {
-            self.fields
-                .get(k)
-                .and_then(|f| f.read(cx).text().trim().parse::<u32>().ok())
-                .unwrap_or(1024)
-        };
-        let (w, h) = (dim("width"), dim("height"));
+        let (w, h) = self.pixel_size(cx);
+        let landscape = w > h;
+        let open = self.open_choice == Some("ratio");
         let current = ratio_name(self.aspect.0, self.aspect.1);
         let mut block = column().gap(px(6.)).child(
             row()
@@ -296,34 +314,20 @@ impl Studio {
                 .child(
                     button(
                         "landscape",
-                        if self.landscape {
+                        if landscape {
                             t("☑ 가로", "☑ Landscape")
                         } else {
                             t("☐ 가로", "☐ Landscape")
                         },
-                        self.landscape,
+                        landscape,
                     )
-                    .on_click(cx.listener(|s, _, _, cx| {
-                        s.landscape ^= true;
-                        // 현재 비율을 뒤집는다(4:3 → 3:4).
-                        s.aspect = (s.aspect.1, s.aspect.0);
-                        let preset = RATIOS.iter().any(|(_, w, h)| {
-                            (*w as f32 / *h as f32 - s.aspect.0 / s.aspect.1).abs() < 0.005
-                        });
-                        let custom = if preset {
-                            String::new()
-                        } else {
-                            format!("{}:{}", fmt_num(s.aspect.0), fmt_num(s.aspect.1))
-                        };
-                        s.ratio_synced = custom.clone();
-                        s.ratio.update(cx, |f, cx| f.set_text(custom, cx));
-                        let mp = s.mp.read(cx).text().trim().parse::<f32>().unwrap_or(1.);
-                        s.sync_size(mp.max(0.05), cx);
-                        cx.notify()
-                    })),
+                    .role(Role::CheckBox)
+                    .accessibility_id("landscape")
+                    .aria_label(t("가로", "Landscape"))
+                    .aria_toggled(landscape.into())
+                    .on_click(cx.listener(move |s, _, _, cx| s.toggle_orientation(open, cx))),
                 ),
         );
-        let open = self.open_choice == Some("ratio");
         let mut anchor = div().relative().child(
             row()
                 .id("ratio")
@@ -365,8 +369,8 @@ impl Studio {
             // 가로 모드는 7개(312px)가 다 보이도록 여유를 둔다.
             let mut list = Self::choice_popup("ratio", "ratios", 320., cx).top(relative(1.));
             for (i, (name, rw, rh)) in RATIOS.into_iter().enumerate() {
-                // Square ratios stay visible in both modes.
-                if self.landscape && rw < rh || !self.landscape && rw > rh {
+                // A square has no orientation: offer every preset from 1:1.
+                if (w > h && rw < rh) || (w < h && rw > rh) {
                     continue;
                 }
                 let (pw, ph) = size_from(mp, rw as f32, rh as f32);

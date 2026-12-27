@@ -373,7 +373,7 @@ pub struct Upscale {
 pub struct SizeChoice {
     pub mp: f32,
     pub ratio: [f32; 2],
-    /// 가로 비율 목록을 보여 줄지 여부.
+    /// Written for older readers; the GUI derives orientation from pixel dimensions.
     #[serde(default)]
     pub landscape: bool,
 }
@@ -385,6 +385,8 @@ pub struct Workflow {
     pub negative: String,
     pub count: u32,
     pub enhance: bool,
+    /// Backward-compatible projection of settings.width > settings.height, not an override.
+    #[serde(default)]
     pub landscape: bool,
 }
 #[derive(Clone, Serialize, Deserialize, Debug)]

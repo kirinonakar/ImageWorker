@@ -142,18 +142,7 @@ impl Studio {
             self.fields.insert(format!("l{i}"), field(l.weight, cx));
         }
         let g = gcd(s.width, s.height).max(1);
-        let (rw, rh) = ((s.width / g) as f32, (s.height / g) as f32);
-        let preset = RATIOS
-            .iter()
-            .find(|(_, w, h)| (*w as f32 / *h as f32 - rw / rh).abs() < 0.005);
-        self.aspect = preset.map_or((rw, rh), |(_, w, h)| (*w as f32, *h as f32));
-        let custom = if preset.is_some() {
-            String::new()
-        } else {
-            format!("{}:{}", rw as u32, rh as u32)
-        };
-        self.ratio_synced = custom.clone();
-        self.ratio.update(cx, |f, cx| f.set_text(custom, cx));
+        self.set_aspect((s.width / g) as f32, (s.height / g) as f32, cx);
         let text = mp_text(s.width, s.height);
         self.mp_synced = text.clone();
         self.mp.update(cx, |f, cx| f.set_text(text, cx));

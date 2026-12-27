@@ -6,6 +6,8 @@ mod orientation_fixture;
 
 #[path = "studio/dropdown_tests.rs"]
 mod dropdown_tests;
+#[path = "studio/dimension_tests.rs"]
+mod dimension_tests;
 
 #[path = "studio/status_tests.rs"]
 mod status_tests;
