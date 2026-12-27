@@ -422,3 +422,6 @@ fn layout() -> Result<()> {
     assert_eq!(result[(256, 256)].0, [240; 3]);
     Ok(())
 }
+
+#[path = "studio/prompt_tests.rs"]
+mod prompt_tests;

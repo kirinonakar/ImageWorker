@@ -340,7 +340,7 @@ impl Studio {
             }
             _ => unreachable!(),
         };
-        updated.save()?;
+        self.pending_save.save(&updated)?;
         self.cfg = updated;
         if matches!(kind, Pick::Cuda) {
             let _ = self.commands.send(Command::Cuda(path));
@@ -411,6 +411,32 @@ fn paths_preserve_settings_after_scan_failure() -> Result<()> {
         assert_eq!(json!(Config::read()?), json!(expected));
         Ok(())
     })??;
+
+    // Only the final edit should reach disk, and an immediate save wins over the timer.
+    for mp in ["3.25", "4.5"] {
+        handle.update(&mut app, |s, _, cx| {
+            s.resize_mp.update(cx, |field, cx| field.set_text(mp, cx));
+        })?;
+        app.run_until_parked();
+        app.advance_clock(Duration::from_millis(250));
+        app.run_until_parked();
+        assert_eq!(Config::read()?.resize_mp, None);
+    }
+    app.advance_clock(Duration::from_millis(160));
+    app.run_until_parked();
+    assert_eq!(Config::read()?.resize_mp, Some(4.5));
+    handle.update(&mut app, |s, _, cx| -> Result<()> {
+        s.remember_prompt("sky", cx);
+        s.remember_prompt("sea", cx);
+        s.remember_prompt("sky", cx);
+        s.save_path(Pick::Output, home().join("changed"))?;
+        assert_eq!(Config::read()?.prompt_history, ["sky", "sea"]);
+        s.remember_prompt("last", cx);
+        Ok(())
+    })??;
+    app.update_window(handle.into(), |_, w, _| w.remove_window())?;
+    app.run_until_parked();
+    assert_eq!(Config::read()?.prompt_history[0], "last");
 
     let file = home().join("settings.json");
     std::fs::write(&file, "{")?;

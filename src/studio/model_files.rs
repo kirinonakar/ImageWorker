@@ -133,7 +133,7 @@ impl Studio {
         let selected = editor.selected.clone();
         let edits = &editor.edits;
         let (cfg, cat) = self.cfg.edit_files(&self.cat, edits)?;
-        cfg.save()?;
+        self.pending_save.save(&cfg)?;
         let current = self.cat.models.get(self.current).map(|m| &m.id);
         let index = cat.models.iter().position(|m| Some(&m.id) == current);
         if let Some(id) = current

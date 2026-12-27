@@ -13,6 +13,8 @@ mod jobs;
 mod layout;
 mod model_files;
 mod playback;
+mod prompts;
+mod persistence;
 mod preview;
 mod progress;
 mod settings;
@@ -75,6 +77,8 @@ enum Page {
 pub(super) struct Studio {
     cfg: Config,
     cfg_ready: bool,
+    pending_save: persistence::PendingSave,
+    prompt_list: Option<prompts::List>,
     scan_seq: u64,
     source_seq: u64,
     avif_size: Option<(u32, u32)>,
@@ -235,6 +239,11 @@ impl Studio {
         let search = field("", cx);
         cx.observe(&search, |_, _, cx| cx.notify()).detach();
         let mp = field("1", cx);
+        cx.on_release(|s, _| s.flush_settings()).detach();
+        cx.on_app_quit(|s, _| {
+            s.flush_settings();
+            async {}
+        }).detach();
         let saved_mp = cfg.resize_mp.filter(|v| v.is_finite() && *v > 0.);
         let resize_mp = field(fmt_num(saved_mp.unwrap_or(2.)), cx);
         cx.observe(&resize_mp, |s, ev, cx| {
@@ -247,12 +256,8 @@ impl Studio {
             if s.cfg.resize_mp.is_some_and(|v| (v - mp).abs() < 0.005) {
                 return;
             }
-            let mut updated = s.cfg.clone();
-            updated.resize_mp = Some(mp);
-            match updated.save() {
-                Ok(()) => s.cfg = updated,
-                Err(e) => s.fail(e),
-            }
+            s.cfg.resize_mp = Some(mp);
+            s.schedule_save(cx);
         })
         .detach();
         let ratio = field("", cx);
@@ -303,6 +308,8 @@ impl Studio {
             duration,
             cfg,
             cfg_ready: read_error.is_none(),
+            pending_save: Default::default(),
+            prompt_list: None,
             scan_seq: 0,
             source_seq: 0,
             avif_size: None,

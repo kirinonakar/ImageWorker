@@ -88,6 +88,7 @@ impl Studio {
         self.cancel.store(false, Ordering::Relaxed);
         let id = self.enhance_seq.wrapping_add(1);
         self.commands.send(Command::Enhance(id, job))?;
+        self.remember_prompt(&prompt, cx);
         self.enhance_seq = id;
         self.enhancing = Some(Enhancing {
             id,
@@ -189,6 +190,9 @@ impl Studio {
                     .is_some_and(|j| j.prompt.trim() == e.original.trim())
             })
             .map(|e| e.id);
+        if let Some(job) = jobs.first() {
+            self.remember_prompt(&job.prompt, cx);
+        }
         self.queue.extend(
             jobs.into_iter()
                 .map(|job| Queued::Render { job, after_enhance }),
@@ -260,6 +264,9 @@ impl Studio {
             }
             true
         });
+        if let Some(text) = &expanded {
+            self.remember_prompt(text, cx);
+        }
         let next = match expanded {
             Some(text) if !run.first.is_empty() => {
                 for job in &mut run.first {
@@ -307,7 +314,9 @@ impl Studio {
     }
     pub(super) fn start(&mut self, cx: &mut Context<Self>) -> Result<()> {
         let jobs = self.jobs(cx)?;
-        self.dispatch(jobs)
+        self.dispatch(jobs)?;
+        self.remember_prompt(&self.prompt.read(cx).text(), cx);
+        Ok(())
     }
     /// 편집 모드 툴바에서 선택한 이미지를 업스케일한다. 작업 중이면 예약한다.
     pub(super) fn upscale(&mut self, cx: &mut Context<Self>) -> Result<()> {

@@ -46,6 +46,10 @@ pub struct Config {
     pub last: String,
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub favorites: std::collections::BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prompt_history: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub favorite_prompts: Vec<String>,
     /// Last upscale model chosen in the editor toolbar.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub upscale: String,
@@ -73,6 +77,8 @@ impl Default for Config {
             model_files: BTreeMap::new(),
             last: String::new(),
             favorites: Default::default(),
+            prompt_history: Vec::new(),
+            favorite_prompts: Vec::new(),
             upscale: String::new(),
             lang: None,
             cuda: PathBuf::new(),

@@ -71,8 +71,8 @@ impl Studio {
         if keep_size {
             self.apply_saved_size(cx);
         }
-        if changed && let Err(e) = self.cfg.save() {
-            self.fail(e)
+        if changed {
+            self.schedule_save(cx);
         }
     }
     pub(super) fn prefetch_selected(&self) {
@@ -115,7 +115,7 @@ impl Studio {
         }
         let mut updated = self.cfg.clone();
         updated.upscale = id;
-        match updated.save() {
+        match self.pending_save.save(&updated) {
             Ok(()) => self.cfg = updated,
             Err(e) => self.fail(e),
         }

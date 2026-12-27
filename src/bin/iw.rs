@@ -342,7 +342,7 @@ fn main() -> Result<()> {
             let reader = shared.clone();
             thread::spawn(move || input(mcp, reader, tx));
             if mcp {
-                let (gpu_tx, gpu_rx) = mpsc::channel::<GpuJob>();
+                let (gpu_tx, gpu_rx) = mpsc::sync_channel::<()>(1);
                 let worker = shared.clone();
                 let gpu_thread = thread::spawn(move || gpu(session, gpu_rx, worker));
                 for line in rx {
@@ -404,12 +404,42 @@ struct Cancels {
     active: HashMap<String, Arc<AtomicBool>>,
     pending: Vec<String>,
 }
+const MAX_QUEUED: usize = 32;
+const MAX_FINISHED: usize = 128;
+
 #[derive(Default)]
 struct Jobs {
     entries: HashMap<String, JobEntry>,
-    order: VecDeque<String>,
+    queue: VecDeque<GpuJob>,
+    finished: VecDeque<String>,
     next: u64,
 }
+impl Jobs {
+    fn remember_finished(&mut self, id: &str) {
+        self.finished.push_back(id.to_owned());
+        if self.finished.len() > MAX_FINISHED {
+            let oldest = self.finished.pop_front().unwrap();
+            self.entries.remove(&oldest);
+        }
+    }
+
+    fn start_next(&mut self) -> Option<GpuJob> {
+        let job = self.queue.pop_front()?;
+        self.entries.get_mut(&job.id).unwrap().status = "running";
+        Some(job)
+    }
+
+    fn remove_queued(&mut self, index: usize) -> Option<Value> {
+        let job = self.queue.remove(index).unwrap();
+        let entry = self.entries.get_mut(&job.id).unwrap();
+        entry.cancel.store(true, Ordering::SeqCst);
+        entry.status = "cancelled";
+        entry.error = Some("Cancelled".into());
+        self.remember_finished(&job.id);
+        job.request
+    }
+}
+
 struct JobEntry {
     status: &'static str,
     stage: String,
@@ -470,6 +500,14 @@ impl Shared {
         let mut cancels = self.cancels.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(cancel) = cancels.active.get(&key) {
             cancel.store(true, Ordering::SeqCst);
+            let flag = cancel.clone();
+            drop(cancels);
+            let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(i) = jobs.queue.iter().position(|j| Arc::ptr_eq(&j.cancel, &flag)) {
+                jobs.remove_queued(i);
+                drop(jobs);
+                self.unregister(id);
+            }
         } else {
             if cancels.pending.len() >= 64 {
                 cancels.pending.remove(0);
@@ -481,7 +519,7 @@ impl Shared {
     /// a synchronous task replies from the GPU thread when it finishes.
     fn submit(
         &self,
-        gpu: &mpsc::Sender<GpuJob>,
+        gpu: &mpsc::SyncSender<()>,
         mut task: Task,
         request: &Value,
         background: bool,
@@ -495,6 +533,18 @@ impl Shared {
         };
         let id = {
             let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            if cancel.load(Ordering::SeqCst) {
+                drop(jobs);
+                self.unregister(request);
+                return Ok(None);
+            }
+            ensure!(jobs.queue.len() < MAX_QUEUED,
+                "GPU queue full ({MAX_QUEUED} waiting). Retry after a job starts or is cancelled.");
+            // The channel only wakes the worker. A pending wake also covers this
+            // job because the worker drains the queue under the same mutex.
+            if let Err(mpsc::TrySendError::Disconnected(())) = gpu.try_send(()) {
+                bail!("GPU worker thread stopped");
+            }
             // 자동 파일명이 같은 초에 겹치지 않도록 대기·실행 중인 작업 경로를 피한다.
             let taken: Vec<PathBuf> = jobs
                 .entries
@@ -515,7 +565,6 @@ impl Shared {
             };
             jobs.next += 1;
             let id = format!("job{}", jobs.next);
-            jobs.order.push_back(id.clone());
             jobs.entries.insert(
                 id.clone(),
                 JobEntry {
@@ -530,42 +579,15 @@ impl Shared {
                     background,
                 },
             );
-            while jobs.order.len() > 128 {
-                let Some(old) = jobs.order.front().cloned() else {
-                    break;
-                };
-                let finished = jobs
-                    .entries
-                    .get(&old)
-                    .is_some_and(|e| e.status != "queued" && e.status != "running");
-                if !finished {
-                    break;
-                }
-                jobs.order.pop_front();
-                jobs.entries.remove(&old);
-            }
+            jobs.queue.push_back(GpuJob {
+                id: id.clone(),
+                request: reply,
+                token,
+                cancel: job_cancel,
+                task,
+            });
             id
         };
-        let job = GpuJob {
-            id: id.clone(),
-            request: reply,
-            token,
-            cancel: job_cancel,
-            task,
-        };
-        if gpu.send(job).is_err() {
-            if let Some(entry) = self
-                .jobs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .entries
-                .get_mut(&id)
-            {
-                entry.status = "error";
-                entry.error = Some("GPU worker thread stopped".into());
-            }
-            bail!("GPU worker thread stopped");
-        }
         Ok(background.then(|| json!({"job_id": id, "status": "queued"})))
     }
     fn status(&self, id: &str) -> Result<Value> {
@@ -582,6 +604,11 @@ impl Shared {
             "total": entry.total,
             "cancel_requested": entry.cancel.load(Ordering::SeqCst),
         });
+        value["queue_length"] = json!(jobs.queue.len());
+        value["queue_limit"] = json!(MAX_QUEUED);
+        if let Some(i) = jobs.queue.iter().position(|job| job.id == id) {
+            value["queue_position"] = json!(i + 1);
+        }
         if let Some(result) = &entry.result {
             if let Some(path) = result.get("path") {
                 value["path"] = path.clone();
@@ -598,34 +625,35 @@ impl Shared {
     }
     fn cancel_job(&self, id: &str) -> Result<Value> {
         let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = jobs
-            .entries
-            .get_mut(id)
-            .context(format!("Job not found {id}"))?;
-        if entry.status == "queued" || entry.status == "running" {
+        let entry = jobs.entries.get(id).context(format!("Job not found {id}"))?;
+        if entry.status == "running" {
             entry.cancel.store(true, Ordering::SeqCst);
-            if entry.status == "queued" {
-                entry.status = "cancelled";
-                entry.error = Some("Cancelled".into());
-            }
         }
-        Ok(json!({
+        let request = jobs.queue.iter().position(|j| j.id == id)
+            .and_then(|i| jobs.remove_queued(i));
+        let entry = &jobs.entries[id];
+        let reply = json!({
             "job_id": id,
             "status": entry.status,
             "cancel_requested": entry.cancel.load(Ordering::SeqCst),
-        }))
+        });
+        drop(jobs);
+        if let Some(request) = request {
+            self.unregister(&request);
+        }
+        Ok(reply)
     }
     /// Cancels queued and running background jobs when the client disconnects.
     fn cancel_background(&self) {
         let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        for entry in jobs.entries.values_mut() {
-            if !entry.background || (entry.status != "queued" && entry.status != "running") {
-                continue;
+        for entry in jobs.entries.values() {
+            if entry.background && entry.status == "running" {
+                entry.cancel.store(true, Ordering::SeqCst);
             }
-            entry.cancel.store(true, Ordering::SeqCst);
-            if entry.status == "queued" {
-                entry.status = "cancelled";
-                entry.error = Some("Cancelled".into());
+        }
+        for i in (0..jobs.queue.len()).rev() {
+            if jobs.queue[i].request.is_none() {
+                jobs.remove_queued(i);
             }
         }
     }
@@ -675,15 +703,6 @@ impl Shared {
             self.complete(&job, Err(anyhow::anyhow!("Cancelled")));
             return;
         }
-        if let Some(entry) = self
-            .jobs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entries
-            .get_mut(&job.id)
-        {
-            entry.status = "running";
-        }
         let result = match &job.task {
             Task::Generate(task) => {
                 session.run(
@@ -713,19 +732,16 @@ impl Shared {
             Err(_) if cancelled => "cancelled",
             Err(_) => "error",
         };
-        if let Some(entry) = self
-            .jobs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entries
-            .get_mut(&job.id)
-        {
+        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = jobs.entries.get_mut(&job.id) {
             entry.status = status;
             match &result {
                 Ok(value) => entry.result = Some(value.clone()),
                 Err(e) => entry.error = Some(format!("{e:#}")),
             }
+            jobs.remember_finished(&job.id);
         }
+        drop(jobs);
         if let Some(request) = &job.request {
             self.unregister(request);
             if status != "cancelled" {
@@ -735,9 +751,13 @@ impl Shared {
     }
 }
 /// Dedicated GPU thread: owns the worker session and runs queued tasks in order.
-fn gpu(mut session: Session, rx: mpsc::Receiver<GpuJob>, shared: Arc<Shared>) {
-    while let Ok(job) = rx.recv() {
-        shared.execute(&mut session, job);
+fn gpu(mut session: Session, rx: mpsc::Receiver<()>, shared: Arc<Shared>) {
+    while rx.recv().is_ok() {
+        loop {
+            let job = shared.jobs.lock().unwrap_or_else(|e| e.into_inner()).start_next();
+            let Some(job) = job else { break };
+            shared.execute(&mut session, job);
+        }
     }
 }
 /// Reads stdin on its own thread so `ping` and cancellation stay responsive
@@ -818,7 +838,7 @@ fn tools() -> Value {
         {"name":"loras","description":"List names for settings.loras.","inputSchema":empty},
         {"name":"upscalers","description":"List IDs for upscale or settings.upscale.","inputSchema":empty},
         {"name":"release_memory","description":"Unload this session's GPU worker.","inputSchema":empty},
-        {"name":"job_status","description":"Poll queued/running until done (result.path), error or cancelled.","inputSchema":{
+        {"name":"job_status","description":"Poll until done (result.path), error or cancelled. queue_position starts at 1 for waiting jobs. queue_length excludes the running job. queue_limit is the waiting capacity.","inputSchema":{
             "type":"object","required":["job_id"],"additionalProperties":false,"properties":{"job_id":{"type":"string"}}
         }},
         {"name":"job_cancel","description":"Cancel a queued or running job.","inputSchema":{
@@ -857,7 +877,7 @@ fn rpc(
     cat: &Result<Catalog, String>,
     cfg: &Config,
     shared: &Arc<Shared>,
-    gpu: &mpsc::Sender<GpuJob>,
+    gpu: &mpsc::SyncSender<()>,
     cancel: &Arc<AtomicBool>,
 ) -> Option<Value> {
     let id = req.get("id")?;
@@ -1023,4 +1043,50 @@ fn upscale_job(
     };
     job.validate()?;
     Ok(job)
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+
+    #[test]
+    fn waiting_limit_cancellation_and_retention_are_independent() -> Result<()> {
+        let shared = Shared::new();
+        let (tx, _rx) = mpsc::sync_channel(1);
+        let submit = || -> Result<String> {
+            let reply = shared.submit(&tx, Task::Release, &json!(1), true, None,
+                &Arc::new(AtomicBool::new(false)))?.unwrap();
+            Ok(reply["job_id"].as_str().unwrap().to_owned())
+        };
+        let first = submit()?;
+        let running = shared.jobs.lock().unwrap().start_next().unwrap();
+        let mut ids = Vec::new();
+        for _ in 0..MAX_QUEUED {
+            ids.push(submit()?);
+        }
+        assert!(submit().unwrap_err().to_string().contains("queue full"));
+        assert_eq!(shared.status(&ids[1])?["queue_position"], 2);
+        shared.cancel_job(&ids[0])?;
+        assert_eq!(shared.status(&ids[1])?["queue_position"], 1);
+        for _ in 0..MAX_FINISHED {
+            let id = submit()?;
+            shared.cancel_job(&id)?;
+        }
+        assert!(shared.status(&ids[0]).is_err());
+        assert_eq!(shared.status(&first)?["status"], "running");
+        assert_eq!(shared.status(&ids[1])?["queue_length"], MAX_QUEUED - 1);
+        let request = json!(42);
+        let flag = shared.register(&request);
+        shared.submit(&tx, Task::Release, &request, false, None, &flag)?;
+        shared.cancel(&request);
+        assert!(shared.cancels.lock().unwrap().active.is_empty());
+        submit()?;
+        shared.complete(&running, Ok(json!({})));
+        assert_eq!(shared.status(&first)?["status"], "done");
+        shared.cancel_background();
+        let jobs = shared.jobs.lock().unwrap();
+        assert!(jobs.queue.is_empty());
+        assert_eq!(jobs.entries.len(), MAX_FINISHED);
+        Ok(())
+    }
 }

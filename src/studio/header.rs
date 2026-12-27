@@ -138,7 +138,7 @@ impl Studio {
                             s.cfg.lang = Some(if en { "en" } else { "ko" }.into());
                             apply_language(s.cfg.lang.as_deref());
                             if s.cfg_ready
-                                && let Err(e) = s.cfg.save()
+                                && let Err(e) = s.pending_save.save(&s.cfg)
                             {
                                 s.fail(e)
                             }

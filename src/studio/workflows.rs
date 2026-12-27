@@ -37,7 +37,7 @@ impl Studio {
         let workflow = self.snapshot_workflow(cx)?;
         let mut cfg = self.cfg.clone();
         cfg.workflows.insert(name.to_owned(), workflow);
-        cfg.save()?;
+        self.pending_save.save(&cfg)?;
         self.cfg = cfg;
         self.page = Page::Controls;
         self.error = false;
@@ -82,7 +82,7 @@ impl Studio {
         if self.cfg.last != w.model {
             let mut cfg = self.cfg.clone();
             cfg.last = w.model;
-            cfg.save()?;
+            self.pending_save.save(&cfg)?;
             self.cfg = cfg;
         }
         self.activate_model(i);
@@ -104,7 +104,7 @@ impl Studio {
     fn delete_workflow(&mut self, name: &str) -> Result<()> {
         let mut cfg = self.cfg.clone();
         cfg.workflows.remove(name);
-        cfg.save()?;
+        self.pending_save.save(&cfg)?;
         self.cfg = cfg;
         self.deleting_workflow = None;
         self.error = false;

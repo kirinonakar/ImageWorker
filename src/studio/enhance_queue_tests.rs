@@ -33,6 +33,7 @@ impl Gui {
                     cx,
                 );
                 s.events.close();
+                s.cfg_ready = false; // Never persist synthetic prompts to the app folder.
                 s.commands = tx;
                 s.cat = Catalog::scan(dir.path()).unwrap();
                 let m = Model {

@@ -281,7 +281,7 @@ impl Studio {
     pub(super) fn sync_size(&mut self, mp: f32, cx: &mut Context<Self>) {
         let (w, h) = size_from(mp, self.aspect.0, self.aspect.1);
         self.set_dims(w, h, cx);
-        self.remember_size(mp, w, h);
+        self.remember_size(mp, w, h, cx);
     }
     pub(super) fn set_aspect(&mut self, rw: f32, rh: f32, cx: &mut Context<Self>) {
         let preset = RATIOS
@@ -306,9 +306,9 @@ impl Studio {
         self.mp.update(cx, |f, cx| f.set_text(text, cx));
         self.set_dims(w, h, cx);
         let mp = self.mp_synced.parse().unwrap_or(1.);
-        self.remember_size(mp, w, h);
+        self.remember_size(mp, w, h, cx);
     }
-    fn remember_size(&mut self, mp: f32, w: u32, h: u32) {
+    fn remember_size(&mut self, mp: f32, w: u32, h: u32, cx: &mut Context<Self>) {
         if self
             .cat
             .models
@@ -326,9 +326,7 @@ impl Studio {
             return;
         }
         self.cfg.size = Some(size);
-        if let Err(e) = self.cfg.save() {
-            self.fail(e)
-        }
+        self.schedule_save(cx);
     }
     pub(super) fn apply_saved_size(&mut self, cx: &mut Context<Self>) {
         let Some(saved) = self.cfg.size else {
@@ -356,7 +354,7 @@ impl Studio {
             self.set_aspect(self.aspect.1, self.aspect.0, cx);
             self.set_dims(h, w, cx); // avoid re-rounding the two axes
             let mp = self.mp.read(cx).text().trim().parse::<f32>().unwrap_or(1.);
-            self.remember_size(mp.max(0.05), h, w);
+            self.remember_size(mp.max(0.05), h, w, cx);
         }
         cx.notify();
     }

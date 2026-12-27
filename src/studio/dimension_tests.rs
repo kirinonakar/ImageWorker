@@ -121,7 +121,7 @@ fn checkbox(
         (point(px(center.x.0 / scale), px(center.y.0 / scale)), on)
     })
 }
-fn click(
+pub(super) fn click(
     app: &mut HeadlessAppContext,
     handle: WindowHandle<Studio>,
     position: Point<Pixels>,
@@ -423,6 +423,9 @@ fn landscape_follows_output_pixels() -> Result<()> {
         cx.notify()
     })?;
     check(&mut app, (320, 512))?;
+    app.run_until_parked();
+    app.advance_clock(Duration::from_millis(410));
+    app.run_until_parked();
     assert!(!Config::read()?.size.unwrap().landscape);
     // A video model's preset bypasses the shared portrait size. Its exact
     // settings may be multiples of 16, not 32 as in the MP picker.

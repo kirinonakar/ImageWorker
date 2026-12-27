@@ -125,7 +125,8 @@ impl Studio {
             )))
     }
 
-    pub(super) fn footer(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn footer(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let compact = f32::from(window.viewport_size().width) < 1200.;
         let video = self.is_video();
         let editing = !video && self.input.is_some();
         column()
@@ -138,10 +139,22 @@ impl Studio {
                     .justify_between()
                     .child(
                         row()
-                            .child(label(t(
-                                "프롬프트   ·   Ctrl + Enter",
-                                "Prompt   ·   Ctrl + Enter",
-                            )))
+                            .child(label(if compact { t("프롬프트", "Prompt") } else {
+                                t("프롬프트   ·   Ctrl + Enter", "Prompt   ·   Ctrl + Enter")
+                            }))
+                            .child(icon_button("prompt-copy", "\u{E8C8}", t("프롬프트 복사", "Copy prompt"))
+                                .w(px(26.)).h(px(24.)).text_size(px(14.))
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    let text = s.prompt.read(cx).text();
+                                    if !text.is_empty() {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                    }
+                                })))
+                            .child(icon_button("prompt-clear", "\u{E894}", t("프롬프트 지우기", "Clear prompt"))
+                                .w(px(26.)).h(px(24.)).text_size(px(14.))
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    s.set_prompt(String::new(), cx);
+                                })))
                             .child(
                                 button(
                                     "enhance",
@@ -198,7 +211,7 @@ impl Studio {
                                 }))
                         }),
                     ))
-                    .child(
+                    .when(!compact, |r| r.child(
                         label(if video {
                             t("동영상", "Video")
                         } else if self.input.is_some() {
@@ -211,7 +224,7 @@ impl Studio {
                         } else {
                             ACCENT
                         })),
-                    ),
+                    )),
             )
             .child(
                 row()
@@ -220,7 +233,9 @@ impl Studio {
                         column()
                             .flex_1()
                             .min_w_0()
-                            .child(self.prompt.clone())
+                            .child(row()
+                                .child(div().flex_1().min_w_0().child(self.prompt.clone()))
+                                .child(self.prompt_buttons(cx)))
                             .child(label(t("제외할 내용", "Negative prompt")))
                             .child(self.negative.clone()),
                     )

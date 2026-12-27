@@ -302,7 +302,7 @@ impl Studio {
                                                 if !cfg.favorites.remove(id) {
                                                     cfg.favorites.insert(id.clone());
                                                 }
-                                                match cfg.save() {
+                                                match s.pending_save.save(&cfg) {
                                                     Ok(()) => s.cfg = cfg,
                                                     Err(e) => s.fail(e),
                                                 }
@@ -618,7 +618,7 @@ impl Studio {
                                 settings.upscale.clear();
                                 let mut updated = s.cfg.clone();
                                 updated.presets.insert(model.id.clone(), settings);
-                                updated.save()?;
+                                s.pending_save.save(&updated)?;
                                 s.cfg = updated;
                                 Ok(())
                             }) {
@@ -638,7 +638,7 @@ impl Studio {
                             if let Some(m) = s.cat.models.get(s.current) {
                                 let mut updated = s.cfg.clone();
                                 updated.presets.remove(&m.id);
-                                match updated.save() {
+                                match s.pending_save.save(&updated) {
                                     Ok(()) => {
                                         s.cfg = updated;
                                         s.load(m.defaults(), cx);

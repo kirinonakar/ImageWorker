@@ -82,6 +82,14 @@ impl Studio {
                 cx.notify()
             }))
             .capture_key_down(cx.listener(|s, event: &KeyDownEvent, _, cx| {
+                if s.prompt_list.is_some() {
+                    cx.stop_propagation();
+                    if event.keystroke.key == "escape" {
+                        s.prompt_list = None;
+                        cx.notify();
+                    }
+                    return;
+                }
                 if event.keystroke.key == "enter" && event.keystroke.modifiers.control {
                     cx.stop_propagation();
                     let result = if s.busy { s.enqueue(cx) } else { s.run(cx) };
@@ -297,10 +305,11 @@ impl Render for Studio {
                             .when(!self.history.is_empty(), |c| {
                                 c.child(self.history_strip(cx))
                             })
-                            .child(self.footer(cx))
+                            .child(self.footer(window, cx))
                             .child(self.status_bar()),
                     ),
             )
+            .when_some(self.prompt_list, |d, list| d.child(self.prompt_overlay(list, cx)))
             .when_some(settings, |d, overlay| d.child(overlay))
             .when_some(about, |d, overlay| d.child(overlay))
     }

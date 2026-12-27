@@ -111,7 +111,7 @@ impl Studio {
                         self.cat.loras.len()
                     );
                 }
-                if root_changed && let Err(e) = self.cfg.save() {
+                if root_changed && let Err(e) = self.pending_save.save(&self.cfg) {
                     self.fail(e)
                 }
             }

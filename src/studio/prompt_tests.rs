@@ -1,0 +1,105 @@
+use super::dimension_tests::click;
+use super::*;
+
+#[core::prelude::v1::test]
+fn prompt_buttons_and_saved_lists() -> Result<()> {
+    if std::env::var_os("IW_PROMPT_TEST_CHILD").is_none() {
+        let dir = tempfile::tempdir()?;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .arg("prompt_tests::prompt_buttons_and_saved_lists")
+            .env("IMAGEWORKER_HOME", dir.path())
+            .env("IW_PROMPT_TEST_CHILD", "1")
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
+    let mut app = HeadlessAppContext::new(gpui_platform::current_platform(true).text_system());
+    let handle = app.open_window(size(px(1240.), px(850.)), |_, cx| cx.new(Studio::new))?;
+    let text = "하늘\nblue sky";
+    handle.update(&mut app, |s, _, cx| {
+        s.set_prompt(text.into(), cx);
+        s.negative.update(cx, |e, cx| e.set_text("blur", cx));
+        s.remember_prompt(text, cx);
+    })?;
+    let buttons = |app: &mut HeadlessAppContext, width: f32, height: f32| {
+        app.run_until_parked();
+        app.update_window(handle.into(), |_, w, cx| {
+            w.draw(cx).clear(cx);
+            let scale = w.scale_factor();
+            let mut points: Vec<_> = w
+                .painted_quads()
+                .iter()
+                .filter_map(|q| {
+                    let b = q.bounds;
+                    let p = b.center();
+                    ((b.size.width.0 / scale - width).abs() < 1.
+                        && (b.size.height.0 / scale - height).abs() < 1.
+                        && p.y.0 / scale > 500.)
+                        .then(|| point(px(p.x.0 / scale), px(p.y.0 / scale)))
+                })
+                .collect();
+            points.sort_by_key(|p| (p.y, p.x));
+            points.dedup();
+            points
+        })
+    };
+    let tools = buttons(&mut app, 26., 24.)?;
+    let lists = buttons(&mut app, 34., 30.)?;
+    assert_eq!((tools.len(), lists.len()), (2, 2));
+    click(&mut app, handle, tools[0])?;
+    handle.update(&mut app, |_, _, cx| {
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+            Some(text)
+        );
+    })?;
+    click(&mut app, handle, tools[1])?;
+    handle.update(&mut app, |s, _, cx| {
+        assert!(s.prompt.read(cx).text().is_empty());
+        assert_eq!(s.negative.read(cx).text(), "blur");
+    })?;
+    click(&mut app, handle, lists[0])?;
+    assert!(handle.update(&mut app, |s, _, _| s.prompt_list
+        == Some(prompts::List::History))?);
+    let actions = |app: &mut HeadlessAppContext| {
+        app.run_until_parked();
+        app.update_window(handle.into(), |_, w, cx| {
+            w.draw(cx).clear(cx);
+            let scale = w.scale_factor();
+            let mut points: Vec<_> = w
+                .painted_quads()
+                .iter()
+                .filter_map(|q| {
+                    let p = q.bounds.center();
+                    let y = p.y.0 / scale;
+                    ((260.0..350.0).contains(&y)
+                        && p.x.0 / scale > 600.
+                        && (q.bounds.size.height.0 / scale - 34.).abs() < 1.)
+                        .then(|| point(px(p.x.0 / scale), px(y)))
+                })
+                .collect();
+            points.sort_by_key(|p| p.x);
+            points.dedup();
+            points
+        })
+    };
+    let controls = actions(&mut app)?;
+    assert_eq!(controls.len(), 3);
+    click(&mut app, handle, controls[0])?;
+    assert_eq!(Config::read()?.favorite_prompts, [text]);
+    click(&mut app, handle, controls[1])?;
+    assert_eq!(
+        handle.update(&mut app, |s, _, cx| s.prompt.read(cx).text())?,
+        text
+    );
+    click(&mut app, handle, lists[1])?;
+    assert!(handle.update(&mut app, |s, _, _| s.prompt_list
+        == Some(prompts::List::Favorites))?);
+    let controls = actions(&mut app)?;
+    assert_eq!(controls.len(), 2);
+    click(&mut app, handle, controls[1])?;
+    let cfg = Config::read()?;
+    assert!(cfg.favorite_prompts.is_empty());
+    assert_eq!(cfg.prompt_history, [text]);
+    Ok(())
+}

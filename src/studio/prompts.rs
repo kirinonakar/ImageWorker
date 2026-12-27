@@ -1,0 +1,212 @@
+use super::*;
+
+const HISTORY_LIMIT: usize = 50;
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum List {
+    History,
+    Favorites,
+}
+
+impl List {
+    fn items(self, cfg: &Config) -> &[String] {
+        match self {
+            Self::History => &cfg.prompt_history,
+            Self::Favorites => &cfg.favorite_prompts,
+        }
+    }
+
+    fn edit(self, cfg: &mut Config, text: &str, add: bool) {
+        let items = match self {
+            Self::History => &mut cfg.prompt_history,
+            Self::Favorites => &mut cfg.favorite_prompts,
+        };
+        items.retain(|item| item != text);
+        if add {
+            items.insert(0, text.to_owned());
+            if self == Self::History {
+                items.truncate(HISTORY_LIMIT);
+            }
+        }
+    }
+}
+
+impl Studio {
+    pub(super) fn remember_prompt(&mut self, text: &str, cx: &mut Context<Self>) {
+        if !self.cfg_ready
+            || text.trim().is_empty()
+            || self.cfg.prompt_history.first().is_some_and(|p| p == text)
+        {
+            return;
+        }
+        List::History.edit(&mut self.cfg, text, true);
+        self.schedule_save(cx);
+    }
+
+    pub(super) fn set_prompt(&mut self, text: String, cx: &mut Context<Self>) {
+        self.prompt.update(cx, |p, cx| p.set_text(text, cx));
+        self.prompt_undo = None;
+        self.prompt_list = None;
+        cx.notify();
+    }
+
+    fn update_prompts(&mut self, list: List, text: &str, add: bool, cx: &mut Context<Self>) {
+        if !self.cfg_ready || text.trim().is_empty() {
+            return;
+        }
+        let mut updated = self.cfg.clone();
+        list.edit(&mut updated, text, add);
+        match self.pending_save.save(&updated) {
+            Ok(()) => self.cfg = updated,
+            Err(e) => {
+                self.prompt_list = None;
+                self.fail(e);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn prompt_buttons(&self, cx: &mut Context<Self>) -> Div {
+        column().flex_none().gap(px(6.)).children(
+            [
+                (
+                    "prompt-history",
+                    "\u{E81C}",
+                    t("프롬프트 히스토리", "Prompt history"),
+                    List::History,
+                ),
+                (
+                    "prompt-favorites",
+                    "\u{E734}",
+                    t("프롬프트 즐겨찾기", "Favorite prompts"),
+                    List::Favorites,
+                ),
+            ]
+            .map(|(id, glyph, title, list)| {
+                icon_button(id, glyph, title)
+                    .h(px(30.))
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.prompt_list = Some(list);
+                        cx.notify();
+                    }))
+            }),
+        )
+    }
+
+    pub(super) fn prompt_overlay(&self, list: List, cx: &mut Context<Self>) -> Stateful<Div> {
+        let items = list.items(&self.cfg);
+        let current = self.prompt.read(cx).text();
+        let can_save = self.cfg_ready && !current.trim().is_empty() && !items.contains(&current);
+        let history = list == List::History;
+        let title = if history {
+            t("프롬프트 히스토리", "Prompt history")
+        } else {
+            t("프롬프트 즐겨찾기", "Favorite prompts")
+        };
+        let content = column()
+            .id(if history {
+                "recent-prompts"
+            } else {
+                "saved-prompts"
+            })
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .when(items.is_empty(), |d| {
+                d.child(label(t("저장된 프롬프트가 없습니다", "No saved prompts")))
+            })
+            .children(items.iter().enumerate().map(|(i, text)| {
+                let text = SharedString::from(text.clone());
+                let apply = text.clone();
+                let remove = text.clone();
+                let favorite = self.cfg.favorite_prompts.iter().any(|p| p == text.as_str());
+                row()
+                    .flex_none()
+                    .rounded(px(8.))
+                    .p(px(10.))
+                    .bg(rgb(BG))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(13.))
+                            .child(text.clone()),
+                    )
+                    .when(history && !favorite, |r| {
+                        r.child(
+                            button(("prompt-star", i), t("즐겨찾기 저장", "Favorite"), false)
+                                .on_click(cx.listener(move |s, _, _, cx| {
+                                    s.update_prompts(List::Favorites, &text, true, cx);
+                                })),
+                        )
+                    })
+                    .child(button(("prompt-use", i), t("입력", "Use"), true).on_click(
+                        cx.listener(move |s, _, _, cx| s.set_prompt(apply.to_string(), cx)),
+                    ))
+                    .child(
+                        button(("prompt-remove", i), t("삭제", "Delete"), false).on_click(
+                            cx.listener(move |s, _, _, cx| {
+                                s.update_prompts(list, &remove, false, cx);
+                            }),
+                        ),
+                    )
+            }));
+        div()
+            .id("prompt-backdrop")
+            .absolute()
+            .inset_0()
+            .size_full()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000099))
+            .on_click(cx.listener(|s, _, _, cx| {
+                s.prompt_list = None;
+                cx.notify();
+            }))
+            .child(
+                column()
+                    .id("prompt-dialog")
+                    .w(px(760.))
+                    .h(px(460.))
+                    .p(px(18.))
+                    .bg(rgb(PANEL))
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        row()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_size(px(17.))
+                                    .child(format!("{title}  ·  {}", items.len())),
+                            )
+                            .child(
+                                button(
+                                    "prompt-save",
+                                    t("현재 프롬프트 저장", "Save current prompt"),
+                                    can_save,
+                                )
+                                .when(!can_save, |d| d.opacity(0.45))
+                                .on_click(cx.listener(
+                                    move |s, _, _, cx| {
+                                        if can_save {
+                                            s.update_prompts(list, &current, true, cx);
+                                        }
+                                    },
+                                )),
+                            )
+                            .child(button("prompt-close", t("닫기", "Close"), false).on_click(
+                                cx.listener(|s, _, _, cx| {
+                                    s.prompt_list = None;
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .child(content),
+            )
+    }
+}
