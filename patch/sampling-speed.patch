@@ -1,5 +1,5 @@
 diff --git a/src/core/ggml_runner.h b/src/core/ggml_runner.h
-index 113e10a..bc319a7 100644
+index 88c3061..c252bbc 100644
 --- a/src/core/ggml_runner.h
 +++ b/src/core/ggml_runner.h
 @@ -99,6 +99,23 @@ struct GGMLRunnerContext {
@@ -27,10 +27,10 @@ index 113e10a..bc319a7 100644
          if (debug_tensors == nullptr || tensor == nullptr) {
              return;
 diff --git a/src/dgl/models/dit.cpp b/src/dgl/models/dit.cpp
-index a536bdb..8630e37 100644
+index b9bccc6..caaebfe 100644
 --- a/src/dgl/models/dit.cpp
 +++ b/src/dgl/models/dit.cpp
-@@ -389,6 +389,7 @@ namespace sd::dgl::models {
+@@ -382,6 +382,7 @@ namespace sd::dgl::models {
          auto first          = [](const auto& tensors) { return tensors.empty() ? nullptr : &tensors.front(); };
  
          DiffusionParams params;
@@ -38,20 +38,17 @@ index a536bdb..8630e37 100644
          params.x                       = &input;
          params.timesteps               = &timesteps;
          params.context                 = present(condition.c_crossattn);
-@@ -446,6 +447,18 @@ namespace sd::dgl::models {
+@@ -439,6 +440,15 @@ namespace sd::dgl::models {
          }
          diffusion_model->clear_device_memory_error();
          auto result = diffusion_model->compute(n_threads, params);
 +        // Qwen manages its own KV retry. Other fixed-condition caches are
 +        // optional, so a tight VRAM budget must still allow the original graph.
-+        if (result.empty() && params.condition_id && version() != VERSION_QWEN_IMAGE_2_1 &&
++        if (result.empty() && params.condition_id && version() != VERSION_QWEN_IMAGE_2_1 && !sd_version_is_minimax_h3(version()) &&
 +            diffusion_model->last_compute_status() == GGML_STATUS_ALLOC_FAILED) {
 +            diffusion_model->free_cache_ctx_and_buffer();
 +            diffusion_model->clear_device_memory_error();
 +            params.condition_id = 0;
-+            if (auto* h3 = std::get_if<MiniMaxH3DiffusionExtra>(&params.extra)) {
-+                h3->prefix_id = 0;
-+            }
 +            result = diffusion_model->compute(n_threads, params);
 +        }
          if (result.empty()) {
@@ -170,7 +167,7 @@ index 8ec5075..34e9852 100644
      };
  }  // namespace Anima
 diff --git a/src/model/diffusion/flux3.hpp b/src/model/diffusion/flux3.hpp
-index 7d33bdf..d0c2b52 100644
+index 4c56adb..c92a479 100644
 --- a/src/model/diffusion/flux3.hpp
 +++ b/src/model/diffusion/flux3.hpp
 @@ -86,15 +86,17 @@ namespace Flux3 {
@@ -222,9 +219,9 @@ index 7d33bdf..d0c2b52 100644
              }
              return out;
          }
-@@ -190,21 +198,26 @@ namespace Flux3 {
-                 auto early       = std::dynamic_pointer_cast<Flux::Modulation>(blocks["early_stream_modulations." + mode])->forward(ctx, vec)[0];
+@@ -201,21 +209,26 @@ namespace Flux3 {
                  single_mods.push_back(std::dynamic_pointer_cast<Flux::Modulation>(blocks["single_stream_modulations." + mode])->forward(ctx, vec)[0]);
+                 mark_mod(single_mods.back(), "single_" + mode);
                  lengths.push_back(inputs[m]->ne[1]);
 -                auto h                 = std::dynamic_pointer_cast<Linear>(blocks[mode == "txt" ? "txt_in" : "emb_in." + mode])->forward(ctx, inputs[m]);
 -                auto mode_pe           = ggml_view_4d(gc, pe, 2, 2, 64, lengths.back(), pe->nb[1], pe->nb[2], pe->nb[3], offset * pe->nb[3]);
@@ -257,7 +254,7 @@ index 7d33bdf..d0c2b52 100644
                  sd::ggml_graph_cut::mark_graph_cut(joint, "flux3.single_blocks." + std::to_string(i), "joint");
              }
              auto out = std::dynamic_pointer_cast<Flux::LastLayer>(blocks["final_layer.image"])->forward(ctx, token_slice(gc, joint, 0, lengths[0]), image_vec);
-@@ -240,7 +253,8 @@ namespace Flux3 {
+@@ -251,7 +264,8 @@ namespace Flux3 {
              GGML_ASSERT(!config.flow_map || extra->target_timestep);
              auto get_graph = [&]() {
                  auto gf         = new_graph_custom(FLUX_GRAPH_SIZE);
@@ -386,30 +383,6 @@ index 4c3f5d9..adeda47 100644
          }
      };
  }  // namespace Krea2
-diff --git a/src/model/diffusion/minimax_h3.hpp b/src/model/diffusion/minimax_h3.hpp
-index 9bca326..6a7133c 100644
---- a/src/model/diffusion/minimax_h3.hpp
-+++ b/src/model/diffusion/minimax_h3.hpp
-@@ -1080,7 +1080,10 @@ namespace MiniMaxH3 {
-                                         curve_upper_indices,
-                                         curve_fractions);
-             sd::ggml_graph_cut::mark_graph_cut(t_emb, "minimax_h3.prelude", "t_emb");
--            auto pe = build_rope(ctx, position_ids);
-+            // Position IDs depend on the fixed reference and output layout, not sigma.
-+            auto pe = ctx->fixed_condition("minimax_h3.rope", [&] {
-+                return build_rope(ctx, position_ids);
-+            });
-             if (modulation_indices) {
-                 modulation_indices = ggml_cont(ctx->ggml_ctx, modulation_indices);
-                 sd::ggml_graph_cut::mark_graph_cut(modulation_indices, "minimax_h3.prelude", "modulation_indices");
-@@ -1574,6 +1577,7 @@ namespace MiniMaxH3 {
-             }
-             auto graph                      = new_graph_custom(graph_size);
-             auto runner_ctx                 = get_context(graph);
-+            runner_ctx.condition_id         = prefix_id;
-             ggml_tensor* modulation_indices = nullptr;
- #ifndef SD_USE_UPSTREAM_GGML
-             if (!token_indices && sd_backend_is_cuda_family(runner_ctx.backend)) {
 diff --git a/src/model/diffusion/model.hpp b/src/model/diffusion/model.hpp
 index 79d22ed..5e8ab11 100644
 --- a/src/model/diffusion/model.hpp
@@ -455,10 +428,10 @@ index 213cf06..ac417f9 100644
                  return gf;
              };
 diff --git a/src/model/diffusion/qwen_image_2_1.hpp b/src/model/diffusion/qwen_image_2_1.hpp
-index c95b878..e9a6802 100644
+index 36b69f1..39ebc85 100644
 --- a/src/model/diffusion/qwen_image_2_1.hpp
 +++ b/src/model/diffusion/qwen_image_2_1.hpp
-@@ -222,17 +222,37 @@ namespace Qwen {
+@@ -223,17 +223,37 @@ namespace Qwen {
                  auto prefix_k = ctx->load_cache_tensor(cache.name + ".k");
                  auto prefix_v = ctx->load_cache_tensor(cache.name + ".v");
                  GGML_ASSERT(prefix_k != nullptr && prefix_v != nullptr);
@@ -506,7 +479,7 @@ index c95b878..e9a6802 100644
                  for (size_t i = 0; i < segments.size(); ++i) {
                      const auto& segment = segments[i];
 diff --git a/src/model/diffusion/z_image.hpp b/src/model/diffusion/z_image.hpp
-index 58c7c12..d055994 100644
+index 0b45005..9bcc4fb 100644
 --- a/src/model/diffusion/z_image.hpp
 +++ b/src/model/diffusion/z_image.hpp
 @@ -888,12 +888,15 @@ namespace ZImage {
@@ -530,7 +503,7 @@ index 58c7c12..d055994 100644
  
              for (int i = 0; i < config.num_refiner_layers; i++) {
                  auto block = std::dynamic_pointer_cast<JointTransformerBlock>(blocks["noise_refiner." + std::to_string(i)]);
-@@ -1040,7 +1043,8 @@ namespace ZImage {
+@@ -1043,7 +1046,8 @@ namespace ZImage {
                                   Rope::RefIndexMode ref_index_mode                        = Rope::RefIndexMode::FIXED,
                                   const sd::Tensor<float>& control_latent_tensor           = {},
                                   float control_strength                                   = 0.f,
@@ -540,7 +513,7 @@ index 58c7c12..d055994 100644
              size_t graph_size = Z_IMAGE_GRAPH_SIZE;
              if (external_controls) {
                  graph_size += external_controls->size() * size_t(Z_IMAGE_GRAPH_SIZE);
-@@ -1085,7 +1089,8 @@ namespace ZImage {
+@@ -1088,7 +1092,8 @@ namespace ZImage {
                  int pos_len = static_cast<int>(pe_vec.size() / config.axes_dim_sum / 2);
                  return sd::Tensor<float>({2, 2, config.axes_dim_sum / 2, pos_len}, std::move(pe_vec));
              }));
@@ -550,7 +523,7 @@ index 58c7c12..d055994 100644
  
              ggml_tensor* out = z_image.forward(&runner_ctx,
                                                 x,
-@@ -1110,12 +1115,13 @@ namespace ZImage {
+@@ -1113,12 +1118,13 @@ namespace ZImage {
                                    Rope::RefIndexMode ref_index_mode                 = Rope::RefIndexMode::FIXED,
                                    const sd::Tensor<float>& control_latent           = {},
                                    float control_strength                            = 0.f,
@@ -566,7 +539,7 @@ index 58c7c12..d055994 100644
              };
  
              return restore_trailing_singleton_dims(GGMLRunner::compute(get_graph, n_threads, false), x.dim());
-@@ -1141,7 +1147,8 @@ namespace ZImage {
+@@ -1144,7 +1150,8 @@ namespace ZImage {
                             diffusion_params.ref_index_mode,
                             control_latent,
                             control_strength,

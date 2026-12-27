@@ -1,24 +1,19 @@
 diff --git a/src/core/ggml_extend.cpp b/src/core/ggml_extend.cpp
-index 439a138..e01411b 100644
+index 12f2bc8..2d48ab1 100644
 --- a/src/core/ggml_extend.cpp
 +++ b/src/core/ggml_extend.cpp
-@@ -470,6 +470,13 @@ ggml_tensor* ggml_ext_conv_2d(GGMLRunnerContext* runner_ctx,
- 
-     if (direct) {
-         x = ggml_conv_2d_direct(ctx, w, x, s0, s1, p0, p1, d0, d1);
-+    } else if (x->ne[3] == 1 && w->type == GGML_TYPE_F16 && sd_backend_is(runner_ctx->backend, "CUDA")) {
-+        // ggml_conv_2d always copies the permuted GEMM output. With a
-+        // singleton batch, the pixels of each channel are already adjacent.
-+        auto* columns = ggml_im2col(ctx, w, x, s0, s1, p0, p1, d0, d1, true, GGML_TYPE_F16);
-+        auto* pixels = ggml_reshape_2d(ctx, columns, columns->ne[0], columns->ne[1] * columns->ne[2]);
-+        auto* filters = ggml_reshape_2d(ctx, w, columns->ne[0], w->ne[3]);
-+        x = ggml_reshape_4d(ctx, ggml_mul_mat(ctx, pixels, filters), columns->ne[1], columns->ne[2], w->ne[3], 1);
-     } else {
-         x = ggml_conv_2d(ctx, w, x, s0, s1, p0, p1, d0, d1);
-     }
-@@ -771,6 +778,30 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
-     (void)sparse_exact_prefix;
- #endif
+@@ -548,2 +548,10 @@ ggml_tensor* ggml_ext_conv_2d(GGMLRunnerContext* runner_ctx,
+     auto conv = [&](ggml_tensor* input, int pad_h, bool use_direct) {
++        if (!use_direct && input->ne[3] == 1 && w->type == GGML_TYPE_F16 && sd_backend_is(runner_ctx->backend, "CUDA")) {
++            // ggml_conv_2d always copies the permuted GEMM output. With a
++            // singleton batch, the pixels of each channel are already adjacent.
++            auto* columns = ggml_im2col(ctx, w, input, s0, s1, p0, pad_h, d0, d1, true, GGML_TYPE_F16);
++            auto* pixels = ggml_reshape_2d(ctx, columns, columns->ne[0], columns->ne[1] * columns->ne[2]);
++            auto* filters = ggml_reshape_2d(ctx, w, columns->ne[0], w->ne[3]);
++            return ggml_reshape_4d(ctx, ggml_mul_mat(ctx, pixels, filters), columns->ne[1], columns->ne[2], w->ne[3], 1);
++        }
+         return use_direct ? ggml_conv_2d_direct(ctx, w, input, s0, s1, p0, pad_h, d0, d1)
+@@ -825,2 +833,26 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
  
 +    // CUDA flash attention accepts strided heads and a separate batch axis.
 +    // Cast K/V while contiguous, then expose views instead of transposing
@@ -45,5 +40,3 @@ index 439a138..e01411b 100644
 +    }
 +
      if (!skip_reshape) {
-         q = ggml_reshape_4d(ctx, q, d_head, n_head, L_q, N);              // [N, L_q, n_head, d_head]
-         q = ggml_ext_cont(runner_ctx, ggml_permute(ctx, q, 0, 2, 1, 3));  // [N, n_head, L_q, d_head]

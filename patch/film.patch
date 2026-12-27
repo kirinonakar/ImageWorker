@@ -18,10 +18,10 @@ index 2b65557..4deaa8a 100644
              CUDA_STANDARD_REQUIRED ON
 diff --git a/src/api/film.cpp b/src/api/film.cpp
 new file mode 100644
-index 0000000..9821cf3
+index 0000000..a11c074
 --- /dev/null
 +++ b/src/api/film.cpp
-@@ -0,0 +1,287 @@
+@@ -0,0 +1,289 @@
 +// FILM 2x for the ImageWorker CUDA worker. Only read tensor storage from the
 +// pinned archive. No Python, pickle execution or TorchScript runtime.
 +#ifdef SD_FILM_CUDA
@@ -161,9 +161,11 @@ index 0000000..9821cf3
 +
 +        T cat(T a, T b) { return ggml_concat(ctx, a, b, 2); }
 +        T pool(T x) { return ggml_pool_2d(ctx, x, GGML_OP_POOL_AVG, 2, 2, 2, 2, 0, 0); }
++        inline static char warp_id[] = "imageworker_film_warp";
++
 +        T warp(T x, T flow) {
 +            T args[] = {x, flow};
-+            return ggml_custom_4d(ctx, GGML_TYPE_F32, x->ne[0], x->ne[1], x->ne[2], 1, args, 2, nullptr, 1, nullptr);
++            return ggml_custom_4d(ctx, GGML_TYPE_F32, x->ne[0], x->ne[1], x->ne[2], 1, args, 2, nullptr, 1, warp_id);
 +        }
 +
 +        Pyramid extract(T image, Pyramid& images) {
@@ -242,7 +244,7 @@ index 0000000..9821cf3
 +            int start = 0;
 +            for (int i = 0; i <= graph->n_nodes; ++i) {
 +                T node = i < graph->n_nodes ? graph->nodes[i] : nullptr;
-+                if (node && node->op != GGML_OP_CUSTOM)
++                if (node && ggml_internal_op_id(node) != warp_id)
 +                    continue;
 +                if (i > start) {
 +                    auto part = ggml_graph_view(graph, start, i);

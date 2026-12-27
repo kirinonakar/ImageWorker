@@ -1,7 +1,7 @@
 param([switch]$RebuildNative,[switch]$Test)
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
-$commit='b76a6c3a84194cfbfd3cc36c368a825c40129e48'
+$commit='400a53052b71177602590abfb33f8a39829d7d0a'
 $sd='native/sd'
 function Invoke-GitQuiet([string[]]$Arguments) {
     $ErrorActionPreference = 'Continue'
@@ -10,6 +10,13 @@ function Invoke-GitQuiet([string[]]$Arguments) {
 }
 if (Test-Path $sd) {
     if ((Invoke-GitQuiet @('-C', $sd, 'rev-parse', 'HEAD')) -or !(Test-Path "$sd/.git")) { throw "Unexpected native/sd directory; not overwriting it." }
+}
+# Preserve the previous checkout, including any local edits, and its CMake cache.
+# The new checkout must not reuse a DLL or object files from the old engine.
+if ((Test-Path "$sd/.git") -and (git -C $sd rev-parse HEAD) -eq 'b76a6c3a84194cfbfd3cc36c368a825c40129e48') {
+    $suffix='-b76a6c3-' + [guid]::NewGuid().ToString('N').Substring(0,8)
+    if (Test-Path native/cuda) { Rename-Item -LiteralPath native/cuda -NewName "cuda$suffix" }
+    Rename-Item -LiteralPath $sd -NewName "sd$suffix"
 }
 if (!(Test-Path "$sd/.git")) {
     git clone --no-checkout --filter=blob:none https://github.com/leejet/stable-diffusion.cpp $sd
@@ -50,7 +57,10 @@ foreach ($name in 'stable-diffusion.patch','kandinsky.patch','hires-cfg.patch','
         $patched=$true
     }
 }
-if ($RebuildNative -or $patched -or !(Test-Path native/cuda/bin/stable-diffusion.dll)) {
+$stamp='native/cuda/imageworker-revision.txt'
+if ($RebuildNative -or $patched -or !(Test-Path native/cuda/bin/stable-diffusion.dll) -or
+    !(Test-Path $stamp) -or (Get-Content $stamp -Raw).Trim() -ne $commit) {
+    if (Test-Path $stamp) { Remove-Item -LiteralPath $stamp }
     git -C $sd submodule update --init --depth 1 ggml thirdparty/cutlass
     if ($LASTEXITCODE) { throw "Failed to fetch ggml / CUTLASS" }
     # Ninja may miss header dependencies in localized MSVC /showIncludes output.
@@ -58,6 +68,7 @@ if ($RebuildNative -or $patched -or !(Test-Path native/cuda/bin/stable-diffusion
     if (Test-Path $pch) { (Get-Item $pch).LastWriteTime=Get-Date }
     & .\build-native.cmd
     if ($LASTEXITCODE) { throw "CUDA build failed" }
+    Set-Content -LiteralPath $stamp -Value $commit -Encoding ascii
 }
 New-Item -ItemType Directory -Force target/release | Out-Null
 Copy-Item native/cuda/bin/stable-diffusion.dll target/release/

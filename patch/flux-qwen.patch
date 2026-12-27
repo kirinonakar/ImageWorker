@@ -34,7 +34,7 @@ index 9397dbb..f4dac3a 100644
                                                     shift ? static_cast<const float4*>(shift->data) : nullptr,
                                                     reinterpret_cast<float4*>(output), width / 4 - 1, vectors);
 diff --git a/src/core/cuda/registration.cu b/src/core/cuda/registration.cu
-index 548846d..f9d1011 100644
+index 2808f1a..44f42f0 100644
 --- a/src/core/cuda/registration.cu
 +++ b/src/core/cuda/registration.cu
 @@ -1,4 +1,100 @@
@@ -138,7 +138,7 @@ index 548846d..f9d1011 100644
  
  #ifdef SD_CUDA_CUTE_ATTENTION
  void sd_ggml_register_cuda_i8_gated_residual(ggml_backend_dev_t device);
-@@ -38,6 +134,10 @@ namespace SD_CUDA_NAMESPACE {
+@@ -41,6 +137,10 @@ namespace SD_CUDA_NAMESPACE {
              return;
          register_affine(device);
          register_modulate(device);
@@ -191,10 +191,10 @@ index 0000000..506f952
 +}
 +#endif
 diff --git a/src/core/ggml_extensions.cpp b/src/core/ggml_extensions.cpp
-index 8fd22ef..9c0168c 100644
+index dff7a11..1ba23c9 100644
 --- a/src/core/ggml_extensions.cpp
 +++ b/src/core/ggml_extensions.cpp
-@@ -89,6 +89,38 @@ static bool indexed_modulation_infer(ggml_tensor* const* inputs, int count, cons
+@@ -127,6 +127,38 @@ static bool indexed_modulation_infer(ggml_tensor* const* inputs, int count, cons
      return true;
  }
  
@@ -234,10 +234,10 @@ index 8fd22ef..9c0168c 100644
      static const ggml_ext_op_desc mod  = {GGML_EXT_ABI_VERSION, "sd.indexed_modulate.v1", 0, indexed_modulation_infer<false>};
      static const ggml_ext_op_desc gate = {GGML_EXT_ABI_VERSION, "sd.indexed_residual.v1", 0, indexed_modulation_infer<true>};
 diff --git a/src/core/ggml_extensions.h b/src/core/ggml_extensions.h
-index 9b37362..f768727 100644
+index 56f6216..be5185a 100644
 --- a/src/core/ggml_extensions.h
 +++ b/src/core/ggml_extensions.h
-@@ -10,6 +10,7 @@ void sd_ggml_rotate_convrot(float* values, int64_t width, int group);
+@@ -16,6 +16,7 @@ struct SDAudioActivation1D {
  #include "ggml-ext.h"
  
  ggml_ext_op_t sd_ggml_modulate_op();
@@ -246,7 +246,7 @@ index 9b37362..f768727 100644
  bool sd_ggml_modulate_describe(const ggml_tensor* node);
  
 diff --git a/src/model/diffusion/flux3.hpp b/src/model/diffusion/flux3.hpp
-index d0c2b52..38f4263 100644
+index c92a479..575098d 100644
 --- a/src/model/diffusion/flux3.hpp
 +++ b/src/model/diffusion/flux3.hpp
 @@ -2,6 +2,7 @@
@@ -282,10 +282,10 @@ index d0c2b52..38f4263 100644
              offset           = update->ne[1];
              for (size_t i = image_only ? 1 : lengths.size(); i-- > 0;) {
 diff --git a/src/model/diffusion/qwen_image_2_1.hpp b/src/model/diffusion/qwen_image_2_1.hpp
-index e9a6802..f98af6f 100644
+index 39ebc85..5f967b0 100644
 --- a/src/model/diffusion/qwen_image_2_1.hpp
 +++ b/src/model/diffusion/qwen_image_2_1.hpp
-@@ -231,9 +231,22 @@ namespace Qwen {
+@@ -232,9 +232,22 @@ namespace Qwen {
                      auto gc = ctx->ggml_ctx;
                      auto pk = ggml_reshape_4d(gc, prefix_k, dim_head, cache.prefix_length, heads, 1);
                      auto pv = ggml_reshape_4d(gc, prefix_v, dim_head, heads, cache.prefix_length, 1);

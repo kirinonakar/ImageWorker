@@ -1,4 +1,4 @@
-//! Private ABI for stable-diffusion.cpp b76a6c3. Only loaded by the child process.
+//! Private ABI for stable-diffusion.cpp 400a530. Only loaded by the child process.
 use crate::{
     Family, Job, Model, Settings, TextJob, Upscale, UpscaleJob, ltx, media, prefetch, sysmon,
     upscale::kandinsky_short_schedule,

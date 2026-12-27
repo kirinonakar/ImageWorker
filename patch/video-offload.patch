@@ -67,10 +67,10 @@ index 4028492..d3ee5f1 100644
          std::unordered_map<std::string, size_t> resolved_backend_bytes;
  
 diff --git a/src/model_loader.cpp b/src/model_loader.cpp
-index 057f676..eed0092 100644
+index c5d2486..5fba5a8 100644
 --- a/src/model_loader.cpp
 +++ b/src/model_loader.cpp
-@@ -1258,6 +1258,12 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+@@ -1331,6 +1331,12 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
          }
  
          bool is_zip = fdata.is_zip;
@@ -82,8 +82,8 @@ index 057f676..eed0092 100644
 +                             [](const TensorStorage* a, const TensorStorage* b) { return a->offset < b->offset; });
  
          std::shared_ptr<MmapWrapper> mmapped = fdata.mmapped;
- 
-@@ -1295,6 +1301,14 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+         if (!mmapped && enable_mmap && target_tensor_names && !is_zip) {
+@@ -1371,6 +1377,14 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
                  std::vector<uint8_t> read_buffer;
                  std::vector<uint8_t> convert_buffer;
                  std::vector<uint8_t> zip_entry_buffer;
@@ -98,7 +98,7 @@ index 057f676..eed0092 100644
  
                  while (true) {
                      int64_t t0, t1;
-@@ -1395,26 +1409,22 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+@@ -1471,26 +1485,22 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
                          if (tensor_storage.type == dst_tensor->type) {
                              GGML_ASSERT(ggml_nbytes(dst_tensor) == tensor_storage.nbytes());
                              if (tensor_storage.is_f64 || tensor_storage.is_i64) {
@@ -147,7 +147,7 @@ index f2cbb00..890baea 100644
              } else if (gib < 0.f) {
                  device.budget_bytes = (int64_t)std::max<double>(available_bytes + gib * 1024.0 * MiB, 0);
 diff --git a/src/weights/prefetcher.h b/src/weights/prefetcher.h
-index a0e6d0c..b5c21ed 100644
+index 7ea2746..4433ffd 100644
 --- a/src/weights/prefetcher.h
 +++ b/src/weights/prefetcher.h
 @@ -40,6 +40,20 @@ namespace sd::weights {
@@ -172,7 +172,7 @@ index a0e6d0c..b5c21ed 100644
          void advance_model_phase(size_t current, size_t next, uint64_t resource);
          bool planned(size_t phase, uint64_t resource) const;
 diff --git a/src/weights/residency.cpp b/src/weights/residency.cpp
-index 4d93edc..6306c69 100644
+index 0aa94d1..bf35c0c 100644
 --- a/src/weights/residency.cpp
 +++ b/src/weights/residency.cpp
 @@ -760,29 +760,53 @@ namespace sd::weights {
@@ -236,50 +236,6 @@ index 4d93edc..6306c69 100644
                  staged_bytes += ggml_backend_buffer_get_size(compute_buffer.get());
                  ++staged_blocks;
                  store_.commit_compute(std::move(block), epochs);
-diff --git a/src/weights/residency_capacity.cpp b/src/weights/residency_capacity.cpp
-index 35ad899..4e0575a 100644
---- a/src/weights/residency_capacity.cpp
-+++ b/src/weights/residency_capacity.cpp
-@@ -16,6 +16,9 @@
- // the same reclaimable bytes reclaim executes.
- 
- namespace sd::weights {
-+#ifdef _WIN32
-+    static constexpr size_t wddm_cuda_margin = 1024ULL * 1024 * 1024;
-+#endif
-     AllocStatus Residency::reserve_device_capacity(const DeviceMemoryRequest& request,
-                                                           const std::vector<ggml_tensor*>& required_params,
-                                                           const std::vector<std::vector<ggml_tensor*>>& preferred_eviction_order,
-@@ -116,6 +119,20 @@ namespace sd::weights {
-                                              ggml_backend_name(request.compute_backend),
-                                              available.required_device_bytes / (1024.0 * 1024.0),
-                                              available.required_budget_bytes / (1024.0 * 1024.0), device_bytes.c_str(), budget_bytes.c_str());
-+#ifdef _WIN32
-+        // A successful WDDM allocation can put the denoiser's working set in system
-+        // RAM. Only reject a *real* shortfall, after reclaim and excluding our safety
-+        // margin, and only if the caller has a smaller graph to retry. On the last
-+        // attempt retain the normal allocation fallback rather than denying a render.
-+        if (max_vram_.automatic && budget_allows && request.recoverable && sd_backend_is(request.compute_backend, "CUDA") &&
-+            available.required_device_bytes > wddm_cuda_margin &&
-+            available.required_device_bytes - wddm_cuda_margin > available.available_device_bytes) {
-+            if (device_memory_error)
-+                *device_memory_error = message;
-+            LOG_INFO("%s. Retrying with a smaller workspace to avoid WDDM paging", message.c_str());
-+            return backend_alloc_failure(request.compute_backend);
-+        }
-+#endif
-         if (budget_allows) {
-             LOG_WARN("%s. Continuing with the backend allocation", message.c_str());
-             return AllocStatus::Success;
-@@ -512,7 +529,7 @@ namespace sd::weights {
- #ifdef _WIN32
-         // Avoid WDDM allocation churn when transient buffers compete with reusable staging buffers.
-         if (sd_backend_is(request.compute_backend, "CUDA"))
--            demand.safety_margin = 1024ULL * 1024ULL * 1024ULL;
-+            demand.safety_margin = wddm_cuda_margin;
- #endif
-         demand.reclaim = check == DeviceMemoryCheck::Reclaimable;
- 
 diff --git a/src/weights/weight_copy.cpp b/src/weights/weight_copy.cpp
 index 1e3d533..41c79d1 100644
 --- a/src/weights/weight_copy.cpp
