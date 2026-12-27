@@ -359,6 +359,51 @@ fn mcp_background_jobs_get_unique_output_paths() -> Result<()> {
 }
 
 #[test]
+fn mcp_generate_describes_reference_inputs() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut proc = Command::new(env!("CARGO_BIN_EXE_iw"))
+        .arg("mcp")
+        .arg("--root")
+        .arg(dir.path())
+        .env("IMAGEWORKER_HOME", dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    {
+        let mut input = proc.stdin.take().unwrap();
+        writeln!(input, "{}", json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))?;
+    }
+    let out = proc.wait_with_output()?;
+    assert!(out.status.success());
+    let result: Value = serde_json::from_slice(&out.stdout)?;
+    let generate = result["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "generate")
+        .unwrap();
+    let description = generate["description"].as_str().unwrap();
+    assert!(description.contains("pika_h3_flex_ref2va"));
+    assert!(description.contains("9 images total"));
+    assert!(description.contains("not first/last frames"));
+    assert!(description.contains(r#""refs":["D:/images/scene.png"]"#));
+    let schema = &generate["inputSchema"];
+    assert_eq!(schema["required"], json!(["model", "prompt"]));
+    let props = &schema["properties"];
+    let input = props["input"]["description"].as_str().unwrap();
+    assert!(input.contains("first reference (<Picture 1>)"));
+    assert!(input.contains("not a URL or base64"));
+    let refs = props["refs"]["description"].as_str().unwrap();
+    assert!(refs.contains("up to 8 additional references"));
+    assert!(refs.contains("refs[0] is <Picture 2>"));
+    assert!(refs.contains("one last-frame image"));
+    assert!(refs.contains("Other reference-image models"));
+    assert!(props["refs"].get("maxItems").is_none());
+    assert_eq!(props["refs"]["items"]["type"], "string");
+    Ok(())
+}
+
+#[test]
 fn mcp_stays_up_when_model_folder_is_missing() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let missing = dir.path().join("missing_models");

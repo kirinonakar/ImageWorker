@@ -792,6 +792,19 @@ fn tools() -> Value {
     props["batched_cfg"] = json!({"type":"boolean"});
     props["hires_fix"] = json!({"type":"boolean"});
     props["loras"] = json!({"type":"array","items":{"type":"object","required":["name","weight"],"properties":{"name":{"type":"string"},"weight":{"type":"number"},"high":{"type":"boolean"}}}});
+    let generate_description = concat!(
+        "Create or edit a local image or video. For editing supply input path. ",
+        "For Pika H3 Flex REF2VA and MiniMax-H3 REF2VA, pass the first reference image in input and additional images in refs in order ",
+        "(official limit: 9 images total, 1 + up to 8). These are references, not first/last frames. ",
+        "Use local image file paths, preferably absolute paths accessible to the server, not URLs or base64. ",
+        "Mention <Picture 1>, <Picture 2>, etc. in the prompt to identify references in input-then-refs order. ",
+        r#"Example: {"model":"pika_h3_flex_ref2va","prompt":"The character in <Picture 1> walks through the scene in <Picture 2>.","input":"D:/images/character.png","refs":["D:/images/scene.png"]}. "#,
+        "For FL2VA (Pika/MiniMax-H3) and LTX 2.5, input is the first frame and refs contains at most one last frame. ",
+        "Mask white edits, black preserves. Region is [x,y,w,h] at output resolution. ",
+        "Output size is settings.width x settings.height in pixels, each 64-4096 and a multiple of 16; video models also require width*height*frames <= 512000000. ",
+        "Omitted width or height uses the model default, saved preset, or input image size. output is the destination file; output_dir is the destination folder for auto-named files. ",
+        "Image png/jpeg/webp, video mp4/webp/avif. background true queues the job and returns a job_id immediately; poll job_status for progress and the result path. Returns output path and seed."
+    );
     json!({"tools":[
     {"name":"models","description":"List model IDs, missing components, defaults and current settings. Returns the model folder error and how to fix it when the folder is invalid","inputSchema":empty},
     {"name":"loras","description":"List LoRA IDs relative to the shared models directory","inputSchema":empty},
@@ -806,8 +819,9 @@ fn tools() -> Value {
     {"name":"upscale","description":"Upscale a local image with an upscaler model. scale 0 uses the model's native scale (RealESRGAN is 4x); Kandinsky ImageSR accepts 0 (2x), 1, 2 or 4. background true queues the job and returns a job_id immediately; poll job_status. Returns output path and dimensions.","inputSchema":{"type":"object","required":["input","model"],"additionalProperties":false,"properties":{
     "input":{"type":"string"},"model":{"type":"string"},"scale":{"type":"number"},"output":{"type":"string"},"output_dir":{"type":"string"},"format":{"type":"string"},"vram":{"type":"number"},"background":{"type":"boolean"}
     }}},
-    {"name":"generate","description":"Create or edit a local image or video. For editing supply input path. Mask white edits, black preserves. Region is [x,y,w,h] at output resolution. Output size is settings.width x settings.height in pixels, each 64-4096 and a multiple of 16; video models also require width*height*frames <= 512000000. Omitted width or height uses the model default, saved preset, or input image size. output is the destination file; output_dir is the destination folder for auto-named files. Image png/jpeg/webp, video mp4/webp/avif. background true queues the job and returns a job_id immediately; poll job_status for progress and the result path. Returns output path and seed.","inputSchema":{"type":"object","required":["model","prompt"],"additionalProperties":false,"properties":{
-    "model":{"type":"string"},"prompt":{"type":"string"},"negative":{"type":"string"},"input":{"type":"string"},"refs":{"type":"array","items":{"type":"string"},"description":"Additional reference images for reference models. For Pika/MiniMax-H3 FL2VA and LTX 2.5, supply at most one last-frame image here, with input as the first frame."},"mask":{"type":"string"},"region":{"type":"array","items":{"type":"integer"},"minItems":4,"maxItems":4},"output":{"type":"string"},"output_dir":{"type":"string"},"background":{"type":"boolean"},"settings":{"type":"object","properties":props,"additionalProperties":false}
+    {"name":"generate","description":generate_description,"inputSchema":{"type":"object","required":["model","prompt"],"additionalProperties":false,"properties":{
+    "model":{"type":"string"},"prompt":{"type":"string"},"negative":{"type":"string"},"input":{"type":"string","description":"Local image file path (preferably absolute; not a URL or base64). For Pika H3 Flex REF2VA and MiniMax-H3 REF2VA this is the first reference (<Picture 1>), followed by refs. For FL2VA and LTX 2.5 this is the first video frame. For other image models, this is the primary input image."},
+    "refs":{"type":"array","items":{"type":"string","description":"Local image file path accessible to the server (not a URL or base64)."},"description":"Additional images, in order; input is required when refs is nonempty. Pika H3 Flex REF2VA and MiniMax-H3 REF2VA: up to 8 additional references (9 total including input, the official model limit); refs[0] is <Picture 2>, refs[1] is <Picture 3>, etc. These are references, not video endpoints. For Pika/MiniMax-H3 FL2VA and LTX 2.5, provide at most one last-frame image here. Other reference-image models accept additional references according to their own capabilities."},"mask":{"type":"string"},"region":{"type":"array","items":{"type":"integer"},"minItems":4,"maxItems":4},"output":{"type":"string"},"output_dir":{"type":"string"},"background":{"type":"boolean"},"settings":{"type":"object","properties":props,"additionalProperties":false}
     }}}
     ]})
 }
