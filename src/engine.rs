@@ -575,14 +575,14 @@ impl Engine {
                 opts.tensors("ref_images", 3, &refs)?
             } else {
                 opts.tensor("init_image", 3, width, height, rgb)?;
-                if j.model.family == Family::Ltx25 {
+                if !video || j.model.family == Family::Ltx25 {
                     opts.set("strength", s.strength)?;
-                    if let Some(last) = inputs.refs.first() {
-                        opts.tensor("end_image", 3, width, height, last)?;
+                }
+                if j.model.accepts_end_frame() && let Some(last) = inputs.refs.first() {
+                    opts.tensor("end_image", 3, width, height, last)?;
+                    if j.model.family == Family::Ltx25 {
                         opts.set("sample.eta", 0.0)?;
                     }
-                } else if !video {
-                    opts.set("strength", s.strength)?
                 }
                 if let Some(mask) = &inputs.mask {
                     opts.tensor("mask_image", 1, width, height, mask)?

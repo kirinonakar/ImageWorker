@@ -239,9 +239,10 @@ impl Studio {
         let caption = 18_f32.min((cell_h - 5.).max(0.));
         let image_h = (cell_h - caption - 4.).max(1.);
         let mut grid = column().w_full().gap(px(gap));
-        for chunk in paths.chunks(cols) {
+        let endpoints = self.accepts_end_frame();
+        for (row_index, chunk) in paths.chunks(cols).enumerate() {
             let mut line = row().w_full().h(px(cell_h)).flex_none().gap(px(gap));
-            for path in chunk {
+            for (column_index, path) in chunk.iter().enumerate() {
                 let frame = self
                     .source_paint
                     .as_ref()
@@ -261,6 +262,16 @@ impl Studio {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
+                let title = if endpoints {
+                    let role = if row_index == 0 && column_index == 0 {
+                        t("첫 프레임", "First frame")
+                    } else {
+                        t("마지막 프레임", "Last frame")
+                    };
+                    format!("{role}  ·  {name}  ·  {size}")
+                } else {
+                    format!("{name}  ·  {size}")
+                };
                 let scale = ((cell_w - 2.) / iw as f32).min((image_h - 2.) / ih as f32);
                 let draw_w = (iw as f32 * scale.max(0.)).max(1.);
                 let draw_h = (ih as f32 * scale.max(0.)).max(1.);
@@ -294,7 +305,7 @@ impl Studio {
                                 ),
                         )
                         .child(
-                            label(format!("{name}   ·   {size}"))
+                            label(title)
                                 .h(px(caption))
                                 .w_full()
                                 .truncate(),

@@ -164,7 +164,7 @@ impl Studio {
             t("이미지를 선택하세요", "Select an image")
         );
         ensure!(
-            !self.ltx25() || paths.len() <= 2,
+            !self.accepts_end_frame() || paths.len() <= 2,
             t(
                 "첫 프레임과 마지막 프레임만 선택하세요",
                 "Select only the first and last frames"
@@ -185,7 +185,7 @@ impl Studio {
     }
     /// 여러 레퍼런스 선택 상태를 상태 표시줄에 반영한다.
     fn show_reference_status(&mut self) {
-        if self.ltx25() {
+        if self.accepts_end_frame() {
             self.status = self.preview_note();
             return;
         }
@@ -223,7 +223,7 @@ impl Studio {
             self.input(Some(path), cx);
             return;
         } else {
-            if self.ltx25() {
+            if self.accepts_end_frame() {
                 self.refs.clear();
             }
             self.refs.push(path);

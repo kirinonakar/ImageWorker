@@ -32,6 +32,7 @@ description: Use the ImageWorker iw.exe CLI to list models and run image generat
 | `-p, --prompt <text>` | Prompt (required; whitespace-only errors) |
 | `--negative <text>` | Empty means `worst quality, low quality, score_1, score_2, score_3, blurry, jpeg artifacts, extra limbs, mutated` |
 | `-i, --input <path>` | Input image (edit / I2V / reference) |
+| `--end-image <path>` | Last frame for Pika/MiniMax-H3 FL2VA or LTX 2.5; set the first frame with `--input`. Batch/MCP: `"input":"first.png","refs":["last.png"]`. REF2VA inputs are references, not endpoints. |
 | `--mask <path>` | White changes, black keeps, gray blends proportionally |
 | `--region x,y,w,h` | Edit rectangle in output coordinates (within output bounds) |
 | `-o, --output <path>` | Output file; an existing file is an error |

@@ -243,10 +243,11 @@ impl Studio {
                 "Editing the selected region only",
             )
             .into()
-        } else if self.ltx25() {
+        } else if self.accepts_end_frame() {
             match (&self.input, self.refs.first()) {
                 (Some(first), Some(last)) => format!(
-                    "FLF2V  ·  {} → {}",
+                    "{}  ·  {} → {}",
+                    t("첫 프레임 → 마지막 프레임", "First → last frame"),
                     first.file_name().unwrap_or_default().to_string_lossy(),
                     last.file_name().unwrap_or_default().to_string_lossy()
                 ),

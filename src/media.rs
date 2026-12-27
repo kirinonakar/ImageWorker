@@ -107,7 +107,7 @@ impl Inputs {
         let fit = |image: image::DynamicImage| -> RgbImage {
             if reference {
                 fit_reference(image).into_rgb8()
-            } else if j.model.family == Family::Ltx25 {
+            } else if j.model.accepts_end_frame() {
                 image.resize_to_fill(w, h, FilterType::Lanczos3).into_rgb8()
             } else {
                 image.resize_exact(w, h, FilterType::Lanczos3).into_rgb8()

@@ -526,9 +526,8 @@ impl Model {
     }
     /// 이미지를 열면 그 비율에 맞춰 출력 비율만 바꾸는 비디오 모델인지. 해상도(총 픽셀)는 유지한다.
     pub fn auto_aspect(&self) -> bool {
-        let id = self.id.to_lowercase();
-        (self.family == Wan22 && id.contains("i2v"))
-            || (self.family == MiniMaxH3 && id.contains("fl2va"))
+        (self.family == Wan22 && self.id.to_ascii_lowercase().contains("i2v"))
+            || self.h3_variant("fl2va")
     }
 
     fn sigmas(&self, s: &Settings) -> Option<&'static [f32]> {
@@ -557,15 +556,29 @@ impl Model {
     pub fn hires_fix_supported(&self) -> bool {
         matches!(self.family, Sdxl | Sd15)
     }
+    fn h3_variant(&self, variant: &str) -> bool {
+        self.family == MiniMaxH3
+            && self
+                .id
+                .rsplit('/')
+                .next()
+                .is_some_and(|name| name.to_ascii_lowercase().contains(variant))
+    }
+
+    /// Ordered start/end images, not a bank of interchangeable visual references.
+    pub fn accepts_end_frame(&self) -> bool {
+        self.family == Ltx25 || self.h3_variant("fl2va")
+    }
+
     pub fn multiple_inputs(&self) -> bool {
-        self.family == Ltx25 || self.reference()
+        self.accepts_end_frame() || self.reference()
     }
 
     pub fn reference(&self) -> bool {
         matches!(
             self.family,
             Ideogram46 | QwenImage21 | Flux3Klein | MiniMaxH3Image
-        ) || self.id.to_lowercase().contains("ref2va")
+        ) || self.h3_variant("ref2va")
     }
     /// 입력 이미지 유무로 확장 프롬프트 모드를 고른다.
     pub fn enhance_mode(&self, input: bool) -> EnhanceMode {
@@ -1109,7 +1122,11 @@ impl Catalog {
             if !model.video() {
                 job.region = region;
             }
-            job.system.push_str("\nThe supplied images are the visual references, in order. Ground your caption in what is actually visible and prioritize the user's requested change; don't invent unrequested differences.");
+            if model.accepts_end_frame() && job.images.len() == 2 {
+                job.system.push_str("\nThe first image is the opening frame and the second is the ending frame. Describe the requested transition in that order, grounded in the visible images.");
+            } else {
+                job.system.push_str("\nThe supplied images are the visual references, in order. Ground your caption in what is actually visible and prioritize the user's requested change; don't invent unrequested differences.");
+            }
             if job.region.is_some() {
                 job.system.push_str(" The last image is a close-up of the selected area in the first image, not another reference: apply the requested edit there.");
             }
@@ -1335,24 +1352,24 @@ impl Job {
             self.refs.is_empty() || m.multiple_inputs(),
             "{}",
             tr!(
-                "레퍼런스 이미지는 레퍼런스 모델에서만 지정할 수 있습니다",
-                "Reference images require a reference model"
+                "이 모델은 추가 입력 이미지를 지원하지 않습니다",
+                "This model does not accept additional input images"
             )
         );
         ensure!(
             self.refs.is_empty() || self.input.is_some(),
             "{}",
             tr!(
-                "첫 번째 레퍼런스 이미지는 input으로 지정하세요",
-                "Specify the first reference image as input"
+                "첫 번째 이미지를 input으로 지정하세요",
+                "Specify the first image as input"
             )
         );
         ensure!(
-            m.family != Ltx25 || self.refs.len() <= 1,
+            !m.accepts_end_frame() || self.refs.len() <= 1,
             "{}",
             tr!(
-                "LTX 2.5는 첫 프레임과 마지막 프레임만 받습니다",
-                "LTX 2.5 accepts only the first and last frames"
+                "이 모델은 첫 프레임과 마지막 프레임, 최대 두 장만 받습니다",
+                "This model accepts at most two images: the first and last frames"
             )
         );
         let edit = self.mask.is_some() || self.region.is_some();
@@ -1837,10 +1854,7 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn h3_workflow_models() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let root = dir.path();
+    fn h3_workflow_catalog(root: &Path) -> Result<Catalog> {
         for file in [
             "unet/minimax_h3_fl2va_pruned_int8_convrot",
             "unet/minimax_h3_ref2va_pruned_int8_convrot",
@@ -1857,7 +1871,14 @@ mod tests {
             fs::create_dir_all(path.parent().unwrap())?;
             fs::write(path, [])?;
         }
-        let cat = Catalog::scan(root)?;
+        Catalog::scan(root)
+    }
+
+    #[test]
+    fn h3_workflow_models() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let cat = h3_workflow_catalog(root)?;
         assert_eq!(cat.models.len(), 5);
         let cfg = Config::read_from(root)?;
         let input = root.join("input.png");
@@ -1892,6 +1913,84 @@ mod tests {
             s.steps += 1;
             assert!(m.sigmas(&s).is_none());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn h3_endpoints_and_references_are_distinct() -> Result<()> {
+        use image::{Rgb, RgbImage};
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let mut cat = h3_workflow_catalog(root)?;
+        let cfg = Config::read_from(root)?;
+        let (first, last) = (root.join("wide.png"), root.join("tall.png"));
+        let red = Rgb([220, 30, 10]);
+        let blue = Rgb([10, 30, 220]);
+        let edge = Rgb([10, 240, 10]);
+        RgbImage::from_fn(128, 64, |x, _| {
+            if (32..96).contains(&x) { red } else { edge }
+        })
+        .save(&first)?;
+        RgbImage::from_fn(64, 128, |_, y| {
+            if (32..96).contains(&y) { blue } else { edge }
+        })
+        .save(&last)?;
+        cat.moss_llm = Some(first.clone());
+        cat.moss_tokenizer = Some(last.clone());
+
+        for id in [PIKA_FL, "minimax_h3_fl2va", PIKA_REF, "minimax_h3_ref2va"] {
+            let m = cat.find(id)?;
+            let endpoints = id.contains("fl2va");
+            assert_eq!(m.accepts_end_frame(), endpoints);
+            assert_eq!(m.reference(), !endpoints);
+            let request = |input: Option<&Path>, refs: &[PathBuf]| Request {
+                model: id.into(),
+                prompt: "transition".into(),
+                input: input.map(Path::to_owned),
+                refs: refs.to_vec(),
+                ..Default::default()
+            };
+            let end = std::slice::from_ref(&last);
+            assert!(request(None, end).job(&cat, &cfg).is_err());
+            assert_eq!(
+                request(Some(&first), &[last.clone(), last.clone()])
+                    .job(&cat, &cfg)
+                    .is_err(),
+                endpoints,
+            );
+            if endpoints {
+                request(None, &[]).job(&cat, &cfg)?;
+                request(Some(&first), &[]).job(&cat, &cfg)?;
+            }
+            if id == PIKA_FL {
+                for (a, b) in [(&first, &last), (&last, &first)] {
+                    let expected = m.input_size(a).unwrap();
+                    let j = request(Some(a), std::slice::from_ref(b)).job(&cat, &cfg)?;
+                    assert_eq!((j.settings.width, j.settings.height), expected);
+                }
+            }
+            let mut req = request(Some(&first), end);
+            req.settings.insert("width".into(), 64.into());
+            req.settings.insert("height".into(), 64.into());
+            let v = media::Inputs::new(&req.job(&cat, &cfg)?)?;
+            let start = v.rgb.unwrap();
+            let finish = &v.refs[0];
+            if endpoints {
+                assert_eq!((start.dimensions(), finish.dimensions()), ((64, 64), (64, 64)));
+                assert!(start.pixels().all(|p| *p == red));
+                assert!(finish.pixels().all(|p| *p == blue));
+            } else {
+                assert_eq!((start.dimensions(), finish.dimensions()), ((128, 64), (64, 128)));
+                assert_eq!((start[(0, 0)], finish[(0, 0)]), (edge, edge));
+            }
+            let enhance = cat.enhance_with_input("transition", 0., m, Some(&first), end, None)?;
+            assert_eq!(enhance.images, [first.clone(), last.clone()]);
+            assert_eq!(
+                enhance.system.contains("opening frame and the second"),
+                endpoints
+            );
+        }
+        assert!(!cat.find(PH3)?.accepts_end_frame());
         Ok(())
     }
 

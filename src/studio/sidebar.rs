@@ -643,7 +643,7 @@ impl Studio {
 
 #[cfg(all(test, feature = "render-tests"))]
 #[core::prelude::v1::test]
-fn ltx_inputs_and_model_tags() -> Result<()> {
+fn endpoint_inputs_and_model_tags() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let first = dir.path().join("first.png");
     let last = dir.path().join("last.png");
@@ -685,9 +685,82 @@ fn ltx_inputs_and_model_tags() -> Result<()> {
         assert!(s.jobs(cx)?[0].refs.is_empty());
         s.set_references(vec![first.clone(), last.clone()], cx)?;
         let job = s.jobs(cx)?.remove(0);
-        assert_eq!(job.input, Some(first));
-        assert_eq!(job.refs, [last]);
+        assert_eq!(job.input, Some(first.clone()));
+        assert_eq!(job.refs, [last.clone()]);
         assert!(s.preview_note().contains("first.png → last.png"));
+
+        let third = dir.path().join("third.png");
+        image::RgbImage::new(128, 64).save(&third)?;
+        for id in ["pika_h3_flex_fl2va", "diffusion_models/minimax_h3_fl2va.safetensors"] {
+            model.id = id.into();
+            model.family = Family::MiniMaxH3;
+            s.cat.models = vec![model.clone()];
+            s.activate_model(0);
+            s.load(model.defaults(), cx);
+            s.input(None, cx);
+            assert!(s.reference());
+            assert_eq!(s.frames_from_duration("5", cx), Some(120)); // not LTX's 8n+1
+            assert!(s.jobs(cx)?[0].input.is_none());
+            s.set_references(vec![first.clone(), last.clone()], cx)?;
+            let job = s.jobs(cx)?.remove(0);
+            assert_eq!(job.input, Some(first.clone()));
+            assert_eq!(job.refs, [last.clone()]);
+            assert!(s.showing_references() && s.preview_note().contains("first.png → last.png"));
+            assert!(s.set_references(vec![last.clone(), third.clone(), first.clone()], cx).is_err());
+            s.toggle_reference(third.clone(), cx); // Ctrl-click replaces just the last frame
+            assert_eq!(s.jobs(cx)?[0].refs, [third.clone()]);
+            assert_eq!(s.input.as_ref(), Some(&first));
+            s.toggle_reference(first.clone(), cx);
+            assert_eq!(s.input.as_ref(), Some(&third));
+            assert!(s.jobs(cx)?[0].refs.is_empty());
+            s.toggle_reference(third.clone(), cx);
+            assert!(s.jobs(cx)?[0].input.is_none());
+        }
+        model.id = "pika_h3_flex_ref2va".into();
+        s.cat.models.push(model);
+        s.activate_model(1);
+        s.set_references(vec![first.clone(), last.clone(), third.clone()], cx)?;
+        assert_eq!(s.jobs(cx)?[0].refs, [last.clone(), third]);
+        s.activate_model(0); // no stale third reference when switching to FL2VA
+        assert_eq!(s.jobs(cx)?[0].refs, [last.clone()]);
+
+        // Exercise the actual thumbnail click handler, not just the selection helpers.
+        s.input(None, cx);
+        s.history.clear();
+        s.remember(last.clone(), false);
+        s.remember(first.clone(), false);
+        cx.notify();
+        Ok(())
+    })??;
+    for (index, control) in [(0, false), (1, true)] {
+        app.run_until_parked();
+        app.update_window(handle.into(), |_, w, cx| {
+            w.draw(cx).clear(cx);
+            let scale = w.scale_factor();
+            let mut tiles: Vec<_> = w.painted_quads().iter().filter_map(|q| {
+                let b = q.bounds;
+                (b.size.width.0 == 46. * scale && b.size.height.0 == 46. * scale)
+                    .then(|| b.center())
+            }).collect();
+            tiles.sort_by(|a,b| a.x.0.total_cmp(&b.x.0));
+            tiles.dedup();
+            assert_eq!(tiles.len(), 2, "first and last source thumbnails");
+            let position = point(px(tiles[index].x.0 / scale), px(tiles[index].y.0 / scale));
+            let modifiers = Modifiers { control, ..Default::default() };
+            for event in [
+                PlatformInput::MouseMove(MouseMoveEvent { position, modifiers, ..Default::default() }),
+                PlatformInput::MouseDown(MouseDownEvent { position, modifiers, button: MouseButton::Left, click_count: 1, ..Default::default() }),
+                PlatformInput::MouseUp(MouseUpEvent { position, modifiers, button: MouseButton::Left, click_count: 1, ..Default::default() }),
+            ] {
+                w.dispatch_event(event, cx);
+            }
+        })?;
+    }
+    handle.update(&mut app, |s, _, cx| -> Result<()> {
+        let job = s.jobs(cx)?.remove(0);
+        assert!(s.showing_references());
+        assert_eq!(job.input.as_ref(), Some(&first));
+        assert_eq!(job.refs, [last]);
         Ok(())
     })??;
     Ok(())

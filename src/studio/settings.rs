@@ -89,6 +89,10 @@ impl Studio {
 
     pub(super) fn activate_model(&mut self, i: usize) {
         self.current = i;
+        if self.cat.models[i].accepts_end_frame() {
+            // A REF2VA selection may have more images than there are endpoints.
+            self.refs.truncate(1);
+        }
         if self.cat.models[i].video() {
             self.region = None;
             self.mask = None;
@@ -168,6 +172,13 @@ impl Studio {
         }
         Ok(serde_json::from_value(v)?)
     }
+    pub(super) fn accepts_end_frame(&self) -> bool {
+        self.cat
+            .models
+            .get(self.current)
+            .is_some_and(Model::accepts_end_frame)
+    }
+
     pub(super) fn ltx25(&self) -> bool {
         self.cat
             .models
