@@ -46,7 +46,7 @@ function Test-PatchUnderlay($base, $overlay) {
 }
 $patchDir=Join-Path $PSScriptRoot 'patch'
 $patched=$false
-foreach ($name in 'stable-diffusion.patch','kandinsky.patch','hires-cfg.patch','video-offload.patch','loader-progress.patch','sage-attention.patch','prompt-enhance.patch','film.patch','cuda-attention-layout.patch','wan-single-frame.patch','sampling-speed.patch','flux-qwen.patch','srvgg.patch') {
+foreach ($name in 'stable-diffusion.patch','kandinsky.patch','hires-cfg.patch','video-offload.patch','loader-progress.patch','sage-attention.patch','prompt-enhance.patch','film.patch','cuda-attention-layout.patch','wan-single-frame.patch','sampling-speed.patch','flux-qwen.patch','srvgg.patch','msvc-build.patch') {
     $patch=Join-Path $patchDir $name
     if (!(Test-Path $patch)) { throw "Missing $patch" }
     if ((Invoke-GitQuiet @('-C', $sd, 'apply', '--reverse', '--check', $patch)) -ne 0) {

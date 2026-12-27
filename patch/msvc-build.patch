@@ -1,0 +1,116 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 666b60b..0fe57b8 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -550,4 +550,10 @@ if (SD_BUILD_EXAMPLES)
+ endif()
+
++# Keep the SD target's /EHsc- for exceptions crossing the ggml C API.
++# Subdirectories above retain CMake's default /EHsc.
++if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
++    string(REGEX REPLACE "(^| )[-/]EHsc( |$)" " " CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
++endif()
++
+
+
+diff --git a/src/conditioning/textual_inversion.cpp b/src/conditioning/textual_inversion.cpp
+index 77c5429..ebed078 100644
+--- a/src/conditioning/textual_inversion.cpp
++++ b/src/conditioning/textual_inversion.cpp
+@@ -4,4 +4,5 @@
+ #include <cinttypes>
+ #include <cstring>
++#include <limits>
+ #include <memory>
+ #include <stdexcept>
+@@ -59,16 +60,19 @@ namespace sd {
+             const int64_t rows2 = embd2 ? embd2->ne[1] : 0;
+             const int64_t total = std::max(rows, rows2);
++            if (total < 0 || total > (std::numeric_limits<int>::max)() - count)
++                throw std::runtime_error("textual inversion token count out of range for '" + source.path + "'");
++            const int end = count + static_cast<int>(total);
+             if (hidden_size2 && rows != rows2)
+                 LOG_WARN("textual inversion '%s' has unequal CLIP rows, zero-padding", source.path.c_str());
+-            values.resize((count + total) * hidden_size);
++            values.resize(end * hidden_size);
+             if (embd)
+                 memcpy(values.data() + count * hidden_size, embd->data, rows * hidden_size * sizeof(float));
+             if (hidden_size2) {
+-                values2.resize((count + total) * hidden_size2);
++                values2.resize(end * hidden_size2);
+                 if (embd2)
+                     memcpy(values2.data() + count * hidden_size2, embd2->data, rows2 * hidden_size2 * sizeof(float));
+             }
+-            token_ranges.emplace(source.path, std::pair<int, int>{count, count + total});
+-            count += int(total);
++            token_ranges.emplace(source.path, std::pair<int, int>{count, end});
++            count = end;
+             auto files = loader.dependencies();
+             dependencies.insert(dependencies.end(), files.begin(), files.end());
+diff --git a/src/core/cuda/sageattention/attn_utils.cuh b/src/core/cuda/sageattention/attn_utils.cuh
+index 858d0a8..fca5a72 100644
+--- a/src/core/cuda/sageattention/attn_utils.cuh
++++ b/src/core/cuda/sageattention/attn_utils.cuh
+@@ -168,5 +168,5 @@ namespace sageattention {
+             }
+             // ! using permutation invariance
+-            offset_Q = smem_Q.advance_offset_by_column<2>(offset_Q - (num_tiles_q * 16 * stride), iter);
++            offset_Q = smem_Q.template advance_offset_by_column<2>(offset_Q - (num_tiles_q * 16 * stride), iter);
+
+ #pragma unroll
+@@ -186,5 +186,5 @@ namespace sageattention {
+                 }
+             }
+-            offset_K = smem_K.advance_offset_by_column<2>(offset_K - (num_tiles_k * 16 * stride), iter);
++            offset_K = smem_K.template advance_offset_by_column<2>(offset_K - (num_tiles_k * 16 * stride), iter);
+         }
+
+@@ -198,5 +198,5 @@ namespace sageattention {
+                 offset_Q = smem_Q.advance_offset_by_row<16>(offset_Q);
+             }
+-            offset_Q = smem_Q.advance_offset_by_column<2>(offset_Q - (num_tiles_q * 16 * stride), iter);
++            offset_Q = smem_Q.template advance_offset_by_column<2>(offset_Q - (num_tiles_q * 16 * stride), iter);
+
+ #pragma unroll
+@@ -216,5 +216,5 @@ namespace sageattention {
+                 }
+             }
+-            offset_K = smem_K.advance_offset_by_column<2>(offset_K - (num_tiles_k * 16 * stride), iter);
++            offset_K = smem_K.template advance_offset_by_column<2>(offset_K - (num_tiles_k * 16 * stride), iter);
+         }
+
+@@ -514,5 +514,5 @@ namespace sageattention {
+                 }
+
+-                offset_V = smem_V.advance_offset_by_column<2>(offset_V, fv);
++                offset_V = smem_V.template advance_offset_by_column<2>(offset_V, fv);
+             }
+             offset_V = smem_V.advance_offset_by_row<16>(offset_V - (2 * num_tiles_v));
+@@ -545,5 +545,5 @@ namespace sageattention {
+                 }
+
+-                offset_V = smem_V.advance_offset_by_column<2>(offset_V, fv);
++                offset_V = smem_V.template advance_offset_by_column<2>(offset_V, fv);
+             }
+             offset_V = smem_V.advance_offset_by_row<16>(offset_V - (2 * num_tiles_v));
+@@ -564,5 +564,5 @@ namespace sageattention {
+                 }
+
+-                offset_V = smem_V.advance_offset_by_column<2>(offset_V, fv);
++                offset_V = smem_V.template advance_offset_by_column<2>(offset_V, fv);
+             }
+             offset_V = smem_V.advance_offset_by_row<16>(offset_V - (2 * num_tiles_v));
+@@ -822,5 +822,5 @@ namespace sageattention {
+                 offset_Q = smem_Q.advance_offset_by_row<16>(offset_Q);
+             }
+-            offset_Q = smem_Q.advance_offset_by_column<2>(offset_Q - (num_tiles_q * 16 * stride), iter);
++            offset_Q = smem_Q.template advance_offset_by_column<2>(offset_Q - (num_tiles_q * 16 * stride), iter);
+ #pragma unroll
+             for (uint32_t fk = 0; fk < num_tiles_k; fk++) {
+@@ -836,5 +836,5 @@ namespace sageattention {
+                 }
+             }
+-            offset_K = smem_K.advance_offset_by_column<2>(offset_K - (num_tiles_k * 16 * stride), iter);
++            offset_K = smem_K.template advance_offset_by_column<2>(offset_K - (num_tiles_k * 16 * stride), iter);
+         }
+         offset_Q -= (2 * num_tiles_qk_inner);
