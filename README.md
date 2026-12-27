@@ -9,13 +9,13 @@ An image and video generation app for Windows x64, built with Rust + GPUI. Infer
 ## Quick Start
 
 1. Launch `ImageWorker.exe` from the distribution folder. Keep `iw.exe`, `stable-diffusion.dll`, and `tokenizer_qwen3.5.json` in the same folder. This build targets SM120a for the RTX 50 series and requires CUDA 13 cuBLAS/cuBLASLt and the MSVC runtime.
- - The default CUDA search path is `C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0\bin\x64`. Use **CUDA path** (left of **Model Folder**) to choose another folder containing the CUDA 13 runtime DLLs, such as `...\CUDA\v13.1\bin\x64` or PyTorch's `torch\lib`, or add other install locations to `PATH`.
+ - The default CUDA search path is `C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0\bin\x64`. Use **CUDA path** (In the option) to choose another folder containing the CUDA 13 runtime DLLs, such as `...\CUDA\v13.1\bin\x64` or PyTorch's `torch\lib`, or add other install locations to `PATH`.
 2. The default model folder is `D:\ComfyUI_windows_portable\ComfyUI\models`. Change it with **Model Folder** in the toolbar, or reselect the same folder to rescan. Model families are identified by file and folder names, so renaming files may change the reported list or pairings.
 3. Click a model name on the left to search for models. **Save Model Settings** and **Restore Defaults** apply only to the current model. Enter `auto` for the sampler or scheduler to let the engine choose. A seed of `-1` is random. In sequential generation, the seed increments by 1 per image.
-4. Enter a prompt and press **Generate** or `Ctrl+Enter`. Enable **Enhance** to rewrite the prompt locally with Qwen3.5-9B before generation (from MOSS-Image textencoder), or click **Enhance now** to review it first. Click **Queue** while the prompt is being expanded to generate with the finished prompt and the settings selected at that click. With an input image selected, Enhance reads its pixels and the active model's additional references, in order; a region selection also supplies a close-up. Previews are limited to 448 px on the long edge (up to 16 views total).
-5. Outputs are saved to `output` next to the executable by default; change this with **Output Folder**. Click a thumbnail at the bottom to use it as the input for the next edit. Video and animated image thumbnails show a ▶ badge. Press `F11` to maximize or restore the window.
-6. Enter the image size in megapixels and pick an aspect ratio. **Landscape** is checked when the output is wider than it is tall. Click it to swap width and height. At 1:1 it stays unchecked; click it to choose a new ratio. The list shows presets for the current orientation, or both orientations for a square. Presets show their pixel size rounded to a multiple of 32. You can also enter a custom ratio such as `16:9` or `2.35`. See [Image Edit](#image-edit) for inputs, regions, masks, and brushes.
-7. Add multiple LoRAs and set individual strengths. For Wan 2.2, enable **High** for high-noise LoRAs. Pick LoRAs that match the model; weights from other families or special adapters may not work.
+4. Enter a prompt and press **Generate** or `Ctrl+Enter`. Enable **Enhance** to rewrite the prompt locally with Qwen3.5-9B before generation (from MOSS-Image textencoder), or click **Enhance now** to review it first. Click **Queue** while the prompt is being expanded to generate with the finished prompt and the settings selected at that click. With an input image selected, Enhance reads its pixels and the active model's additional references, in order; a region selection also supplies a close-up.
+5. Outputs are saved to `output` next to the executable by default; change this with **Output Folder**. Click a thumbnail at the bottom to use it as the input for the next edit. Press `F11` to maximize or restore the window.
+6. Enter the image size in megapixels and pick an aspect ratio. **Landscape** is checked when the output is wider than it is tall. Click it to swap width and height. Presets show their pixel size rounded to a multiple of 32. You can also enter a custom ratio such as `16:9` or `2.35`. See [Image Edit](#image-edit) for inputs, regions, masks, and brushes.
+7. Add multiple LoRAs and set individual strengths. For Wan 2.2, enable **High** for high-noise LoRAs. Pick LoRAs that match the model.
 
 ## Image Edit
 
@@ -36,12 +36,11 @@ The diffusion canvas uses the configured output size rounded to a multiple of 32
 
 - Edit the whole image, or drag a rectangle in the original view. For precise selection, use **Open Mask** with a grayscale image: white is replaced, black is preserved, and gray is blended proportionally.
 - Outside the selection, the original RGB pixels are preserved. Rectangular edits blend color and brightness gradually inside the edge, while fine lines and texture transition over a shorter distance. Leaving a small margin around the target reduces edge overlap with the original. Use PNG or lossless WebP to preserve pixels; JPEG is lossy.
-- For SDXL, Anima, MOSS, Z-Image, and Krea 2, drag a rectangle on the source or use `--region x,y,width,height` in output pixels. ImageWorker takes the crop and its surrounding context directly from the full-resolution original, enlarges small crops toward 1024×1024 pixels of working area, and samples with a mask. At the border, color and grain blend without stretching the image to connect mismatched outlines. The center keeps the generated detail. Describe the desired local detail and use Strength to control how much it changes. The result is composited back at the source image's resolution, so the saved file keeps the source size and aspect ratio. For exact preservation outside the selection, save as PNG without upscaling. Full-frame selections and file masks use the regular canvas.
+- For SDXL, Anima, MOSS, Z-Image, and Krea 2, drag a rectangle on the source. ImageWorker takes the crop and its surrounding context directly from the full-resolution original, enlarges small crops toward 1024×1024 pixels of working area, and samples with a mask. Describe the desired local detail and use Strength to control how much it changes. The result is composited back at the source image's resolution, so the saved file keeps the source size and aspect ratio. Full-frame selections and file masks use the regular canvas.
 
 ### Brush on Source
 
-Turn on **Brush** to paint black on the opened image, or select the **red outline** and drag between opposite corners to draw a hollow rectangle. The border is 0.5% of the **image’s** shorter side, rounded to the nearest pixel (minimum 3 px). Opacity starts at 100%. Each rectangle counts as one stroke.
-
+Turn on **Brush** to paint black on the opened image, or select the **red outline** and drag between opposite corners to draw a hollow rectangle.
 - Turn the brush off to select a crop; generation, Enhance, resize and upscale use the painted input without a manual save.
 - With multiple references the brush edits only the first one. The original file is never overwritten.
 - **Reset** clears all brush strokes on the current tab. The curved arrow **Undo** reverses the last stroke or reset. The disk icon **Save result** writes a separate copy.
@@ -49,7 +48,6 @@ Turn on **Brush** to paint black on the opened image, or select the **red outlin
 ### Brush on Result
 
 After an edit, **Brush** on the **Result** tab restores pixels from the input used for that edit instead of painting black. It starts at 30% opacity, independent of the source brush.
-
 - While the result brush is on, the right panel shows the restore mask cropped to the selection: white is the result, black is the original, and a semi-transparent original image is overlaid to show where you are. **Mask only** below it shows the same mask without the overlay.
 - The restore mask is also visible on **Source** unless you turn on the source brush.
 - **Reset** removes the current restoration strokes and shows the unbrushed result again. **Save result** writes the blend to a new file.
