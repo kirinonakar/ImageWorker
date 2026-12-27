@@ -126,7 +126,7 @@ impl Studio {
                             .on_click(cx.listener(|s, _, _, cx| {
                                 s.settings_open = false;
                                 s.mcp_open = false;
-                                s.open_model_editor();
+                                s.open_model_editor(cx);
                                 cx.notify()
                             })),
                     )

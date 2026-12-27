@@ -1,7 +1,7 @@
 use super::*;
 
-#[derive(Default)]
 pub(super) struct Editor {
+    search: Field,
     selected: String,
     edits: BTreeMap<String, BTreeMap<String, String>>,
     picking: bool,
@@ -50,7 +50,7 @@ pub(super) fn availability(ready: bool) -> Div {
 }
 
 impl Studio {
-    pub(super) fn open_model_editor(&mut self) {
+    pub(super) fn open_model_editor(&mut self, cx: &mut Context<Self>) {
         if self.model_editor.is_some() {
             return;
         }
@@ -63,9 +63,14 @@ impl Studio {
         else {
             return;
         };
-        let mut editor = Editor::default();
-        editor.selected = id.clone();
-        self.model_editor = Some(editor);
+        let search = field("", cx);
+        cx.observe(&search, |_, _, cx| cx.notify()).detach();
+        self.model_editor = Some(Editor {
+            search,
+            selected: id.clone(),
+            edits: BTreeMap::new(),
+            picking: false,
+        });
     }
 
     fn pick_component(&mut self, key: String, cx: &mut Context<Self>) {
@@ -144,13 +149,11 @@ impl Studio {
         } else {
             self.prefetch_selected();
         }
-        let mut editor = Editor::default();
         if self.cat.combinations.contains_key(&selected) {
-            editor.selected = selected;
-            self.model_editor = Some(editor);
+            self.model_editor.as_mut().unwrap().edits.clear();
         } else {
             self.model_editor = None;
-            self.open_model_editor();
+            self.open_model_editor(cx);
         }
         self.error = false;
         self.status = t("모델 조합을 저장했습니다", "Model files saved").into();
@@ -158,13 +161,24 @@ impl Studio {
     }
 
     pub(super) fn model_panel(&self, editor: &Editor, cx: &mut Context<Self>) -> Div {
+        let query = editor.search.read(cx).text().to_lowercase();
+        let terms: Vec<_> = query.split_whitespace().collect();
+        let models: HashMap<_, _> = self.cat.models.iter().map(|m| (&m.id, m)).collect();
+        let mut found = false;
         let mut list = column()
             .id("combos")
-            .w(relative(0.34))
-            .min_w(px(125.))
-            .h_full()
+            .flex_1()
+            .min_h_0()
             .overflow_y_scroll();
-        for (i, (id, _)) in self.cat.combinations.iter().enumerate() {
+        for (i, id) in self.cat.combinations.keys().enumerate() {
+            let matches = match models.get(id) {
+                Some(model) => sidebar::matches_model(model, &terms),
+                None => sidebar::matches_search([id], &terms),
+            };
+            if !matches {
+                continue;
+            }
+            found = true;
             let active = id == &editor.selected;
             let name = id.clone();
             let missing = self.cfg.missing_count(&self.cat, id);
@@ -198,6 +212,16 @@ impl Studio {
                     })),
             );
         }
+        if !found {
+            list = list.child(label(t("검색 결과가 없습니다", "No matches")));
+        }
+        let list = column()
+            .w(relative(0.34))
+            .min_w(px(125.))
+            .h_full()
+            .child(label(t("모델 검색", "Search models")))
+            .child(editor.search.clone())
+            .child(list);
         let id = &editor.selected;
         let mut form = column()
             .id("combo-form")

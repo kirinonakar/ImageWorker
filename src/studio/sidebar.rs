@@ -10,6 +10,18 @@ pub(super) fn matches_search<const N: usize>(fields: [&str; N], terms: &[&str]) 
         .all(|term| fields.iter().any(|field| field.contains(term)))
 }
 
+pub(super) fn matches_model(m: &Model, terms: &[&str]) -> bool {
+    terms.is_empty() || matches_search(
+        [
+            &model_family(m),
+            &m.id,
+            model_tag(m).unwrap_or_default(),
+            &format!("{:?}", m.family),
+        ],
+        terms,
+    )
+}
+
 fn model_tag(m: &Model) -> Option<&'static str> {
     if m.video() {
         Some("video")
@@ -257,16 +269,7 @@ impl Studio {
                 .overflow_y_scroll();
             if models {
                 for (i, m) in self.cat.models.iter().enumerate() {
-                    let family = model_family(m);
-                    if !matches_search(
-                        [
-                            &family,
-                            &m.id,
-                            model_tag(m).unwrap_or_default(),
-                            &format!("{:?}", m.family),
-                        ],
-                        &terms,
-                    ) {
+                    if !matches_model(m, &terms) {
                         continue;
                     }
                     let ready = self.cfg.missing_count(&self.cat, &m.id) == 0;
@@ -285,7 +288,7 @@ impl Studio {
                             .hover(|d| d.bg(rgb(0x354455)))
                             .child(
                                 row()
-                                    .child(label(family).text_color(rgb(ACCENT)))
+                                    .child(label(model_family(m)).text_color(rgb(ACCENT)))
                                     .children(model_badge(m))
                                     .when(!ready, |r| r.child(label(t("· 누락", "· missing")))),
                             )
@@ -678,6 +681,8 @@ fn endpoint_inputs_and_model_tags() -> Result<()> {
         assert_eq!(model_tag(&model), Some("edit"));
         model.family = Family::Ltx25;
         assert_eq!(model_tag(&model), Some("video"));
+        assert!(matches_model(&model, &["ltx", "2.5", "video", "dem"]));
+        assert!(!matches_model(&model, &["ltx25", "edit"]));
         s.cat.models = vec![model.clone()];
         s.load(model.defaults(), cx);
         s.prompt.update(cx, |f, cx| f.set_text("waves", cx));
