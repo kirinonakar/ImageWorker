@@ -943,12 +943,8 @@ impl Catalog {
                     part("llm_path", llm)
                 }
                 part("vae_path", vae);
-                if family == Ltx25
-                    && let Some((_, path)) = parts
-                        .iter()
-                        .find(|(name, _)| name.starts_with("ltx-2.5-latent-spatial-upscaler-x2-"))
-                {
-                    m.files.insert("ltx_spatial".into(), path.clone());
+                if family == Ltx25 {
+                    part("ltx_spatial", "ltx-2.5-latent-spatial-upscaler-x2-");
                 }
                 if family == MossImage {
                     for (key, name, file) in [
@@ -1773,8 +1769,24 @@ mod tests {
         let model = cat.find("ltx25")?;
         assert!(model.video() && model.multiple_inputs() && !model.reference());
         assert_eq!(model.files["vae_path"], conv);
-        assert!(model.files.contains_key("ltx_spatial"));
-        let cfg = Config::read_from(root)?;
+        let spatial = &model.files["ltx_spatial"];
+        let cfg = Config {
+            root: root.into(),
+            ..Default::default()
+        };
+        let edit = |value: &str| {
+            [(
+                model.id.clone(),
+                [("ltx_spatial".into(), value.into())].into(),
+            )]
+            .into()
+        };
+        let alt = "latent_upscale_models/custom.safetensors";
+        fs::write(root.join(alt), [])?;
+        let (custom, changed) = cfg.edit_files(&cat, &edit(alt))?;
+        assert_eq!(changed.find("ltx25")?.files["ltx_spatial"], root.join(alt));
+        let (_, reset) = custom.edit_files(&changed, &edit(""))?;
+        assert_eq!(&reset.find("ltx25")?.files["ltx_spatial"], spatial);
         let input = root.join("input.png");
         image::RgbImage::new(16, 9).save(&input)?;
         for count in 0..=3usize {
@@ -1796,6 +1808,15 @@ mod tests {
             s.frames = 120;
             assert!(s.validate(model).is_err());
         }
+        fs::remove_file(spatial)?;
+        let single = cfg.catalog()?;
+        assert_eq!(cfg.missing_count(&single, &model.id), 0);
+        assert!(single.find("ltx25")?.missing.is_empty());
+        assert!(
+            single.combinations[&model.id]
+                .iter()
+                .any(|r| r.key == "ltx_spatial" && r.value.is_empty())
+        );
         Ok(())
     }
 

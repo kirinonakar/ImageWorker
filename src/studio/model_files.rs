@@ -29,6 +29,10 @@ fn title(key: &str) -> &str {
         "clip_g_path" => "CLIP G",
         "vae_path" => "VAE",
         "audio_vae_path" => "Audio VAE",
+        "ltx_spatial" => t(
+            "공간 업스케일러 ×2 (선택)",
+            "Spatial upscaler ×2 (optional)",
+        ),
         "tokenizer" => "Tokenizer",
         "lora" => "LoRA",
         _ if key.starts_with("preset/") => t("저장된 LoRA", "Saved LoRA"),

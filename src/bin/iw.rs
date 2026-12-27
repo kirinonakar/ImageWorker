@@ -774,55 +774,73 @@ fn reply_text(id: &Value, result: Result<Value>) -> Value {
 }
 fn tools() -> Value {
     let empty = json!({"type":"object","properties":{},"additionalProperties":false});
-    let mut props = json!({});
-    for k in ["width", "height"] {
-        props[k] = json!({"type":"integer","minimum":64,"maximum":4096,"multipleOf":2,"description":"Final output pixels, 64-4096. LTX 2.5 with the spatial x2 model accepts even dimensions; without it, use multiples of 32. For other models use multiples of 16."})
-    }
-    for k in ["steps", "seed", "frames", "fps"] {
-        props[k] = json!({"type":"integer"})
-    }
-    for k in ["strength", "vram", "cfg", "upscale_scale"] {
-        props[k] = json!({"type":"number"})
-    }
-    for k in ["format", "sampler", "scheduler", "upscale"] {
-        props[k] = json!({"type":"string"})
-    }
-    props["tile"] = json!({"type":"boolean"});
-    props["sage"] = json!({"type":"boolean"});
-    props["batched_cfg"] = json!({"type":"boolean"});
-    props["hires_fix"] = json!({"type":"boolean"});
-    props["loras"] = json!({"type":"array","items":{"type":"object","required":["name","weight"],"properties":{"name":{"type":"string"},"weight":{"type":"number"},"high":{"type":"boolean"}}}});
+    let size = json!({"type":"integer","minimum":64,"maximum":4096,"multipleOf":2,
+        "description":"Pixels: multiples of 16. LTX 2.5: even with spatial x2, otherwise multiples of 32."});
+    let output = json!({"type":"string","description":"New file. Extension sets or must match format (.jpg = jpeg)."});
+    let output_dir = json!({"type":"string","description":"Auto-name here or in default folder. Excludes output."});
+    let background =
+        json!({"type":"boolean","description":"True: poll job_status with returned job_id."});
+    let vram = json!({"type":"number","minimum":-32,"maximum":128,"description":"GiB, 0 = auto."});
+    let scale = json!({"type":"number","minimum":0,"maximum":8,"description":"0 = native. Kandinsky ImageSR: 0 (2x), 1, 2, 4."});
+    let props = json!({
+        "width":size, "height":size,
+        "steps":{"type":"integer","minimum":1,"maximum":200},
+        "cfg":{"type":"number","minimum":0,"maximum":50},
+        "seed":{"type":"integer","minimum":-1,"description":"-1 random, otherwise fixed."},
+        "strength":{"type":"number","exclusiveMinimum":0,"maximum":1,"description":"Lower preserves more input detail."},
+        "format":{"type":"string","description":"Image: png/jpeg/webp. Video: mp4/webp/avif."},
+        "frames":{"type":"integer","minimum":2,"maximum":481,"description":"Video: width*height*frames <= 512000000. LTX 2.5 requires 8n+1, e.g. 33."},
+        "fps":{"type":"integer","minimum":1,"maximum":60},
+        "sampler":{"type":"string","minLength":1}, "scheduler":{"type":"string","minLength":1},
+        "vram":vram, "tile":{"type":"boolean","description":"VAE tiling saves VRAM."},
+        "sage":{"type":"boolean","description":"Blackwell NVFP4 attention."},
+        "batched_cfg":{"type":"boolean","description":"Uses more VRAM."},
+        "hires_fix":{"type":"boolean","description":"SDXL/SD 1.5 only: second pass at 1.5x."},
+        "loras":{"type":"array","description":"Names from loras. high: Wan 2.2 high-noise only.",
+            "items":{"type":"object","required":["name","weight"],"properties":{
+                "name":{"type":"string"},"weight":{"type":"number","minimum":-4,"maximum":4},"high":{"type":"boolean"}
+            }}},
+        "upscale":{"type":"string","description":"Post-process image with ID from upscalers."},
+        "upscale_scale":scale
+    });
     let generate_description = concat!(
-        "Create or edit a local image or video. For editing supply input path. ",
-        "For Pika H3 Flex REF2VA and MiniMax-H3 REF2VA, pass the first reference image in input and additional images in refs in order ",
-        "(official limit: 9 images total, 1 + up to 8). These are references, not first/last frames. ",
-        "Use local image file paths, preferably absolute paths accessible to the server, not URLs or base64. ",
-        "Mention <Picture 1>, <Picture 2>, etc. in the prompt to identify references in input-then-refs order. ",
-        r#"Example: {"model":"pika_h3_flex_ref2va","prompt":"The character in <Picture 1> walks through the scene in <Picture 2>.","input":"D:/images/character.png","refs":["D:/images/scene.png"]}. "#,
-        "For FL2VA (Pika/MiniMax-H3) and LTX 2.5, input is the first frame and refs contains at most one last frame. ",
-        "Mask white edits, black preserves. Region is [x,y,w,h] at output resolution. ",
-        "Output size is settings.width x settings.height in pixels, each 64-4096. Use multiples of 16 except for LTX 2.5: even sizes with the spatial x2 model, multiples of 32 without it. For LTX x2, both endpoints guide both passes and padding is cropped off before export. Video models also require width*height*frames <= 512000000. ",
-        "Omitted width or height uses the model default, saved preset, or input image size. output is the destination file; output_dir is the destination folder for auto-named files. ",
-        "Image png/jpeg/webp, video mp4/webp/avif. background true queues the job and returns a job_id immediately; poll job_status for progress and the result path. Returns output path and seed."
+        "Generate a local image or video. Returns path and seed. Use an ID from models. ",
+        r#"Example: {"model":"<id>","prompt":"A lighthouse at dawn","settings":{"width":1024,"height":1024}}. "#,
+        "Image edits require input. Add mask or region for local edits (mandatory for inpaint). ",
+        "Pika/MiniMax-H3 REF2VA uses references, not first/last frames (9 images total max). ",
+        r#"Example: {"model":"pika_h3_flex_ref2va","prompt":"<Picture 1> walks through <Picture 2>","input":"D:/images/person.png","refs":["D:/images/scene.png"]}."#
     );
     json!({"tools":[
-    {"name":"models","description":"List model IDs, missing components, defaults and current settings. Returns the model folder error and how to fix it when the folder is invalid","inputSchema":empty},
-    {"name":"loras","description":"List LoRA IDs relative to the shared models directory","inputSchema":empty},
-    {"name":"upscalers","description":"List upscaler model IDs (ESRGAN, MoSR, Kandinsky ImageSR) relative to the shared models directory","inputSchema":empty},
-    {"name":"release_memory","description":"Unload this session's GPU worker","inputSchema":empty},
-    {"name":"job_status","description":"Progress and result of a queued or finished GPU job. Returns status (queued, running, done, error, cancelled), stage, done, total and, when finished, the result with its output path.","inputSchema":{"type":"object","required":["job_id"],"additionalProperties":false,"properties":{
-    "job_id":{"type":"string"}
-    }}},
-    {"name":"job_cancel","description":"Cancel a queued or running GPU job","inputSchema":{"type":"object","required":["job_id"],"additionalProperties":false,"properties":{
-    "job_id":{"type":"string"}
-    }}},
-    {"name":"upscale","description":"Upscale a local image with an upscaler model. scale 0 uses the model's native scale (RealESRGAN is 4x); Kandinsky ImageSR accepts 0 (2x), 1, 2 or 4. background true queues the job and returns a job_id immediately; poll job_status. Returns output path and dimensions.","inputSchema":{"type":"object","required":["input","model"],"additionalProperties":false,"properties":{
-    "input":{"type":"string"},"model":{"type":"string"},"scale":{"type":"number"},"output":{"type":"string"},"output_dir":{"type":"string"},"format":{"type":"string"},"vram":{"type":"number"},"background":{"type":"boolean"}
-    }}},
-    {"name":"generate","description":generate_description,"inputSchema":{"type":"object","required":["model","prompt"],"additionalProperties":false,"properties":{
-    "model":{"type":"string"},"prompt":{"type":"string"},"negative":{"type":"string"},"input":{"type":"string","description":"Local image file path (preferably absolute; not a URL or base64). For Pika H3 Flex REF2VA and MiniMax-H3 REF2VA this is the first reference (<Picture 1>), followed by refs. For FL2VA and LTX 2.5 this is the first video frame. For other image models, this is the primary input image."},
-    "refs":{"type":"array","items":{"type":"string","description":"Local image file path accessible to the server (not a URL or base64)."},"description":"Additional images, in order; input is required when refs is nonempty. Pika H3 Flex REF2VA and MiniMax-H3 REF2VA: up to 8 additional references (9 total including input, the official model limit); refs[0] is <Picture 2>, refs[1] is <Picture 3>, etc. These are references, not video endpoints. For Pika/MiniMax-H3 FL2VA and LTX 2.5, provide at most one last-frame image here. Other reference-image models accept additional references according to their own capabilities."},"mask":{"type":"string"},"region":{"type":"array","items":{"type":"integer"},"minItems":4,"maxItems":4},"output":{"type":"string"},"output_dir":{"type":"string"},"background":{"type":"boolean"},"settings":{"type":"object","properties":props,"additionalProperties":false}
-    }}}
+        {"name":"models","description":"List IDs, families, defaults and current settings. Choose a model with missing: [].","inputSchema":empty},
+        {"name":"loras","description":"List names for settings.loras.","inputSchema":empty},
+        {"name":"upscalers","description":"List IDs for upscale or settings.upscale.","inputSchema":empty},
+        {"name":"release_memory","description":"Unload this session's GPU worker.","inputSchema":empty},
+        {"name":"job_status","description":"Poll queued/running until done (result.path), error or cancelled.","inputSchema":{
+            "type":"object","required":["job_id"],"additionalProperties":false,"properties":{"job_id":{"type":"string"}}
+        }},
+        {"name":"job_cancel","description":"Cancel a queued or running job.","inputSchema":{
+            "type":"object","required":["job_id"],"additionalProperties":false,"properties":{"job_id":{"type":"string"}}
+        }},
+        {"name":"upscale","description":"Enlarge a local image with an ID from upscalers. Default: native scale. Returns path and size.","inputSchema":{
+            "type":"object","required":["input","model"],"additionalProperties":false,"properties":{
+                "input":{"type":"string","description":"Absolute local image path."},"model":{"type":"string"},"scale":scale,
+                "output":output,"output_dir":output_dir,"format":{"type":"string","enum":["png","jpeg","webp"]},
+                "vram":vram,"background":background
+            }
+        }},
+        {"name":"generate","description":generate_description,"inputSchema":{
+            "type":"object","required":["model","prompt"],"additionalProperties":false,"properties":{
+                "model":{"type":"string"},"prompt":{"type":"string","minLength":1},
+                "negative":{"type":"string","description":"Blank uses default negative prompt."},
+                "input":{"type":"string","description":"Local path (prefer absolute, not a URL or base64). Edit source, first reference (<Picture 1>) or first frame. Wan 2.2: required for I2V, omit for T2V."},
+                "refs":{"type":"array","items":{"type":"string"},"description":"Local paths in order. Requires input. REF2VA: up to 8 additional references, refs[0] is <Picture 2>. FL2VA or LTX 2.5: at most one last-frame image. Other reference-image models: Ideogram46, QwenImage21, Flux3Klein, MiniMaxH3Image."},
+                "mask":{"type":"string","description":"Local mask path. White edits, black preserves, gray blends."},
+                "region":{"type":"array","items":{"type":"integer","minimum":0},"minItems":4,"maxItems":4,
+                    "description":"[x,y,w,h] within output pixels, w,h > 0."},
+                "output":output,"output_dir":output_dir,"background":background,
+                "settings":{"type":"object","description":"Overrides saved preset or model defaults. Set both dimensions for exact size.","properties":props,"additionalProperties":false}
+            }
+        }}
     ]})
 }
 /// 잘못된 모델 폴더를 만났을 때 함께 안내할 수정 방법.

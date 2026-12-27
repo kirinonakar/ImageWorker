@@ -61,11 +61,13 @@ impl<'a> Resolver<'a> {
             .map(|p| relative(self.root, p))
             .or_else(|| custom.cloned())
             .unwrap_or_default();
+        // LTX can run in one pass unless the user explicitly pinned an upscaler.
+        let missing = path.is_none() && (key != "ltx_spatial" || custom.is_some());
         rows.push(ModelFile {
             key: key.into(),
             value: value.clone(),
             expected: expected.into(),
-            missing: path.is_none(),
+            missing,
             custom: custom.is_some(),
         });
         match path {
@@ -73,9 +75,10 @@ impl<'a> Resolver<'a> {
             Some(p) => {
                 model.files.insert(key.into(), p);
             }
-            None => model
+            None if missing => model
                 .missing
                 .push(custom.cloned().unwrap_or_else(|| expected.into())),
+            None => {}
         }
     }
 }
