@@ -409,6 +409,51 @@ fn mcp_generate_describes_reference_inputs() -> Result<()> {
 }
 
 #[test]
+fn video_cli_and_mcp_discovery_and_validation() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let input = root.join("source.mp4");
+    fs::write(&input, [])?; // Invalid media is never opened in these validation cases.
+    let exe = env!("CARGO_BIN_EXE_iw");
+    for command in ["video-upscale", "video-interpolate"] {
+        let help = Command::new(exe).args([command, "--help"]).output()?;
+        assert!(help.status.success());
+        assert!(String::from_utf8(help.stdout)?.contains("--input"));
+        let fail = Command::new(exe).args([command, "--root"]).arg(root)
+            .arg("-i").arg(&input).arg("-o").arg(&input).output()?;
+        assert!(!fail.status.success());
+        assert!(String::from_utf8_lossy(&fail.stderr).contains("already exists"));
+    }
+    let mut proc = Command::new(exe)
+        .args(["mcp","--root"]).arg(root).env("IMAGEWORKER_HOME", root)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+    let mut requests = proc.stdin.take().unwrap();
+    writeln!(requests, "{}", json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))?;
+    for (id, name) in [(2,"video_upscale"), (3,"video_interpolate")] {
+        writeln!(requests, "{}", json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+            "params":{"name":name,"arguments":{"input":input,"output":input,"output_dir":root}}}))?;
+    }
+    drop(requests);
+    let out = proc.wait_with_output()?;
+    assert!(out.status.success());
+    let replies: Vec<Value> = String::from_utf8(out.stdout)?.lines()
+        .map(serde_json::from_str).collect::<Result<_,_>>()?;
+    assert_eq!(replies.len(), 3);
+    for (index,name) in [(1,"video_upscale"),(2,"video_interpolate")] {
+        let tools = replies[0]["result"]["tools"].as_array().unwrap();
+        let tool = tools.iter().find(|t| t["name"] == name).unwrap();
+        let schema = &tool["inputSchema"];
+        assert_eq!(schema["required"], json!(["input"]));
+        assert_eq!(schema["additionalProperties"], false);
+        assert_eq!(schema["properties"]["background"]["type"], "boolean");
+        assert_eq!(replies[index]["result"]["isError"], true);
+        assert!(replies[index]["result"]["content"][0]["text"].as_str().unwrap()
+            .contains("either output or output_dir"));
+    }
+    Ok(())
+}
+
+#[test]
 fn mcp_stays_up_when_model_folder_is_missing() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let missing = dir.path().join("missing_models");

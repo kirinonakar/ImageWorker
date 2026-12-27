@@ -5,6 +5,7 @@ use anyhow::{Context, Result, bail, ensure};
 use std::{fs, path::{Path, PathBuf}, time::SystemTime};
 use image::{GrayImage, ImageDecoder, RgbImage, imageops::FilterType, metadata::Orientation};
 mod seam;
+pub(crate) mod video_color;
 #[cfg(test)]
 mod orientation_tests;
 use std::{
@@ -1133,11 +1134,13 @@ pub(crate) fn save_video_centered(
         .args(["-c:a", "aac"]);
         sound = Some(file);
     }
-    if (w, h) != (ow, oh) {
-        cmd.args([
-            "-vf",
-            &format!("crop={ow}:{oh}:{}:{}:exact=1", (w - ow) / 2, (h - oh) / 2),
-        ]);
+    let crop = ((w, h) != (ow, oh))
+        .then(|| format!("crop={ow}:{oh}:{}:{}:exact=1", (w - ow) / 2, (h - oh) / 2));
+    if matches!(format, "mp4" | "avif") {
+        video_color::SdrColor::bt709().encode(&mut cmd, crop.as_deref(), "yuv420p");
+    } else if let Some(crop) = crop {
+        // Lossy WebP has its own fixed YUV convention; don't feed it 709 YUV.
+        cmd.args(["-vf", &crop]);
     }
     cmd.args(match format {
         "mp4" => &[

@@ -81,6 +81,7 @@ After an edit, **Brush** on the **Result** tab restores pixels from the input us
 
 The **Wiring** column shows the default file pairing for each model. Open **Model settings** in the options menu (⚙) to change the wiring manually: pick a model in the list, click a filename to choose another file from the model folder, and press **Save**. **Auto** restores the default matching, and **Close** discards unsaved changes.
 - Video encoding requires FFmpeg on `PATH`. FFmpeg also decodes AVIF input images; PNG, JPEG, GIF, and WebP are read in-process. MP4 uses H.264 with AAC when available.
+- Generated MP4 and AVIF use limited-range BT.709 conversion and matching color tags. FILM/VSR use the source color information when decoding and keep known SDR primaries and transfer in the output MP4. Their GPU workers process 8-bit RGB: tone-map PQ, HLG or Dolby Vision sources to SDR before filtering; they are rejected rather than silently relabeled. WebP keeps its own color convention.
 - Each Wan Turbo entry appears when its Lightx2v LoRA is present. Both use the matching high/low GGUF pair, scaled FP8 UMT5 XXL and Wan 2.1 VAE. The same LoRA is applied twice, with High checked at 2.5 and unchecked at 1.5. Euler with the simple scheduler and flow shift 8 runs two high-noise steps followed by two low-noise steps. Changing the total steps assigns half (rounded down) to high noise.
 - The P-H3 and two Pika workflow models appear as separate entries when their LoRA files are present. The default LoRA strength is 1, and using the default step count with the `auto` scheduler applies the workflow's manual sigma schedule. Both Pika models render 24 fps, 124 frames. Both default to 1344×768 (about 0.98 MP) when no input is provided; FL2VA scales that budget to the first frame when one is given. P-H3's separate prompt upsampler is not included.
 - Both Pika presets use `p-h3-image_text_encoder_int8_convrot.safetensors` with its built-in H3 connector. The bundled engine cannot load the block scales in the original Qwen3-VL 32B NVFP4-AWQ encoder.
@@ -124,6 +125,8 @@ Run from the distribution folder in PowerShell. `--root` temporarily overrides t
 .\iw.exe defaults z_image_turbo
 .\iw.exe generate --help
 .\iw.exe upscale -i photo.png -m RealESRGAN_x4plus.safetensors --scale 2 -o big.png
+.\iw.exe video-upscale -i clip.mp4 -o clip-2x.mp4
+.\iw.exe video-interpolate -i clip.mp4 -o clip-smooth.mp4
 .\iw.exe generate -m z_image_turbo -p "A red lighthouse by the sea" --seed 99 --count 2
 .\iw.exe generate -m juggernaut -p "A yellow sailboat" -i input.png --region 150,300,680,500 --strength 0.8 -o edit.png
 .\iw.exe generate -m sdxl-inpaint -p "A yellow sailboat" -i input.png --mask mask.png -o detail.webp
@@ -134,6 +137,8 @@ Run from the distribution folder in PowerShell. `--root` temporarily overrides t
 ```
 
 Model names can be a full ID or any unique substring. Existing files are never overwritten. Without `-o`, a unique filename is generated. When a path has no format, its extension decides the format. With `--count`, the first image resolves the seed (saved setting, `--seed`, or random for `-1`) and each following image increments it by 1, like the GUI. `--sage`, `--batched-cfg`, `--tile`, and `--vram 12` are also supported.
+
+For an existing video, `video-upscale` runs [Kandinsky VSR](#kandinsky-vsr-2-video-upscaling) (2× width and height); `video-interpolate` runs [FILM](#film-frame-interpolation) (2× average frame rate). Both produce a **new MP4** and keep the first audio track as AAC if present. Omit `-o` to auto-name in the configured output folder. The result JSON includes `path`, `width`, `height`, `frame_rate` (exact fraction) and elapsed `seconds`. No diffusion model ID is needed. Use Ctrl+C to cancel.
 
 ### Batch Mode
 
@@ -159,7 +164,15 @@ Example stdio server configuration for an MCP client. **MCP Settings** in the GU
 }
 ```
 
-The server exposes `models`, `loras`, `upscalers`, `upscale`, `generate`, `release_memory`, `job_status`, and `job_cancel`. `generate` accepts `upscale` (upscaler model ID) and `upscale_scale` in its `settings`; `upscale` takes `input`, `model`, `scale`, `output`, `output_dir`, `format`, and `vram`. `generate` arguments match the batch JSON above. Absolute paths are recommended for input and output. MCP `generate` also accepts `output` (saved file) and `output_dir` (folder for auto-named files); without them, files go to the app's output folder or the folder given by `--output-dir` at server start, and the result returns the path, seed, resolution, time, and whether the cache was reused. Models and settings are read when the server starts; restart the MCP server after changing files or presets. If the model folder is missing or invalid the server still starts: `initialize` and `tools/list` work, and `models` (and other catalog tools) return the folder path with how to fix it. Add `--root <models folder>` to `args`, for example `["--root", "D:/ComfyUI/models", "mcp"]`, to serve a different folder. `generate` and `upscale` accept `background: true` to return a `job_id` immediately; poll `job_status` for progress (`stage`, `done`, `total`) and the result path, and call `job_cancel` to stop a queued or running job. GPU work runs on one dedicated thread in request order, so read-only tools, `ping`, and `notifications/cancelled` stay responsive while a job runs; requests with `_meta.progressToken` also receive `notifications/progress`.
+For an existing local video, call `video_upscale` (Kandinsky, 2× size) or `video_interpolate` (FILM, 2× fps). Example `tools/call` parameters:
+
+```json
+{"name":"video_interpolate","arguments":{"input":"D:/clips/source.mp4","output":"D:/clips/smooth.mp4","background":true}}
+```
+
+Use either `output` (a new MP4 path) or `output_dir` (auto-name in this folder), or omit both. For long clips use `background: true`: poll `job_status` with its `job_id` until `done`, then read `result.path`. `job_cancel` cancels queued or running filters. The filters use the same FIFO GPU queue as generation.
+
+The server also exposes `models`, `loras`, `upscalers`, `upscale`, `generate`, `release_memory`, `job_status`, and `job_cancel`. `generate` accepts `upscale` (upscaler model ID) and `upscale_scale` in its `settings`; `upscale` takes `input`, `model`, `scale`, `output`, `output_dir`, `format`, and `vram`. `generate` arguments match the batch JSON above. Absolute paths are recommended for input and output. MCP `generate` also accepts `output` (saved file) and `output_dir` (folder for auto-named files); without them, files go to the app's output folder or the folder given by `--output-dir` at server start, and the result returns the path, seed, resolution, time, and whether the cache was reused. Models and settings are read when the server starts; restart the MCP server after changing files or presets. If the model folder is missing or invalid the server still starts: `initialize` and `tools/list` work, and `models` (and other catalog tools) return the folder path with how to fix it. Add `--root <models folder>` to `args`, for example `["--root", "D:/ComfyUI/models", "mcp"]`, to serve a different folder. `generate` and `upscale` accept `background: true` to return a `job_id` immediately; poll `job_status` for progress (`stage`, `done`, `total`) and the result path, and call `job_cancel` to stop a queued or running job. GPU work runs on one dedicated thread in request order, so read-only tools, `ping`, and `notifications/cancelled` stay responsive while a job runs; requests with `_meta.progressToken` also receive `notifications/progress`.
 
 ## Memory and Speed
 

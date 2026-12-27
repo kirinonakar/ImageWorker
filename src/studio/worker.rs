@@ -119,16 +119,11 @@ pub(super) fn spawn_worker(
                 }
                 Command::VideoFilter { root, cuda, input, output, upscale } => {
                     session.clear();
-                    let result = (|| {
-                        let progress = |s| send.send_blocking(Event::Progress(s)).is_ok();
-                        if upscale {
-                            let exe = std::env::current_exe()?.with_file_name("iw-vsr.exe");
-                            imageworker::film::upscale(&exe, &root, &cuda, &input, &output, &stop, progress)
-                        } else {
-                            let exe = std::env::current_exe()?.with_file_name("iw.exe");
-                            imageworker::film::interpolate(&exe, &root, &cuda, &input, &output, &stop, progress)
-                        }
-                    })();
+                    use imageworker::film::VideoFilter;
+                    let filter = if upscale { VideoFilter::Upscale } else { VideoFilter::Interpolate };
+                    let result = filter.run(&root, &cuda, &input, &output, &stop, |s| {
+                        send.send_blocking(Event::Progress(s)).is_ok()
+                    });
                     let _ = send.send_blocking(Event::VideoExported(result.map(|_| output)));
                 }
                 Command::Resize(job) => {

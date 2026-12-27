@@ -52,6 +52,7 @@ struct Video {
     height: u32,
     rate: String,
     total: u64,
+    color: crate::media::video_color::SdrColor,
 }
 
 fn probe(input: &Path, fps_multiplier: u64) -> Result<Video> {
@@ -99,6 +100,7 @@ fn probe(input: &Path, fps_multiplier: u64) -> Result<Video> {
         width: width as u32,
         height: height as u32,
         rate,
+        color: crate::media::video_color::SdrColor::from_stream(video)?,
         total: video["nb_frames"]
             .as_str()
             .and_then(|n| n.parse().ok())
@@ -184,6 +186,62 @@ pub fn find_weights(root: &Path) -> Result<std::path::PathBuf> {
             )
         })
 }
+#[derive(Debug, serde::Serialize)]
+pub struct FilterOutput {
+    pub width: u32,
+    pub height: u32,
+    /// Exact output rate, including fractional source rates.
+    pub frame_rate: String,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum VideoFilter {
+    Upscale,
+    Interpolate,
+}
+
+impl VideoFilter {
+    pub fn suffix(self) -> &'static str {
+        match self {
+            Self::Upscale => "vsr2x",
+            Self::Interpolate => "film2x",
+        }
+    }
+
+    pub fn run(
+        self,
+        root: &Path,
+        cuda: &Path,
+        input: &Path,
+        output: &Path,
+        stop: &AtomicBool,
+        progress: impl FnMut(String) -> bool + Send,
+    ) -> Result<FilterOutput> {
+        ensure!(!stop.load(Ordering::Relaxed), "Video processing cancelled");
+        let exe = std::env::current_exe()?;
+        match self {
+            Self::Upscale => upscale(
+                &exe.with_file_name("iw-vsr.exe"),
+                root,
+                cuda,
+                input,
+                output,
+                stop,
+                progress,
+            ),
+            Self::Interpolate => interpolate(
+                &exe.with_file_name("iw.exe"),
+                root,
+                cuda,
+                input,
+                output,
+                stop,
+                progress,
+            ),
+        }
+    }
+}
+
 pub fn interpolate(
     exe: &Path,
     root: &Path,
@@ -191,8 +249,8 @@ pub fn interpolate(
     input: &Path,
     output: &Path,
     stop: &AtomicBool,
-    progress: impl Fn(String) -> bool + Send,
-) -> Result<()> {
+    progress: impl FnMut(String) -> bool + Send,
+) -> Result<FilterOutput> {
     let weights = find_weights(root)?;
     let mut cmd = cuda_command(exe, cuda)?;
     cmd.arg("film-worker").arg(weights);
@@ -211,8 +269,8 @@ pub fn upscale(
     input: &Path,
     output: &Path,
     stop: &AtomicBool,
-    progress: impl Fn(String) -> bool + Send,
-) -> Result<()> {
+    progress: impl FnMut(String) -> bool + Send,
+) -> Result<FilterOutput> {
     let mut cmd = cuda_command(exe, cuda)?;
     // The native kernels expect the exact tensor layouts in the pinned release.
     // Reject partial downloads before mapping the weights in the worker.
@@ -263,14 +321,15 @@ fn run_filter(
     output: &Path,
     scale: u32,
     stop: &AtomicBool,
-    progress: impl Fn(String) -> bool + Send,
-) -> Result<()> {
+    mut progress: impl FnMut(String) -> bool + Send,
+) -> Result<FilterOutput> {
     let stage = if scale == 1 { "film" } else { "vsr" };
     let Video {
         width,
         height,
         rate,
         total,
+        color,
     } = probe(input, if scale == 1 { 2 } else { 1 })?;
     let (out_w, out_h) = (width * scale, height * scale);
     if scale == 2 {
@@ -340,23 +399,26 @@ fn run_filter(
     } else {
         "yuv444p"
     };
+    let mut encode = ffmpeg()?;
+    encode
+        .args([
+            "-y",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-s",
+            &format!("{out_w}x{out_h}"),
+            "-framerate",
+            &rate,
+            "-i",
+            "pipe:0",
+            "-i",
+        ])
+        .arg(input);
     let encoder = Process(
-        ffmpeg()?
-            .args([
-                "-y",
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                "rgb24",
-                "-s",
-                &format!("{out_w}x{out_h}"),
-                "-framerate",
-                &rate,
-                "-i",
-                "pipe:0",
-                "-i",
-            ])
-            .arg(input)
+        color
+            .encode(&mut encode, None, pix)
             .args([
                 "-map",
                 "0:v:0",
@@ -435,5 +497,9 @@ fn run_filter(
     })?;
     ensure!(ok, "Video processing cancelled");
     tmp.persist_noclobber(output)?;
-    Ok(())
+    Ok(FilterOutput {
+        width: out_w,
+        height: out_h,
+        frame_rate: rate,
+    })
 }

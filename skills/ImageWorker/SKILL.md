@@ -1,6 +1,6 @@
 ---
 name: ImageWorker CLI
-description: Use local ImageWorker (iw.exe) to generate, edit, inpaint or upscale images, render video, and batch requests.
+description: Use local ImageWorker (iw.exe) to generate, edit, inpaint or upscale images, render, upscale or interpolate video, and batch requests.
 ---
 
 # ImageWorker CLI
@@ -33,6 +33,15 @@ Use `generate` with a video model and mp4/webp/avif. Set `--frames` 2–481 and 
 - Wan 2.2 I2V requires `-i`. T2V forbids it.
 - Pika/MiniMax-H3 FL2VA and LTX 2.5 take `-i first.png` and optional `--end-image last.png`. LTX requires 8n+1 frames (e.g. 33) and dimensions divisible by 32, or even with spatial x2.
 - REF2VA uses `-i` as a reference. For multiple references use batch.
+
+For a finished video, use the dedicated filters rather than image `upscale` or `generate`:
+
+```powershell
+.\iw.exe video-upscale -i clip.mp4 -o clip-2x.mp4
+.\iw.exe video-interpolate -i clip.mp4 -o clip-smooth.mp4
+```
+
+Kandinsky VSR doubles width and height; FILM doubles average fps. Both need the local filter weights, FFmpeg and ffprobe; output is a new MP4 (first audio track retained as AAC). MCP names: `video_upscale`, `video_interpolate`. Pass an absolute local `input` and optionally a new `output` or `output_dir`. For long clips request `background:true`, poll `job_status` by `job_id` and read `result.path` when done; cancel with `job_cancel`.
 
 ## Batch
 

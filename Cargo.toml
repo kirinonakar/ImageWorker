@@ -15,7 +15,7 @@ default = ["gui"]
 gui = ["dep:gpui","dep:gpui_platform","dep:raw-window-handle","dep:rfd","windows-sys/Win32_UI_Input_KeyboardAndMouse","windows-sys/Win32_UI_Shell","windows-sys/Win32_UI_WindowsAndMessaging"]
 
 [dependencies]
-windows-sys = { version="0.61", features=["Win32_Security","Win32_System_Memory","Win32_System_Threading"] }
+windows-sys = { version="0.61", features=["Win32_Security","Win32_System_Console","Win32_System_Memory","Win32_System_Threading"] }
 raw-window-handle = { version="0.6", optional=true }
 async-channel = '2.5'
 gpui_renderer_wgpu = { version="0.3", features=["test-support"], optional=true }

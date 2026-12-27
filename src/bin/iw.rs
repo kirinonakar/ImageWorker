@@ -1,5 +1,10 @@
+#[path = "iw/video.rs"]
+mod video;
+
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
+use imageworker::film::VideoFilter;
+use video::{VideoArgs, VideoJob};
 use imageworker::{session::Session, *};
 use serde_json::{Value, json};
 use std::{
@@ -120,6 +125,10 @@ enum Cmd {
         #[arg(long, allow_negative_numbers = true)]
         vram: Option<f64>,
     },
+    /// Upscale an existing video to 2x width and height with Kandinsky VSR (MP4)
+    VideoUpscale(VideoArgs),
+    /// Double the frame rate of an existing video with FILM (MP4)
+    VideoInterpolate(VideoArgs),
     /// Read one JSON request per line, keeping the worker warm
     Batch,
     /// Check local runtime, media tools and model availability
@@ -157,6 +166,12 @@ fn main() -> Result<()> {
         return Ok(());
     }
     // MCP·배치는 잘못된 모델 폴더에서도 연결을 유지하고 요청 시점에 오류를 돌려준다.
+    // Standalone video filters need only their own weights, not a diffusion catalog.
+    match &cli.cmd {
+        Cmd::VideoUpscale(args) => return args.run_cli(VideoFilter::Upscale, &cfg),
+        Cmd::VideoInterpolate(args) => return args.run_cli(VideoFilter::Interpolate, &cfg),
+        _ => {}
+    }
     let cat = cfg.catalog();
     let mut session = Session::default();
     session.set_cuda(cfg.cuda.clone());
@@ -389,7 +404,7 @@ fn main() -> Result<()> {
                 }
             }
         }
-        Cmd::Doctor | Cmd::Worker | Cmd::FilmWorker { .. } => unreachable!(),
+        Cmd::Doctor | Cmd::Worker | Cmd::FilmWorker { .. } | Cmd::VideoUpscale(_) | Cmd::VideoInterpolate(_) => unreachable!(),
     }
     Ok(())
 }
@@ -463,6 +478,7 @@ struct GpuJob {
 enum Task {
     Generate(Job),
     Upscale(UpscaleJob),
+    Video(VideoJob),
     Release,
 }
 impl Shared {
@@ -559,6 +575,10 @@ impl Shared {
                 }
                 Task::Upscale(job) => {
                     job.output = unique_path_avoiding(job.output.clone(), &taken);
+                    Some(job.output.clone())
+                }
+                Task::Video(job) => {
+                    job.reserve_output(&taken)?;
                     Some(job.output.clone())
                 }
                 Task::Release => None,
@@ -718,6 +738,11 @@ impl Shared {
                     self.progress(&job.id, job.token.as_ref()),
                 )
             }
+            Task::Video(task) => {
+                // The standalone worker needs this GPU; do not retain a previous model in VRAM.
+                session.clear();
+                task.run(&job.cancel, self.progress(&job.id, job.token.as_ref()))
+            }
             Task::Release => {
                 session.clear();
                 Ok(json!({"released": true}))
@@ -833,7 +858,16 @@ fn tools() -> Value {
         "Pika/MiniMax-H3 REF2VA uses references, not first/last frames (9 images total max). ",
         r#"Example: {"model":"pika_h3_flex_ref2va","prompt":"<Picture 1> walks through <Picture 2>","input":"D:/images/person.png","refs":["D:/images/scene.png"]}."#
     );
+    let video_schema = json!({
+        "type":"object","required":["input"],"additionalProperties":false,"properties":{
+            "input":{"type":"string","minLength":1,"description":"Existing local video file; prefer an absolute path."},
+            "output":{"type":"string","description":"New .mp4 file; existing files are never overwritten."},
+            "output_dir":output_dir,"background":background
+        }
+    });
     json!({"tools":[
+        {"name":"video_upscale","description":"Upscale an existing video with local Kandinsky VSR: 2x width and height, same frame count and average fps. Requires the VSR model bundle, iw-vsr.exe, FFmpeg and ffprobe. H.264 MP4 with optional AAC audio. Use background:true and job_status for long clips. Returns path, width, height and frame_rate.","inputSchema":video_schema},
+        {"name":"video_interpolate","description":"Interpolate an existing video with local FILM: 2x frame count and average fps, unchanged dimensions. Requires film_net_fp32.pt in the model folder, FFmpeg and ffprobe. H.264 MP4 with optional AAC audio. Use background:true and job_status for long clips. Returns path, width, height and frame_rate.","inputSchema":video_schema},
         {"name":"models","description":"List IDs, families, defaults and current settings. Choose a model with missing: [].","inputSchema":empty},
         {"name":"loras","description":"List names for settings.loras.","inputSchema":empty},
         {"name":"upscalers","description":"List IDs for upscale or settings.upscale.","inputSchema":empty},
@@ -964,6 +998,12 @@ fn rpc(
                             args.vram,
                         )?;
                         shared.submit(gpu, Task::Upscale(job), id, background, token, cancel)
+                    }
+                    name @ ("video_upscale" | "video_interpolate") => {
+                        let args: VideoArgs = serde_json::from_value(args.clone())?;
+                        let filter = if name == "video_upscale" { VideoFilter::Upscale } else { VideoFilter::Interpolate };
+                        let job = args.job(filter, cfg)?;
+                        shared.submit(gpu, Task::Video(job), id, args.background, token, cancel)
                     }
                     "release_memory" => shared.submit(gpu, Task::Release, id, false, token, cancel),
                     "generate" => {
