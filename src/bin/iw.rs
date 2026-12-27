@@ -122,6 +122,8 @@ enum Cmd {
     },
     /// Read one JSON request per line, keeping the worker warm
     Batch,
+    /// Check local runtime, media tools and model availability
+    Doctor,
     /// MCP JSON-RPC over stdio
     Mcp,
     #[command(hide = true)]
@@ -149,6 +151,10 @@ fn main() -> Result<()> {
     }
     if let Some(dir) = cli.output_dir {
         cfg.output = dir
+    }
+    if matches!(cli.cmd, Cmd::Doctor) {
+        println!("{}", diagnostics::report(&cfg));
+        return Ok(());
     }
     // MCP·배치는 잘못된 모델 폴더에서도 연결을 유지하고 요청 시점에 오류를 돌려준다.
     let cat = cfg.catalog();
@@ -185,7 +191,7 @@ fn main() -> Result<()> {
             )?;
             println!(
                 "{}",
-                session.upscale(&job, |s| {
+                session.upscale(&job, &AtomicBool::new(false), |s| {
                     eprintln!("{s}");
                     true
                 })?
@@ -383,7 +389,7 @@ fn main() -> Result<()> {
                 }
             }
         }
-        Cmd::Worker | Cmd::FilmWorker { .. } => unreachable!(),
+        Cmd::Doctor | Cmd::Worker | Cmd::FilmWorker { .. } => unreachable!(),
     }
     Ok(())
 }
@@ -624,18 +630,14 @@ impl Shared {
         }
     }
     /// Worker progress callback: records progress for `job_status` and forwards
-    /// it as `notifications/progress`; returns false when the job is cancelled.
+    /// it as `notifications/progress`. Session handles cancellation independently.
     fn progress<'a>(
         &'a self,
         id: &'a str,
         token: Option<&'a Value>,
-        cancel: Option<&'a Arc<AtomicBool>>,
     ) -> impl FnMut(&str) -> bool + 'a {
         let mut count = 0u64;
         move |line| {
-            if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
-                return false;
-            }
             let mut words = line.split_whitespace();
             let stage = words.next().unwrap_or_default();
             let done = words.next().and_then(|w| w.parse::<i64>().ok()).unwrap_or(0);
@@ -687,13 +689,14 @@ impl Shared {
                 session.run(
                     task,
                     &job.cancel,
-                    self.progress(&job.id, job.token.as_ref(), None),
+                    self.progress(&job.id, job.token.as_ref()),
                 )
             }
             Task::Upscale(task) => {
                 session.upscale(
                     task,
-                    self.progress(&job.id, job.token.as_ref(), Some(&job.cancel)),
+                    &job.cancel,
+                    self.progress(&job.id, job.token.as_ref()),
                 )
             }
             Task::Release => {

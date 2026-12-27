@@ -9,6 +9,24 @@ pub(super) enum Pick {
 }
 
 impl Studio {
+    pub(super) fn preview_size(&self, path: &std::path::Path) -> Result<(u32, u32)> {
+        if media::is_avif(path) && self.input.as_deref() == Some(path) {
+            return self.avif_size.context("AVIF …");
+        }
+        media::dimensions(path)
+    }
+
+    pub(super) fn input_status(&self, path: &std::path::Path) -> String {
+        if !media::is_avif(path) {
+            return size_status("", path);
+        }
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        match self.avif_size {
+            Some((w, h)) => format!("{name}   ·   {w} × {h} ({}MP)", mp_text(w, h)),
+            None => format!("{name} …"),
+        }
+    }
+
     /// 하단 썸네일 목록에 경로를 추가한다. 이미 있으면 맨 앞으로 옮긴다.
     pub(super) fn remember(&mut self, path: PathBuf, video: bool) {
         self.history.retain(|(p, _)| p != &path);
@@ -52,7 +70,7 @@ impl Studio {
             if self.showing_references() {
                 self.show_reference_status();
             } else if let Some(path) = &self.input {
-                self.status = size_status("", path);
+                self.status = self.input_status(path);
             }
         } else {
             self.status.clone_from(&self.result_status);
@@ -60,6 +78,9 @@ impl Studio {
     }
 
     pub(super) fn input(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
+        self.source_seq += 1;
+        self.source_frame = None;
+        self.avif_size = None;
         self.refs.clear();
         self.source_paint = None;
         self.paint_snapshot = None;
@@ -68,7 +89,7 @@ impl Studio {
         self.brush_slider = None;
         self.overlay_drag = None;
         match &path {
-            Some(p) => self.status = size_status("", p),
+            Some(p) => self.status = self.input_status(p),
             None => {
                 // 입력을 제거하면 미리보기도 닫아 결과 이미지가 남지 않게 한다.
                 self.result = None;
@@ -92,20 +113,21 @@ impl Studio {
         self.mask = None;
         self.start = None;
         self.brush = None;
-        if !self.input.as_ref().is_some_and(|p| media::is_avif(p)) {
-            self.source_frame = None;
-        } else if let Some(p) = self.input.clone() {
-            let send = self.events.clone();
-            thread::spawn(move || {
-                if let Ok(frame) = media::load_image(&p) {
-                    let thumb = frame.thumbnail(PREVIEW_MAX, PREVIEW_MAX).into_rgba8();
-                    let _ = send.send_blocking(Event::Source(p, thumb));
-                }
-            });
-        }
         self.reset_view();
         if let Some(p) = self.input.clone() {
-            self.match_input_aspect(&p, cx);
+            if media::is_avif(&p) {
+                let send = self.events.clone();
+                let seq = self.source_seq;
+                thread::spawn(move || {
+                    let result = media::load_image(&p).map(|frame| {
+                        let size = (frame.width(), frame.height());
+                        (size, frame.thumbnail(PREVIEW_MAX, PREVIEW_MAX).into_rgba8())
+                    });
+                    let _ = send.send_blocking(Event::Source(seq, p, result));
+                });
+            } else {
+                self.match_input_aspect(&p, cx);
+            }
         }
     }
 
@@ -238,7 +260,7 @@ impl Studio {
         self.reset_view();
         if self.refs.is_empty() {
             if let Some(p) = &self.input {
-                self.status = size_status("", p);
+                self.status = self.input_status(p);
             }
         } else {
             self.show_reference_status();
@@ -355,6 +377,7 @@ fn paths_preserve_settings_after_scan_failure() -> Result<()> {
         root: home().join("missing"),
         ..Default::default()
     };
+    expected.favorites.insert("demo".into());
     expected.presets.insert("demo".into(), settings.clone());
     expected.workflows.insert(
         "saved".into(),

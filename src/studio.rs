@@ -3,6 +3,7 @@
 
 mod brush;
 mod dialogs;
+mod diagnostics;
 mod dimensions;
 mod events;
 mod footer;
@@ -74,6 +75,11 @@ enum Page {
 pub(super) struct Studio {
     cfg: Config,
     cfg_ready: bool,
+    scan_seq: u64,
+    source_seq: u64,
+    avif_size: Option<(u32, u32)>,
+    diagnostics: Option<String>,
+    diagnostic_seq: u64,
     cat: Catalog,
     current: usize,
     page: Page,
@@ -297,6 +303,11 @@ impl Studio {
             duration,
             cfg,
             cfg_ready: read_error.is_none(),
+            scan_seq: 0,
+            source_seq: 0,
+            avif_size: None,
+            diagnostics: None,
+            diagnostic_seq: 0,
             cat: Catalog::default(),
             current: 0,
             page: Page::Controls,

@@ -8,6 +8,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use walkdir::WalkDir;
+pub mod diagnostics;
 pub mod engine;
 pub mod film;
 mod ltx;
@@ -406,6 +407,8 @@ pub struct Config {
     pub model_files: BTreeMap<String, BTreeMap<String, String>>,
     #[serde(default)]
     pub last: String,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub favorites: std::collections::BTreeSet<String>,
     /// Last upscale model chosen in the editor toolbar.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub upscale: String,
@@ -432,6 +435,7 @@ impl Default for Config {
             workflows: BTreeMap::new(),
             model_files: BTreeMap::new(),
             last: String::new(),
+            favorites: Default::default(),
             upscale: String::new(),
             lang: None,
             cuda: PathBuf::new(),

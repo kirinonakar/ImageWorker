@@ -268,7 +268,9 @@ impl Studio {
                 .min_h_0()
                 .overflow_y_scroll();
             if models {
-                for (i, m) in self.cat.models.iter().enumerate() {
+                let mut models: Vec<_> = self.cat.models.iter().enumerate().collect();
+                models.sort_by_key(|(_, m)| !self.cfg.favorites.contains(&m.id));
+                for (i, m) in models {
                     if !matches_model(m, &terms) {
                         continue;
                     }
@@ -288,6 +290,25 @@ impl Studio {
                             .hover(|d| d.bg(rgb(0x354455)))
                             .child(
                                 row()
+                                    .child(div().id(("favorite", i)).px(px(4.)).cursor_pointer()
+                                        .tooltip(tip(t("즐겨찾기 전환", "Toggle favorite")))
+                                        .text_color(rgb(if self.cfg.favorites.contains(&m.id) { 0xffc857 } else { 0xa1adba }))
+                                        .child(if self.cfg.favorites.contains(&m.id) { "★" } else { "☆" })
+                                        .on_click(cx.listener(move |s, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if s.cfg_ready {
+                                                let mut cfg = s.cfg.clone();
+                                                let id = &s.cat.models[i].id;
+                                                if !cfg.favorites.remove(id) {
+                                                    cfg.favorites.insert(id.clone());
+                                                }
+                                                match cfg.save() {
+                                                    Ok(()) => s.cfg = cfg,
+                                                    Err(e) => s.fail(e),
+                                                }
+                                            }
+                                            cx.notify();
+                                        })))
                                     .child(label(model_family(m)).text_color(rgb(ACCENT)))
                                     .children(model_badge(m))
                                     .when(!ready, |r| r.child(label(t("· 누락", "· missing")))),

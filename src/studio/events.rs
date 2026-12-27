@@ -1,7 +1,9 @@
 use super::*;
 
 impl Studio {
-    pub(super) fn scan(&self, root: Option<PathBuf>) {
+    pub(super) fn scan(&mut self, root: Option<PathBuf>) {
+        self.scan_seq += 1;
+        let seq = self.scan_seq;
         let send = self.events.clone();
         // Only commit the requested root on success. Settings can change during the scan.
         let mut cfg = self.cfg.clone();
@@ -10,7 +12,7 @@ impl Studio {
                 cfg.root = path;
             }
             let result = cfg.catalog().map(|cat| (cfg.root, cat));
-            let _ = send.send_blocking(Event::Loaded(result));
+            let _ = send.send_blocking(Event::Loaded(seq, result));
         });
     }
     /// Read the final saved image once, not the sampler size or the preview thumbnail.
@@ -28,9 +30,14 @@ impl Studio {
     }
 
     pub(super) fn event(&mut self, event: Event, cx: &mut Context<Self>) {
+        match &event {
+            Event::Loaded(seq, _) if *seq != self.scan_seq => return,
+            Event::Diagnostics(seq, _) if *seq != self.diagnostic_seq || self.diagnostics.is_none() => return,
+            _ => {}
+        }
         if !matches!(
             event,
-            Event::VideoInfo(..) | Event::Poster(..) | Event::Source(..) | Event::Cleared | Event::Status(..) | Event::Enhanced(..)
+            Event::Diagnostics(..) | Event::VideoInfo(..) | Event::Poster(..) | Event::Source(..) | Event::Cleared | Event::Status(..) | Event::Enhanced(..)
         ) {
             self.error = false;
         }
@@ -56,8 +63,22 @@ impl Studio {
 
             Event::Video(seq, path, result) => self.video_ready(seq, path, result, cx),
 
-            Event::Source(path, mut image) => {
-                if self.input.as_ref() == Some(&path) {
+            Event::Diagnostics(_, report) => self.diagnostics = Some(report),
+            Event::Source(seq, path, result) => {
+                if seq == self.source_seq && self.input.as_ref() == Some(&path) {
+                    let (size, mut image) = match result {
+                        Ok(data) => data,
+                        Err(e) => {
+                            self.fail(e);
+                            cx.notify();
+                            return;
+                        }
+                    };
+                    self.avif_size = Some(size);
+                    if self.source && !self.busy && !self.showing_references() && !self.error && self.mask.is_none() {
+                        self.status = self.input_status(&path);
+                    }
+                    self.match_input_aspect(&path, cx);
                     for pixel in image.pixels_mut() {
                         pixel.0.swap(0, 2);
                     }
@@ -67,7 +88,7 @@ impl Studio {
                     ));
                 }
             }
-            Event::Loaded(Ok((root, cat))) => {
+            Event::Loaded(_, Ok((root, cat))) => {
                 let root_changed = self.cfg.root != root;
                 self.cfg.root = root;
                 self.current = cat
@@ -94,7 +115,7 @@ impl Studio {
                     self.fail(e)
                 }
             }
-            Event::Loaded(Err(e)) => self.fail(e),
+            Event::Loaded(_, Err(e)) => self.fail(e),
             Event::Progress(s) => {
                 let mut words = s.split_whitespace();
                 let stage = words.next().unwrap_or_default();
@@ -274,4 +295,34 @@ impl Studio {
         self.status = format!("{e:#}");
         self.error = true
     }
+}
+
+#[cfg(all(test, feature = "render-tests"))]
+#[core::prelude::v1::test]
+fn stale_scan_and_avif_results_are_ignored() -> Result<()> {
+    let mut app = HeadlessAppContext::new(gpui_platform::current_platform(true).text_system());
+    let handle = app.open_window(size(px(1240.), px(850.)), |_, cx| {
+        cx.new(|cx| Studio::with_config(Err(anyhow::anyhow!("test")), cx))
+    })?;
+    handle.update(&mut app, |s, _, cx| {
+        let root = s.cfg.root.clone();
+        s.scan_seq = 2;
+        s.error = false;
+        s.event(Event::Loaded(1, Ok((root.join("old"), Catalog::default()))), cx);
+        s.event(Event::Loaded(1, Err(anyhow::anyhow!("stale"))), cx);
+        assert_eq!(s.cfg.root, root);
+        assert!(!s.error);
+        s.event(Event::Loaded(2, Err(anyhow::anyhow!("current"))), cx);
+        assert_eq!(s.status, "current");
+        let path = PathBuf::from("test.avif");
+        s.input = Some(path.clone());
+        s.source_seq = 4;
+        s.event(Event::Source(3, path.clone(), Ok(((1, 1), image::RgbaImage::new(1, 1)))), cx);
+        assert!(s.avif_size.is_none());
+        s.event(Event::Source(4, path.clone(), Ok(((4096, 2048), image::RgbaImage::new(2, 1)))), cx);
+        assert_eq!(s.preview_size(&path).unwrap(), (4096, 2048));
+        assert!(s.input_status(&path).contains("4096 × 2048"));
+        assert!(s.source_frame.is_some());
+    })?;
+    Ok(())
 }

@@ -5,6 +5,9 @@ impl Studio {
         if let Some(editor) = &self.model_editor {
             return self.model_panel(editor, cx);
         }
+        if let Some(report) = &self.diagnostics {
+            return self.diagnostic_panel(report, cx);
+        }
         if self.mcp_open {
             return self.mcp_panel(cx);
         }
@@ -255,7 +258,7 @@ impl Studio {
                             .filter(|(p, _)| p == path)
                             .map(|(_, frame)| frame.clone())
                     });
-                let dims = media::dimensions(path);
+                let dims = self.preview_size(path);
                 let (iw, ih) = dims.as_ref().map(|(w, h)| (*w, *h)).unwrap_or((1, 1));
                 let size = dims.map(|(w, h)| format!("{w} × {h}")).unwrap_or_default();
                 let name = path

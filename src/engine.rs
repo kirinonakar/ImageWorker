@@ -453,7 +453,7 @@ impl Engine {
         *self.cancel.ctx.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.ctx = None;
     }
-    pub fn run(&mut self, j: &Job) -> Result<serde_json::Value> {
+    pub fn run(&mut self, j: &Job, cancel: &AtomicBool) -> Result<serde_json::Value> {
         j.validate()?;
         self.text_ctx = None;
         fs::create_dir_all(j.output.parent().unwrap())?;
@@ -703,6 +703,7 @@ impl Engine {
                     // Upscaling has no cooperative cancellation, so mark the stage
                     // for the caller to stop the worker as before.
                     report("upscale", 0, 0);
+                    ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
                     let (rgb, _) = self
                         .upscale_image(ups, pixels.to_rgb8(), s.vram)
                         .with_context(|| {
@@ -712,6 +713,7 @@ impl Engine {
                                 j.output.display()
                             )
                         })?;
+                    ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
                     rgb.into()
                 }
                 None => pixels,
@@ -729,12 +731,14 @@ impl Engine {
     }
 
     /// Upscales one image with an upscaler model chosen from the catalog.
-    pub fn upscale(&mut self, j: &UpscaleJob) -> Result<serde_json::Value> {
+    pub fn upscale(&mut self, j: &UpscaleJob, cancel: &AtomicBool) -> Result<serde_json::Value> {
         j.validate()?;
         self.text_ctx = None;
         fs::create_dir_all(j.output.parent().unwrap())?;
         let image = media::load_image(&j.input)?.to_rgb8();
+        ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
         let (pixels, scale) = self.upscale_image(&j.upscale, image, j.vram)?;
+        ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
         let metadata = serde_json::json!({
             "width": pixels.width(),
             "height": pixels.height(),

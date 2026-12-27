@@ -245,7 +245,7 @@ impl Studio {
         h: f32,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let ratio = media::dimensions(path)
+        let ratio = self.preview_size(path)
             .map(|(x, y)| x as f32 / y as f32)
             .unwrap_or(1.);
         let (pw, ph) = (w.min(h * ratio), h.min(w / ratio));
@@ -291,7 +291,7 @@ impl Studio {
                     .size_full()
                     .object_fit(ObjectFit::Fill)
                     .into_any_element(),
-                None if self.loading_animation(path) => div().into_any_element(),
+                None if media::is_avif(path) || self.loading_animation(path) => div().into_any_element(),
                 None => img(path.clone())
                     .size_full()
                     .object_fit(ObjectFit::Fill)

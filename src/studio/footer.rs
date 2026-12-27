@@ -83,6 +83,7 @@ impl Studio {
                             .or_else(|| self.thumbs.get(p));
                         match frame {
                             Some(frame) => style(img(frame.clone())).into_any_element(),
+                            None if media::is_avif(p) && self.input.as_ref() == Some(p) => div().into_any_element(),
                             None if video || self.loading_animation(p) => row()
                                 .justify_center()
                                 .size_full()

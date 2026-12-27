@@ -196,7 +196,10 @@ impl Studio {
         let Some(model) = self.cat.models.get(self.current).filter(|m| m.video()) else {
             return;
         };
-        let (iw, ih) = match media::dimensions(path) {
+        if media::is_avif(path) && self.avif_size.is_none() {
+            return;
+        }
+        let (iw, ih) = match self.preview_size(path) {
             Ok(size) => size,
             Err(e) => {
                 self.fail(e);
@@ -237,7 +240,7 @@ impl Studio {
             self.set_video_input_aspect(&path, cx);
             return;
         }
-        let (w, h) = match media::dimensions(&path) {
+        let (w, h) = match self.preview_size(&path) {
             Ok((w, h)) => {
                 let scale = (4096. / (w.max(h) as f32)).min(1.);
                 (snap32(w as f32 * scale), snap32(h as f32 * scale))

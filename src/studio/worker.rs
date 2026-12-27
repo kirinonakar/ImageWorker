@@ -32,11 +32,12 @@ pub(super) enum Command {
     Reset,
 }
 pub(super) enum Event {
-    Loaded(Result<(PathBuf, Catalog)>),
+    Loaded(u64, Result<(PathBuf, Catalog)>),
     Progress(String),
     VideoInfo(PathBuf, media::VideoInfo),
     Poster(PathBuf, image::RgbaImage),
-    Source(PathBuf, image::RgbaImage),
+    Source(u64, PathBuf, Result<((u32, u32), image::RgbaImage)>),
+    Diagnostics(u64, String),
     Done(Result<(Value, bool)>, Option<PathBuf>, bool),
     Enhanced(u64, Result<String>),
     Upscaled(Result<Value>, PathBuf, bool),
@@ -106,9 +107,8 @@ pub(super) fn spawn_worker(
                 }
                 Command::Upscale(job, from_result) => {
                     let input = job.input.clone();
-                    let result = session.upscale(&job, |s| {
+                    let result = session.upscale(&job, &stop, |s| {
                         send.send_blocking(Event::Progress(s.into())).is_ok()
-                            && !stop.load(Ordering::Relaxed)
                     });
                     let _ = send.send_blocking(Event::Upscaled(result, input, from_result));
                 }

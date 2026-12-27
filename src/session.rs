@@ -67,7 +67,7 @@ pub fn worker() -> Result<()> {
         if let Some(job) = value.get("upscale_job") {
             let job: UpscaleJob = serde_json::from_value(job.clone())?;
             let start = Instant::now();
-            let result = match engine.upscale(&job) {
+            let result = match engine.upscale(&job, &cancel) {
                 Ok(mut info) => {
                     info["path"] = json!(job.output);
                     info["seconds"] = start.elapsed().as_secs_f64().into();
@@ -86,7 +86,7 @@ pub fn worker() -> Result<()> {
         }
         let j: Job = serde_json::from_value(value)?;
         let start = Instant::now();
-        let outcome = engine.run(&j);
+        let outcome = engine.run(&j, &cancel);
         let stopped = cancel.swap(false, Ordering::SeqCst);
         let result = match outcome {
             Ok(mut info) => {
@@ -164,7 +164,7 @@ impl Session {
         }
         self.process.is_some()
     }
-    fn spawn(&mut self) -> Result<()> {
+    pub(crate) fn worker_command(&self) -> Result<Command> {
         let exe = std::env::current_exe()?.with_file_name("iw.exe");
         let cuda = if self.cuda.as_os_str().is_empty() {
             PathBuf::from(DEFAULT_CUDA)
@@ -175,14 +175,18 @@ impl Session {
         paths.extend(std::env::split_paths(
             &std::env::var_os("PATH").unwrap_or_default(),
         ));
-        let mut child = Command::new(exe)
-            .arg("worker")
+        let mut command = Command::new(exe);
+        command.arg("worker")
             .env("PATH", std::env::join_paths(paths)?)
             .env(
                 "IMAGEWORKER_LANG",
                 if crate::english() { "en" } else { "ko" },
             )
-            .creation_flags(0x08000000)
+            .creation_flags(0x08000000);
+        Ok(command)
+    }
+    fn spawn(&mut self) -> Result<()> {
+        let mut child = self.worker_command()?
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -201,7 +205,7 @@ impl Session {
         &mut self,
         job: &Job,
         cancel: &AtomicBool,
-        mut update: impl FnMut(&str) -> bool,
+        update: impl FnMut(&str) -> bool,
     ) -> Result<Value> {
         job.validate()?;
         ensure!(
@@ -212,6 +216,28 @@ impl Session {
                 "FFmpeg must be on PATH. Install it before starting video generation"
             )
         );
+        self.image_request(job, false, cancel, update)
+    }
+
+    pub fn upscale(
+        &mut self,
+        job: &UpscaleJob,
+        cancel: &AtomicBool,
+        update: impl FnMut(&str) -> bool,
+    ) -> Result<Value> {
+        job.validate()?;
+        self.image_request(&json!({ "upscale_job": job }), true, cancel, update)
+    }
+
+    fn image_request(
+        &mut self,
+        job: &impl serde::Serialize,
+        standalone_upscale: bool,
+        cancel: &AtomicBool,
+        mut update: impl FnMut(&str) -> bool,
+    ) -> Result<Value> {
+        ensure!(!cancel.load(Ordering::Relaxed), "{}", crate::tr!("취소됨", "Cancelled"));
+        let upscaling = AtomicBool::new(standalone_upscale);
         if !self.active() {
             self.spawn()?;
         }
@@ -228,20 +254,32 @@ impl Session {
         let outcome = thread::scope(|scope| -> Result<Value> {
             let stdin = p.stdin.clone();
             let finished = &finished;
-            scope.spawn(move || forward_cancel(stdin, cancel, finished));
+            let child = &mut p.child;
+            let stage = &upscaling;
+            scope.spawn(move || {
+                forward_cancel(stdin, cancel, finished);
+                // ESRGAN has no cooperative stop. Allow DGL to return cleanly
+                // before terminating a worker blocked inside native upscale.
+                let deadline = Instant::now() + Duration::from_millis(300);
+                while !finished.load(Ordering::Relaxed) {
+                    if stage.load(Ordering::Relaxed) && Instant::now() >= deadline {
+                        let _ = child.kill();
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+            });
             let _done = Finish(finished);
             let mut line = String::new();
-            let mut upscaling = false;
             loop {
                 line.clear();
                 if p.stdout.read_line(&mut line)? == 0 {
-                    let status = p.child.wait()?;
+                    ensure!(!cancel.load(Ordering::Relaxed), "{}", crate::tr!("취소됨", "Cancelled"));
                     bail!(
                         "{}",
                         crate::tr!(
-                            "CUDA 작업 프로세스 종료 {}. DLL과 CUDA 설치를 확인하세요",
-                            "CUDA worker process exited {}. Check the DLL and CUDA installation",
-                            status
+                            "CUDA 작업 프로세스 종료. DLL과 CUDA 설치를 확인하세요",
+                            "CUDA worker process exited. Check the DLL and CUDA installation"
                         )
                     )
                 }
@@ -260,11 +298,7 @@ impl Session {
                 if let Some((_, s)) = line.split_once("@progress ") {
                     let s = s.trim();
                     if s.split_whitespace().next() == Some("upscale") {
-                        upscaling = true;
-                    }
-                    // 업스케일 단계는 협조 취소가 없으므로 예전처럼 워커를 종료한다.
-                    if upscaling && cancel.load(Ordering::Relaxed) {
-                        bail!("{}", crate::tr!("취소됨", "Cancelled"))
+                        upscaling.store(true, Ordering::Relaxed);
                     }
                     ensure!(update(s), "{}", crate::tr!("취소됨", "Cancelled"))
                 }
@@ -274,51 +308,10 @@ impl Session {
             p.last = Instant::now();
             self.process = Some(p);
         }
+        if outcome.is_err() && cancel.load(Ordering::Relaxed) {
+            bail!("{}", crate::tr!("취소됨", "Cancelled"));
+        }
         outcome
-    }
-    pub fn upscale(&mut self, job: &UpscaleJob, mut update: impl FnMut(&str) -> bool) -> Result<Value> {
-        job.validate()?;
-        if !self.active() {
-            self.spawn()?;
-        }
-        let mut p = self.process.take().unwrap();
-        {
-            let mut stdin = p.stdin.lock().unwrap_or_else(|e| e.into_inner());
-            serde_json::to_writer(&mut *stdin, &json!({ "upscale_job": job }))?;
-            stdin.write_all(b"\n")?;
-            stdin.flush()?;
-        }
-        let mut line = String::new();
-        loop {
-            line.clear();
-            if p.stdout.read_line(&mut line)? == 0 {
-                let status = p.child.wait()?;
-                bail!(
-                    "{}",
-                    crate::tr!(
-                        "CUDA 작업 프로세스 종료 {}. DLL과 CUDA 설치를 확인하세요",
-                        "CUDA worker process exited {}. Check the DLL and CUDA installation",
-                        status
-                    )
-                )
-            }
-            if let Some((_, body)) = line.split_once("@result ") {
-                let result: Value = serde_json::from_str(body)?;
-                if let Some(error) = result.get("error") {
-                    bail!("{}", error.as_str().unwrap_or("upscale failed"))
-                }
-                p.last = Instant::now();
-                self.process = Some(p);
-                return Ok(result);
-            }
-            if let Some((_, s)) = line.split_once("@progress ") {
-                ensure!(
-                    update(s.trim()),
-                    "{}",
-                    crate::tr!("취소됨", "Cancelled")
-                )
-            }
-        }
     }
     pub fn generate_text(&mut self, job: &TextJob, cancel: &AtomicBool) -> Result<String> {
         if !self.active() {
@@ -373,4 +366,41 @@ impl Session {
         }
         outcome
     }
+}
+
+#[test]
+fn cancel_upscale_without_progress() -> Result<()> {
+    const CHILD: &str = "IW_SILENT_UPSCALE_TEST";
+    if std::env::var_os(CHILD).is_some() {
+        thread::sleep(Duration::from_secs(5));
+        return Ok(());
+    }
+    let mut child = Command::new(std::env::current_exe()?)
+        .arg("session::cancel_upscale_without_progress")
+        .env(CHILD, "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut session = Session {
+        process: Some(Process {
+            stdin: Arc::new(Mutex::new(child.stdin.take().unwrap())),
+            stdout: BufReader::new(child.stdout.take().unwrap()),
+            child,
+            last: Instant::now(),
+        }),
+        ..Default::default()
+    };
+    let cancel = AtomicBool::new(false);
+    let start = Instant::now();
+    let error = thread::scope(|scope| {
+        scope.spawn(|| {
+            thread::sleep(Duration::from_millis(100));
+            cancel.store(true, Ordering::Relaxed);
+        });
+        session.image_request(&json!({}), true, &cancel, |_| true).unwrap_err()
+    });
+    assert_eq!(error.to_string(), crate::tr!("취소됨", "Cancelled"));
+    assert!(start.elapsed() < Duration::from_secs(3));
+    assert!(!session.active());
+    Ok(())
 }

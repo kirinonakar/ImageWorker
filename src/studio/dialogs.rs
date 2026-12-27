@@ -126,6 +126,7 @@ impl Studio {
                             .on_click(cx.listener(|s, _, _, cx| {
                                 s.settings_open = false;
                                 s.mcp_open = false;
+                                s.diagnostics = None;
                                 s.open_model_editor(cx);
                                 cx.notify()
                             })),
@@ -135,7 +136,18 @@ impl Studio {
                             .on_click(cx.listener(|s, _, _, cx| {
                                 s.settings_open = false;
                                 s.model_editor = None;
+                                s.diagnostics = None;
                                 s.mcp_open = true;
+                                cx.notify()
+                            })),
+                    )
+                    .child(
+                        menu_item("menu-diagnostics", t("환경 진단", "Diagnostics"), self.diagnostics.is_some())
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.settings_open = false;
+                                s.mcp_open = false;
+                                s.model_editor = None;
+                                s.check_environment();
                                 cx.notify()
                             })),
                     )

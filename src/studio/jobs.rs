@@ -461,7 +461,7 @@ impl Studio {
             "리사이즈 크기를 MP로 입력하세요 (예: 2)",
             "Enter the resize size in MP (e.g. 2)",
         ))?;
-        let (iw, ih) = media::dimensions(&source)?;
+        let (iw, ih) = self.preview_size(&source)?;
         // 목표 크기는 32의 배수로 맞춘다.
         let (width, height) = size_from(mp, iw as f32, ih as f32);
         let format = if matches!(self.settings.format.as_str(), "png" | "jpeg" | "webp") {
