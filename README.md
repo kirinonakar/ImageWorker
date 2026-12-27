@@ -96,7 +96,9 @@ The **Wiring** column shows the default file pairing for each model. Open **Mode
 
 ### Kandinsky VSR 2× video upscaling
 
-Open a video or select a video result, then click **Upscale 2× (Kandinsky VSR)**. The new H.264 MP4 appears in history. It preserves the frame count, uses the source average frame rate and encodes the first audio track as AAC. The worker processes overlapping 33-frame windows. Input is limited to 2,088,960 pixels after alignment and padding.
+Open a video or select a video result, then click **Upscale 2× (Kandinsky VSR)**. The new H.264 MP4 appears in history. It preserves the frame count, uses the source average frame rate and encodes the first audio track as AAC. The worker processes 65-frame windows with a 17-frame overlap. It keeps the previous output for the first five shared frames, then blends predictions for the same timestamps with a cosine ramp. Input is limited to 2,088,960 pixels after alignment and padding.
+
+The build restores `native/vsr` from a pinned revision and applies `patch/vsr.patch`. Run `.\vsr\build.ps1` to rebuild only the worker or `.\build.ps1` to also update `dist`. The GGUF adapter and streaming worker live under `vsr/` outside the disposable checkout.
 
 The [native CUDA engine](https://github.com/tummypics/kandinsky-vsr-2.0-cpp-engine) runs in **iw-vsr.exe** with no Python runtime. The supplied build targets SM 120 and requires CUDA 13 cuBLAS, FFmpeg and ffprobe. The GGUF loader converts the Q8_0 weights to the engine’s rotated INT8 and floating-point formats in memory. The native engine uses the 2× branch only.
 

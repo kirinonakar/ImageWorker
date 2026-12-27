@@ -61,27 +61,7 @@ if ($RebuildNative -or $patched -or !(Test-Path native/cuda/bin/stable-diffusion
 }
 New-Item -ItemType Directory -Force target/release | Out-Null
 Copy-Item native/cuda/bin/stable-diffusion.dll target/release/
-$vsr='native/vsr'
-$vsrCommit='42866a0eea0ffb1e8fe1c36426fbf8af8f76eb72'
-if (!(Test-Path $vsr)) {
-    git clone --no-checkout https://github.com/tummypics/kandinsky-vsr-2.0-cpp-engine $vsr
-    if ($LASTEXITCODE) { throw "Failed to download Kandinsky VSR engine" }
-    git -C $vsr checkout --detach $vsrCommit
-    if ($LASTEXITCODE) { throw "Failed to select Kandinsky VSR revision" }
-}
-if ((git -C $vsr rev-parse HEAD) -ne $vsrCommit) { throw "Expected VSR revision $vsrCommit" }
-$patch=Join-Path $patchDir 'vsr.patch'
-$worker='target/release/iw-vsr.exe'
-$compileVsr=$RebuildNative -or !(Test-Path $worker)
-if (Invoke-GitQuiet @('-C',$vsr,'apply','--reverse','--check',$patch)) {
-    git -C $vsr apply $patch
-    if ($LASTEXITCODE) { throw "Failed to apply VSR GGUF patch" }
-    $compileVsr=$true
-}
-if ($compileVsr -or (Get-Item vsr/*,$patch | Where-Object LastWriteTimeUtc -gt (Get-Item $worker).LastWriteTimeUtc)) {
-    & .\vsr\build.cmd
-    if ($LASTEXITCODE) { throw "Kandinsky VSR CUDA build failed" }
-}
+& .\vsr\build.ps1 -RebuildNative:$RebuildNative
 $tok='target/release/tokenizer_qwen3.5.json'
 if (!(Test-Path $tok)) {
     curl.exe -fsSL --retry 2 -o $tok https://huggingface.co/OpenMOSS-Team/MOSS-Image-Base/resolve/main/tokenizer/tokenizer.json
@@ -97,7 +77,7 @@ cargo build --release --locked
 if ($LASTEXITCODE) { throw "Rust build failed" }
 New-Item -ItemType Directory -Force dist | Out-Null
 Copy-Item target/release/ImageWorker.exe,target/release/iw.exe,target/release/stable-diffusion.dll,$tok,LICENSE,README.md dist/
-Copy-Item $worker,setup-vsr.ps1 dist/
+Copy-Item target/release/iw-vsr.exe,setup-vsr.ps1 dist/
 Copy-Item native/vsr/third_party/nlohmann/LICENSE.MIT dist/LICENSE-json.txt
 Copy-Item native/sd/LICENSE dist/LICENSE-sd.txt
 Copy-Item native/sd/ggml/LICENSE dist/LICENSE-ggml.txt

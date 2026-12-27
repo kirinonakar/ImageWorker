@@ -55,6 +55,7 @@ fn film_weights_follow_the_selected_root() -> Result<()> {
 fn kandinsky_video() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let input = dir.path().join("video.mp4");
+    // 114 frames exercise two full windows and one final frame beyond their union.
     let root = std::path::PathBuf::from(std::env::var_os("IW_MODEL_ROOT").unwrap());
     assert!(
         std::process::Command::new("ffmpeg")
@@ -64,11 +65,11 @@ fn kandinsky_video() -> Result<()> {
                 "-f",
                 "lavfi",
                 "-i",
-                "testsrc2=s=160x96:r=24000/1001:d=1.5",
+                "testsrc2=s=160x96:r=24000/1001:d=4.75",
                 "-f",
                 "lavfi",
                 "-i",
-                "sine=d=1.5"
+                "sine=d=4.75"
             ])
             .arg(&input)
             .status()?
@@ -96,7 +97,7 @@ fn kandinsky_video() -> Result<()> {
     let video = &data["streams"][0];
     assert_eq!(video["width"], 160 * scale);
     assert_eq!(video["height"], 96 * scale);
-    assert_eq!(video["nb_frames"], "36");
+    assert_eq!(video["nb_frames"], "114");
     assert_eq!(video["avg_frame_rate"], "24000/1001");
     assert_eq!(data["streams"][1]["codec_type"], "audio");
 
