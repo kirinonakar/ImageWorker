@@ -160,9 +160,12 @@ impl Studio {
         let Some((first, rest)) = paths.split_first() else {
             return Ok(());
         };
-        if !paths.iter().any(|p| film::is_video(p)) {
+        let mixed = paths.iter().any(|p| film::is_video(p));
+        if !mixed {
             if !rest.is_empty() && self.reference() {
-                return self.set_references(paths.to_vec(), cx);
+                self.set_references(paths.to_vec(), cx)?;
+                self.record_files(paths, cx);
+                return Ok(());
             }
         } else {
             // 혼합 선택은 각 파일을 독립된 원본으로 취급한다.
@@ -179,7 +182,10 @@ impl Studio {
                 }
             }
         }
-        self.set_image(first.clone(), false, cx)
+        self.set_image(first.clone(), false, cx)?;
+        let count = if mixed { paths.len().min(12) } else { 1 };
+        self.record_files(&paths[..count], cx);
+        Ok(())
     }
 
     pub(super) fn select_source_video(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -333,7 +339,7 @@ impl Studio {
                 Err(_) => return,
             };
             let _ = this.update(cx, |s, cx| {
-                if matches!(kind, Pick::Image(false)) && picked.len() > 1 && s.reference() {
+                if matches!(kind, Pick::Image(false)) {
                     if let Err(e) = s.open_media(&picked, cx) {
                         s.fail(e)
                     }

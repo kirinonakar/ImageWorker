@@ -57,9 +57,10 @@ impl Studio {
                 cx.notify()
             }))
             .capture_key_down(cx.listener(|s, event: &KeyDownEvent, window, cx| {
-                if s.prompt_list.is_some() {
+                if s.recent_open || s.prompt_list.is_some() {
                     cx.stop_propagation();
                     if event.keystroke.key == "escape" {
+                        s.recent_open = false;
                         s.prompt_list = None;
                         s.prompt.read(cx).focus.clone().focus(window, cx);
                         cx.notify();
@@ -285,6 +286,7 @@ impl Render for Studio {
                             .child(self.status_bar()),
                     ),
             )
+            .when(self.recent_open, |d| d.child(self.recent_overlay(cx)))
             .when_some(self.prompt_list, |d, list| d.child(self.prompt_overlay(list, cx)))
             .when_some(settings, |d, overlay| d.child(overlay))
             .when_some(about, |d, overlay| d.child(overlay))

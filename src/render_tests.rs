@@ -427,3 +427,28 @@ fn layout() -> Result<()> {
 
 #[path = "studio/prompt_tests.rs"]
 mod prompt_tests;
+
+#[core::prelude::v1::test]
+fn recent_files_toolbar_reopens_source() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let photo = dir.path().join("recent.png");
+    image::RgbImage::new(64, 64).save(&photo)?;
+    let mut app = HeadlessAppContext::new(gpui_platform::current_platform(true).text_system());
+    let handle = app.open_window(size(px(1240.), px(850.)), |_, cx| cx.new(Studio::new))?;
+    handle.update(&mut app, |s, _, cx| -> Result<()> {
+        s.cfg_ready = false;
+        s.cfg.recent_files.clear();
+        s.open_media(std::slice::from_ref(&photo), cx)?;
+        s.input(None, cx);
+        Ok(())
+    })??;
+    dimension_tests::click(&mut app, handle, point(px(399.), px(95.)))?;
+    assert!(handle.update(&mut app, |s, _, _| s.recent_open)?);
+    dimension_tests::click(&mut app, handle, point(px(490.), px(280.)))?;
+    handle.update(&mut app, |s, _, _| {
+        assert!(!s.recent_open);
+        assert_eq!(s.input.as_ref(), Some(&photo));
+        assert_eq!(s.cfg.recent_files, [photo]);
+    })?;
+    Ok(())
+}

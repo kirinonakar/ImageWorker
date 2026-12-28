@@ -18,6 +18,7 @@ mod prompts;
 mod persistence;
 mod preview;
 mod progress;
+mod recent;
 mod settings;
 mod sidebar;
 mod toolbar;
@@ -81,6 +82,7 @@ pub(super) struct Studio {
     cfg: Config,
     cfg_ready: bool,
     pending_save: persistence::PendingSave,
+    recent_open: bool,
     prompt_list: Option<prompts::List>,
     prompt_list_focus: FocusHandle,
     scan_seq: u64,
@@ -206,6 +208,7 @@ pub(super) struct Studio {
     /// 확장으로 덮어쓰기 전 프롬프트. 되돌리기에 사용한다.
     prompt_undo: Option<String>,
     started: Option<Instant>,
+    video_baseline: Option<(u32, Instant)>,
     generation: Option<progress::Generation>,
     previous_generation: Option<progress::Generation>,
     progress: Option<(&'static str, u32, u32)>,
@@ -329,6 +332,7 @@ impl Studio {
             cfg,
             cfg_ready: read_error.is_none(),
             pending_save: Default::default(),
+            recent_open: false,
             prompt_list: None,
             prompt_list_focus: cx.focus_handle(),
             scan_seq: 0,
@@ -429,6 +433,7 @@ impl Studio {
             enhance_seq: 0,
             prompt_undo: None,
             started: None,
+            video_baseline: None,
             generation: None,
             previous_generation: None,
             progress: None,

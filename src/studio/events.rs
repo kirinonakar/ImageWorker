@@ -156,11 +156,20 @@ impl Studio {
                     } else {
                         (0, 0)
                     };
+                    // Exclude probing, model loading and CUDA warmup from frame throughput.
+                    // VSR emits frames in bursts, so time its first window as a whole.
+                    if stage == "vsr_window" {
+                        self.video_baseline = Some((0, Instant::now()));
+                    } else if count_frames && done > 0 {
+                        self.video_baseline.get_or_insert_with(|| (done, Instant::now()));
+                    }
                     self.progress = Some((VIDEO_FRAMES, done, total));
                     self.status = if !count_frames {
                         label.to_owned()
                     } else if total == 0 {
                         tr!("{}   ·   처리한 프레임: {}", "{}   ·   Frames processed: {}", label, done)
+                    } else if words.next() == Some("estimated") {
+                        tr!("{}   ·   {} / 약 {} 프레임", "{}   ·   {} / ~{} frames", label, done, total)
                     } else {
                         tr!("{}   ·   {} / {} 프레임", "{}   ·   {} / {} frames", label, done, total)
                     };

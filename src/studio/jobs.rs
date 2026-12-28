@@ -469,6 +469,7 @@ impl Studio {
         self.warm = false;
         self.error = false;
         self.started = Some(Instant::now());
+        self.video_baseline = None;
         self.progress = Some((super::events::VIDEO_FRAMES, 0, 0));
         self.status = status;
         Ok(())

@@ -134,7 +134,7 @@ fn vsr_is_not_an_image_upscaler() {
 /// Exercise the packaged streaming worker with a model supplied locally.
 #[test]
 #[ignore = "requires CUDA, a release build, and IW_ESRGAN_ID from video-upscalers"]
-fn esrgan_video_unknown_total() -> Result<()> {
+fn esrgan_video_counts_missing_total() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = std::env::var("IW_MODEL_ROOT")?;
     let model = std::env::var("IW_ESRGAN_ID")?;
@@ -150,8 +150,8 @@ fn esrgan_video_unknown_total() -> Result<()> {
     let events = String::from_utf8_lossy(&result.stderr);
     assert!(result.status.success(), "{events}");
     assert!(events.contains("esrgan_loading 0 0"));
-    assert!(events.contains("esrgan_window 0 0"));
-    assert!(events.contains("esrgan 6 0"));
+    assert!(events.contains("esrgan_window 0 6"));
+    assert!(events.contains("esrgan 6 6"));
     let probe = std::process::Command::new("ffprobe")
         .args(["-v", "error", "-show_streams", "-of", "json"]).arg(output).output()?;
     let data: serde_json::Value = serde_json::from_slice(&probe.stdout)?;

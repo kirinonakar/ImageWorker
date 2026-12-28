@@ -24,7 +24,17 @@ impl Studio {
                 fmt_duration(elapsed + Duration::from_secs_f64(left)),
             ));
         }
-        if matches!(self.progress, Some((events::VIDEO_FRAMES, _, 0))) {
+        if let Some((events::VIDEO_FRAMES, done, total)) = self.progress {
+            if total > 0 && let Some((first, since)) = self.video_baseline && done > first {
+                let seconds = since.elapsed().as_secs_f64() * f64::from(total.saturating_sub(done))
+                    / f64::from(done - first);
+                let left = Duration::from_secs_f64(seconds.ceil());
+                return Some(tr!(
+                    "경과 {}   ·   남음 약 {}   ·   예상 총 {}",
+                    "Elapsed {}   ·   Left ~{}   ·   Est. total {}",
+                    fmt_duration(elapsed), fmt_duration(left), fmt_duration(elapsed + left),
+                ));
+            }
             return Some(tr!("경과 {}", "Elapsed {}", fmt_duration(elapsed)));
         }
         let (remain, total) = match self.progress {

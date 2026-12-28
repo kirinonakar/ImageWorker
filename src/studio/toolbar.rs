@@ -20,6 +20,14 @@ impl Studio {
                     .font_family(ICON_FONT)
                     .on_click(cx.listener(|s, _, _, cx| s.open(false, cx))),
             )
+            .child(
+                icon_button("recent-files", "\u{E81C}", t("최근에 연 파일", "Recent files"))
+                    .on_click(cx.listener(|s, _, window, cx| {
+                        s.recent_open = true;
+                        s.prompt_list_focus.focus(window, cx);
+                        cx.notify();
+                    })),
+            )
             .when(has_src || video_open, |r| {
                 r.child(
                     button("close", t("닫기", "Close"), false).on_click(cx.listener(

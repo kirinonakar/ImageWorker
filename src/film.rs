@@ -52,10 +52,47 @@ struct Video {
     height: u32,
     rate: String,
     total: u64,
+    estimated: bool,
     color: crate::media::video_color::SdrColor,
 }
 
-fn probe(input: &Path, fps_multiplier: u64) -> Result<Video> {
+// MPEG-PS, TS and MKV often omit nb_frames. Bound the extra decoding
+// pass so a long clip can start promptly, and reap ffprobe on cancellation.
+fn count_frames(input: &Path, stop: &AtomicBool) -> Option<u64> {
+    let mut child = Process(
+        Command::new("ffprobe")
+            .creation_flags(0x08000000)
+            .args(["-v", "error", "-select_streams", "V:0", "-count_frames",
+                   "-show_entries", "stream=nb_read_frames", "-of", "default=nw=1:nk=1"])
+            .arg(input)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn().ok()?,
+    );
+    let start = std::time::Instant::now();
+    while !stop.load(Ordering::Relaxed) && start.elapsed() < Duration::from_secs(2) {
+        if let Some(status) = child.0.try_wait().ok()? {
+            if !status.success() { return None; }
+            let mut text = String::new();
+            child.0.stdout.take()?.read_to_string(&mut text).ok()?;
+            return text.trim().parse().ok().filter(|&n| n > 0);
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    None
+}
+
+fn estimate_frames(json: &serde_json::Value, fps: f64) -> u64 {
+    [&json["streams"][0]["duration"], &json["format"]["duration"]]
+        .into_iter()
+        .filter_map(|v| v.as_str()?.parse::<f64>().ok())
+        .map(|seconds| (seconds * fps).round())
+        .find(|n| (1.0..=f64::from(u32::MAX)).contains(n))
+        .unwrap_or_default() as u64
+}
+
+fn probe(input: &Path, fps_multiplier: u64, stop: &AtomicBool) -> Result<Video> {
     let info = Command::new("ffprobe")
         .creation_flags(0x08000000)
         .args([
@@ -64,6 +101,8 @@ fn probe(input: &Path, fps_multiplier: u64) -> Result<Video> {
             "-select_streams",
             "V:0",
             "-show_streams",
+            "-show_entries",
+            "format=duration",
             "-of",
             "json",
         ])
@@ -88,23 +127,29 @@ fn probe(input: &Path, fps_multiplier: u64) -> Result<Video> {
             std::mem::swap(&mut width, &mut height);
         }
     }
-    let rate = ["avg_frame_rate", "r_frame_rate"]
+    let (n, d) = ["avg_frame_rate", "r_frame_rate"]
         .into_iter()
         .find_map(|key| {
             let (n, d) = video[key].as_str()?.split_once('/')?;
             let (n, d) = (n.parse::<u32>().ok()?, d.parse::<u32>().ok()?);
-            (n > 0 && d > 0).then(|| format!("{}/{d}", u64::from(n) * fps_multiplier))
+            (n > 0 && d > 0).then_some((n, d))
         })
         .context("Invalid video frame rate")?;
+    let rate = format!("{}/{d}", u64::from(n) * fps_multiplier);
+    // FILM doubles the output rate but reports input frame counts.
+    let exact = video["nb_frames"].as_str()
+        .and_then(|n| n.parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .or_else(|| count_frames(input, stop));
+    ensure!(!stop.load(Ordering::Relaxed), "Video processing cancelled");
+    let total = exact.unwrap_or_else(|| estimate_frames(&json, f64::from(n) / f64::from(d)));
     Ok(Video {
         width: width as u32,
         height: height as u32,
         rate,
         color: crate::media::video_color::SdrColor::from_stream(video)?,
-        total: video["nb_frames"]
-            .as_str()
-            .and_then(|n| n.parse().ok())
-            .unwrap_or(0),
+        total,
+        estimated: exact.is_none() && total > 0,
     })
 }
 
@@ -341,8 +386,9 @@ fn run_filter(
         height,
         rate,
         total,
+        estimated,
         color,
-    } = probe(input, if stage == "film" { 2 } else { 1 })?;
+    } = probe(input, if stage == "film" { 2 } else { 1 }, stop)?;
     let (out_w, out_h) = (width * scale, height * scale);
     if stage == "vsr" {
         let w = width.next_multiple_of(16).max(256);
@@ -417,7 +463,15 @@ fn run_filter(
             let mut diagnostic = String::new();
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
                 let event = if let Some(frame) = line.strip_prefix("frame ") {
-                    frame.parse::<u64>().ok().map(|n| format!("{stage} {n} {total}"))
+                    frame.parse::<u64>().ok().map(|n| {
+                        if estimated {
+                            // An underestimated duration must not report completion early.
+                            let bound = total.max(n.saturating_add(1));
+                            format!("{stage} {n} {bound} estimated")
+                        } else {
+                            format!("{stage} {n} {total}")
+                        }
+                    })
                 } else if line == "phase loading" {
                     Some(format!("{stage}_loading 0 0"))
                 } else if line == "phase first_window" {
@@ -564,4 +618,21 @@ fn run_filter(
         height: out_h,
         frame_rate: rate,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duration_fallback_uses_input_rate_and_rejects_invalid_durations() {
+        let mut metadata = serde_json::json!({
+            "streams": [{"duration":"10.01"}], "format":{"duration":"12"}
+        });
+        assert_eq!(estimate_frames(&metadata, 30000. / 1001.), 300);
+        metadata["streams"][0]["duration"] = "N/A".into();
+        assert_eq!(estimate_frames(&metadata, 30.), 360);
+        metadata["format"]["duration"] = "NaN".into();
+        assert_eq!(estimate_frames(&metadata, 30.), 0);
+    }
 }

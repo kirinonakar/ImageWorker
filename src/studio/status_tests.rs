@@ -29,7 +29,7 @@ fn video_filter_status_reports_phases_and_counts_without_a_fake_percentage() -> 
             assert!(s.percent().is_none());
             assert!(!s.timing().unwrap().contains('·'), "only elapsed time is known");
         }
-        // MKV/TS commonly lacks nb_frames. Show each actual counter even then.
+        // With no count or usable duration, keep showing real counters.
         for stage in ["vsr", "esrgan", "film"] {
             for count in [1, 48, 96] {
                 s.event(Event::Progress(format!("{stage} {count} 0")), cx);
@@ -42,6 +42,16 @@ fn video_filter_status_reports_phases_and_counts_without_a_fake_percentage() -> 
             assert!(s.status_text().contains(&format!("{done} / 100000")));
             assert_eq!(s.percent_label(s.percent().unwrap()), shown);
         }
+        // A missing nb_frames on MPEG-PS can be recovered before the worker starts.
+        s.started = Some(Instant::now() - Duration::from_secs(25));
+        s.video_baseline = Some((1, Instant::now() - Duration::from_secs(10)));
+        s.event(Event::Progress("esrgan 1457 2913".into()), cx);
+        assert_eq!(s.percent_label(s.percent().unwrap()), "50%");
+        assert!(s.status_text().contains("1457 / 2913"));
+        let timing = s.timing().unwrap();
+        assert!(timing.contains("00:25") && timing.contains("00:11") && timing.contains("00:36"), "{timing}");
+        s.event(Event::Progress("esrgan 1500 3000 estimated".into()), cx);
+        assert!(s.status_text().contains("약 3000") || s.status_text().contains("~3000"));
     })?;
     Ok(())
 }
