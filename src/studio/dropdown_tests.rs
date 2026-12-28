@@ -88,10 +88,9 @@ fn dropdown_clicks_only_reach_the_visible_control() -> Result<()> {
     let toggle = rects(&mut app, &[0x253040])?
         .into_iter()
         .next()
-        .expect("sampling section toggle")
-        .center();
+        .expect("sampling section toggle");
     for collapsed in [true, false] {
-        click(&mut app, toggle)?;
+        click(&mut app, toggle.center())?;
         assert_eq!(handle.update(&mut app, |s, _, _| s.cfg.sampling_collapsed)?, collapsed);
         let visible = rects(&mut app, &[0x2b3544])?;
         for field in &fields {
@@ -105,7 +104,8 @@ fn dropdown_clicks_only_reach_the_visible_control() -> Result<()> {
         .expect("aspect-ratio selector")
         .center();
     let open = |app: &mut HeadlessAppContext| handle.update(app, |s, _, _| s.open_choice);
-    for field in &fields {
+    // The ratio menu now overlaps the sampling header above the dropdowns.
+    {
         let wide = handle.update(&mut app, |s, _, _| s.landscape)?;
         click(&mut app, ratio)?;
         assert_eq!(open(&mut app)?, Some("ratio"));
@@ -117,19 +117,16 @@ fn dropdown_clicks_only_reach_the_visible_control() -> Result<()> {
             .iter()
             .enumerate()
             .find_map(|(index, b)| {
-                let lo = field.origin.y.max(b.origin.y);
-                let hi = (field.origin.y + field.size.height).min(b.origin.y + b.size.height);
-                (hi - lo > px(4.)).then(|| (index, point(field.center().x, (lo + hi) / 2.)))
+                let lo = toggle.origin.y.max(b.origin.y);
+                let hi = (toggle.origin.y + toggle.size.height).min(b.origin.y + b.size.height);
+                (hi - lo > px(4.)).then(|| (index, point(toggle.center().x, (lo + hi) / 2.)))
             })
             .expect("a visible ratio option over the underlying button");
-        assert!(field.contains(&p));
+        assert!(toggle.contains(&p));
         click(&mut app, p)?;
-        assert_eq!(
-            open(&mut app)?,
-            None,
-            "clicking the aspect-ratio option must not open the button behind it"
-        );
+        assert_eq!(open(&mut app)?, None);
         handle.update(&mut app, |s, _, _| {
+            assert!(!s.cfg.sampling_collapsed, "the menu must intercept the click");
             let (_, w, h) = RATIOS
                 .into_iter()
                 .filter(|&(_, w, h)| if wide { w >= h } else { w <= h })

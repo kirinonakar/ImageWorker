@@ -487,6 +487,45 @@ impl Studio {
                     )),
                 ))
             })
+            .child(self.pair(
+                ("seed", t("시드  ·  -1 무작위", "Seed  ·  -1 random")),
+                ("strength", t("변경 강도", "Strength")),
+            ))
+            .when(video, |c| {
+                c.child(
+                    row()
+                        .child(
+                            self.video_cell(t("길이 (초)", "Duration (s)"), self.duration.clone()),
+                        )
+                        .child(
+                            self.video_cell(t("프레임", "Frames"), self.fields["frames"].clone()),
+                        )
+                        .child(self.video_cell("FPS", self.fields["fps"].clone())),
+                )
+            })
+            .child(
+                row()
+                    .justify_between()
+                    .child(label(t("출력 형식", "Output format")))
+                    .child(
+                        row().gap(px(4.)).children(
+                            (if video {
+                                ["mp4", "webp", "avif"]
+                            } else {
+                                ["png", "jpeg", "webp"]
+                            })
+                            .into_iter()
+                            .map(|f| {
+                                button(f, f.to_uppercase(), self.settings.format == f).on_click(
+                                    cx.listener(move |s, _, _, cx| {
+                                        s.settings.format = f.into();
+                                        cx.notify()
+                                    }),
+                                )
+                            }),
+                        ),
+                    ),
+            )
             .child(
                 row()
                     .id("sampling-toggle")
@@ -531,45 +570,6 @@ impl Studio {
                     )))
                     .child(row().child(div().flex_1().child(self.fields["vram"].clone())))
             })
-            .child(self.pair(
-                ("seed", t("시드  ·  -1 무작위", "Seed  ·  -1 random")),
-                ("strength", t("변경 강도", "Strength")),
-            ))
-            .when(video, |c| {
-                c.child(
-                    row()
-                        .child(
-                            self.video_cell(t("길이 (초)", "Duration (s)"), self.duration.clone()),
-                        )
-                        .child(
-                            self.video_cell(t("프레임", "Frames"), self.fields["frames"].clone()),
-                        )
-                        .child(self.video_cell("FPS", self.fields["fps"].clone())),
-                )
-            })
-            .child(
-                row()
-                    .justify_between()
-                    .child(label(t("출력 형식", "Output format")))
-                    .child(
-                        row().gap(px(4.)).children(
-                            (if video {
-                                ["mp4", "webp", "avif"]
-                            } else {
-                                ["png", "jpeg", "webp"]
-                            })
-                            .into_iter()
-                            .map(|f| {
-                                button(f, f.to_uppercase(), self.settings.format == f).on_click(
-                                    cx.listener(move |s, _, _, cx| {
-                                        s.settings.format = f.into();
-                                        cx.notify()
-                                    }),
-                                )
-                            }),
-                        ),
-                    ),
-            )
             .child(div().h(px(1.)).bg(rgb(BORDER)))
             .child(row().justify_between().child(label("LoRA")).child(
                 button("lora", t("+ 추가", "+ Add"), false).on_click(cx.listener(|s, _, _, cx| {
