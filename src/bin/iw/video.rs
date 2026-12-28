@@ -15,7 +15,7 @@ use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, SetCon
 pub(super) struct VideoArgs {
     /// Existing local video
     #[arg(short, long)]
-    input: PathBuf,
+    pub(super) input: PathBuf,
     /// New H.264 MP4 file (otherwise auto-named in the output folder)
     #[arg(short, long, conflicts_with = "output_dir")]
     output: Option<PathBuf>,
@@ -30,16 +30,36 @@ pub(super) struct VideoArgs {
     output_dir: Option<PathBuf>,
     #[arg(skip)]
     #[serde(default)]
-    pub(super) background: bool,
+    pub(super) background: Option<bool>,
 }
 
 pub(super) struct VideoJob {
     filter: VideoFilter,
     root: PathBuf,
     cuda: PathBuf,
-    input: PathBuf,
+    pub(super) input: VideoInput,
     pub(super) output: PathBuf,
     auto_name: bool,
+}
+
+pub(super) enum VideoInput {
+    File(PathBuf),
+    Job(String, super::VideoOutcome),
+}
+
+impl VideoInput {
+    pub(super) fn resolve(&self) -> Result<&std::path::Path> {
+        let path = match self {
+            Self::File(path) => path,
+            Self::Job(id, outcome) => match outcome.get() {
+                Some(Ok(path)) => path,
+                Some(Err(status)) => anyhow::bail!("Input job {id} ended with status {status}"),
+                None => anyhow::bail!("Input job {id} has not finished"),
+            },
+        };
+        ensure!(path.is_file(), "Input file not found: {}", path.display());
+        Ok(path)
+    }
 }
 
 /// IDs accepted by the video upscaler, unlike the image catalog which also
@@ -52,12 +72,26 @@ pub(super) fn video_upscalers(cat: &imageworker::Catalog) -> Vec<&str> {
 
 impl VideoArgs {
     pub(super) fn job(&self, filter: VideoFilter, cfg: &Config) -> Result<VideoJob> {
+        self.with_input(
+            filter,
+            cfg,
+            VideoInput::File(std::path::absolute(&self.input)?),
+        )
+    }
+
+    pub(super) fn with_input(
+        &self,
+        filter: VideoFilter,
+        cfg: &Config,
+        input: VideoInput,
+    ) -> Result<VideoJob> {
         ensure!(
             self.output.is_none() || self.output_dir.is_none(),
             "Specify either output or output_dir"
         );
-        let input = std::path::absolute(&self.input)?;
-        ensure!(input.is_file(), "Input file not found: {}", input.display());
+        if matches!(input, VideoInput::File(_)) {
+            input.resolve()?;
+        }
         ensure!(
             cfg.root.is_dir(),
             "Model folder not found: {}. Set the model folder in ImageWorker or use --root.",
@@ -168,7 +202,7 @@ impl VideoJob {
         let info = self.filter.clone().run(
             &self.root,
             &self.cuda,
-            &self.input,
+            self.input.resolve()?,
             &self.output,
             stop,
             |s| progress(&s),
@@ -204,7 +238,7 @@ mod tests {
             output: None,
             model: None,
             scale: None,
-            background: false,
+            background: None,
         };
         let mut job = args.job(VideoFilter::Upscale, &cfg)?;
         let first = job.output.clone();
@@ -238,8 +272,18 @@ mod tests {
         let cat = cfg.catalog()?;
         let models = video_upscalers(&cat);
         assert_eq!(models, ["kandinsky-vsr", "upscale_models/test.pth"]);
-        let mut args = VideoArgs { input, output: None, model: None, scale: None, output_dir: None, background: false };
-        assert!(matches!(args.job(VideoFilter::Upscale, &cfg)?.filter, VideoFilter::Upscale));
+        let mut args = VideoArgs {
+            input,
+            output: None,
+            model: None,
+            scale: None,
+            output_dir: None,
+            background: None,
+        };
+        assert!(matches!(
+            args.job(VideoFilter::Upscale, &cfg)?.filter,
+            VideoFilter::Upscale
+        ));
         args.scale = Some(4.);
         assert!(args.job(VideoFilter::Upscale, &cfg).is_err());
         args.model = Some("upscale_models/test.pth".into());

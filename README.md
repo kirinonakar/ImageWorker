@@ -167,6 +167,21 @@ Use **MCP Settings** → **Copy JSON** in the GUI to connect an MCP client, or a
 
 Supports image generation and editing, video generation, image and video upscaling, frame interpolation, and background jobs. Agents discover the available tools and their input schemas through `tools/list`.
 
+`models` lists each model's ID, family, missing files, output type, edit support and input modes. Call `model_details` with `{"model":"<id>"}` for one model's defaults and current settings.
+
+Video generation returns a background job ID by default. Images and filters on local paths run synchronously by default. An explicit `background` overrides these defaults. To queue a pipeline without waiting between stages, use the actual IDs returned in the same MCP session in place of the examples below.
+
+| Tool | Arguments |
+| --- | --- |
+| `generate` | `{"model":"wan2.2_t2v_turbo","prompt":"Waves breaking on a rocky shore","settings":{"format":"mp4"}}` |
+| `video_upscale` | `{"input":"job1"}` |
+| `video_interpolate` | `{"input":"job2"}` |
+| `job_status` | `{"job_id":"job3","wait_seconds":20}` |
+
+Filters with a job ID run in the background by default. If a prior stage fails or is cancelled, its queued dependents report an error without processing a file. Keep the server connected until completion. Disconnecting cancels background work.
+
+`job_status` returns immediately by default. Set `wait_seconds` to an integer from 0 to 60 below your client's timeout. The call returns on completion, failure, cancellation or expiry. Repeat while the status is `queued` or `running`, then read `result.path` on success. Cancelling a status request leaves the job running. Use `job_cancel` to stop the job.
+
 To use another model folder, set `"args": ["--root", "D:/ComfyUI/models", "mcp"]`. Reconnect the MCP server after changing models or presets.
 
 ## Memory and Speed

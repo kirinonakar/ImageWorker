@@ -4,7 +4,6 @@ mod video;
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use imageworker::film::VideoFilter;
-use video::{VideoArgs, VideoJob};
 use imageworker::{session::Session, *};
 use serde_json::{Value, json};
 use std::{
@@ -12,12 +11,14 @@ use std::{
     io::{BufRead, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
     thread,
+    time::Duration,
 };
+use video::{VideoArgs, VideoInput, VideoJob};
 #[derive(Parser)]
 #[command(version, about = "ImageWorker • native CUDA image and video studio")]
 struct Cli {
@@ -431,6 +432,12 @@ struct Cancels {
 }
 const MAX_QUEUED: usize = 32;
 const MAX_FINISHED: usize = 128;
+const MAX_WAITERS: usize = 64;
+const MAX_WAIT_SECONDS: u64 = 60;
+
+// The FIFO worker completes the producer before the consumer runs. Keep its
+// outcome alive even when cancellations evict the producer from job history.
+type VideoOutcome = Arc<OnceLock<Result<PathBuf, &'static str>>>;
 
 #[derive(Default)]
 struct Jobs {
@@ -438,14 +445,19 @@ struct Jobs {
     queue: VecDeque<GpuJob>,
     finished: VecDeque<String>,
     next: u64,
+    changed: Arc<Condvar>,
+    waiters: usize,
 }
 impl Jobs {
     fn remember_finished(&mut self, id: &str) {
         self.finished.push_back(id.to_owned());
         if self.finished.len() > MAX_FINISHED {
             let oldest = self.finished.pop_front().unwrap();
-            self.entries.remove(&oldest);
+            if self.entries[&oldest].waiters == 0 {
+                self.entries.remove(&oldest);
+            }
         }
+        self.changed.notify_all();
     }
 
     fn start_next(&mut self) -> Option<GpuJob> {
@@ -460,12 +472,17 @@ impl Jobs {
         entry.cancel.store(true, Ordering::SeqCst);
         entry.status = "cancelled";
         entry.error = Some("Cancelled".into());
+        if let Some(outcome) = &entry.video {
+            let _ = outcome.set(Err("cancelled"));
+        }
         self.remember_finished(&job.id);
         job.request
     }
 }
 
 struct JobEntry {
+    video: Option<VideoOutcome>,
+    waiters: usize,
     status: &'static str,
     stage: String,
     done: i64,
@@ -529,6 +546,7 @@ impl Shared {
             let flag = cancel.clone();
             drop(cancels);
             let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            jobs.changed.notify_all();
             if let Some(i) = jobs.queue.iter().position(|j| Arc::ptr_eq(&j.cancel, &flag)) {
                 jobs.remove_queued(i);
                 drop(jobs);
@@ -598,6 +616,10 @@ impl Shared {
             jobs.entries.insert(
                 id.clone(),
                 JobEntry {
+                    video: (matches!(&task, Task::Video(_))
+                        || matches!(&task, Task::Generate(j) if j.model.video()))
+                    .then(VideoOutcome::default),
+                    waiters: 0,
                     status: "queued",
                     stage: String::new(),
                     done: 0,
@@ -620,8 +642,86 @@ impl Shared {
         };
         Ok(background.then(|| json!({"job_id": id, "status": "queued"})))
     }
-    fn status(&self, id: &str) -> Result<Value> {
+    fn video_input(&self, id: &str) -> Result<VideoInput> {
         let jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = jobs
+            .entries
+            .get(id)
+            .with_context(|| format!("Job not found {id}"))?;
+        let outcome = entry
+            .video
+            .clone()
+            .with_context(|| format!("{id} is not a video job"))?;
+        ensure!(
+            !matches!(entry.status, "error" | "cancelled"),
+            "Input job {id} ended with status {}",
+            entry.status
+        );
+        Ok(VideoInput::Job(id.to_owned(), outcome))
+    }
+
+    fn poll(
+        self: &Arc<Self>,
+        id: &str,
+        seconds: u64,
+        request: &Value,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<Option<Value>> {
+        ensure!(
+            seconds <= MAX_WAIT_SECONDS,
+            "wait_seconds must be 0..={MAX_WAIT_SECONDS}"
+        );
+        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = jobs
+            .entries
+            .get(id)
+            .with_context(|| format!("Job not found {id}"))?;
+        if seconds == 0 || !matches!(entry.status, "queued" | "running") {
+            return Self::snapshot(&jobs, id).map(Some);
+        }
+        ensure!(
+            jobs.waiters < MAX_WAITERS,
+            "Too many pending job_status calls"
+        );
+        let shared = self.clone();
+        let (key, request, cancel) = (id.to_owned(), request.clone(), cancel.clone());
+        // Keep dispatch responsive to new jobs, status calls and cancellation.
+        thread::Builder::new().spawn(move || {
+            let jobs = shared.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            let changed = jobs.changed.clone();
+            let (mut jobs, _) = changed
+                .wait_timeout_while(jobs, Duration::from_secs(seconds), |jobs| {
+                    !cancel.load(Ordering::SeqCst)
+                        && matches!(jobs.entries[&key].status, "queued" | "running")
+                })
+                .unwrap_or_else(|e| e.into_inner());
+            let result = Self::snapshot(&jobs, &key);
+            jobs.waiters -= 1;
+            let entry = jobs.entries.get_mut(&key).unwrap();
+            entry.waiters -= 1;
+            if entry.waiters == 0
+                && !matches!(entry.status, "queued" | "running")
+                && !jobs.finished.contains(&key)
+            {
+                jobs.entries.remove(&key);
+            }
+            drop(jobs);
+            shared.unregister(&request);
+            if !cancel.load(Ordering::SeqCst) {
+                shared.send(&reply_text(&request, result));
+            }
+        })?;
+        jobs.waiters += 1;
+        jobs.entries.get_mut(id).unwrap().waiters += 1;
+        Ok(None)
+    }
+
+    #[cfg(test)]
+    fn status(&self, id: &str) -> Result<Value> {
+        Self::snapshot(&self.jobs.lock().unwrap(), id)
+    }
+
+    fn snapshot(jobs: &Jobs, id: &str) -> Result<Value> {
         let entry = jobs
             .entries
             .get(id)
@@ -638,6 +738,11 @@ impl Shared {
         value["queue_limit"] = json!(MAX_QUEUED);
         if let Some(i) = jobs.queue.iter().position(|job| job.id == id) {
             value["queue_position"] = json!(i + 1);
+            if let Task::Video(task) = &jobs.queue[i].task
+                && let VideoInput::Job(parent, _) = &task.input
+            {
+                value["input_job_id"] = json!(parent);
+            }
         }
         if let Some(result) = &entry.result {
             if let Some(path) = result.get("path") {
@@ -772,6 +877,15 @@ impl Shared {
         let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = jobs.entries.get_mut(&job.id) {
             entry.status = status;
+            if let Some(outcome) = &entry.video {
+                let _ = outcome.set(match &result {
+                    Ok(value) => value["path"]
+                        .as_str()
+                        .map(PathBuf::from)
+                        .ok_or("missing output path"),
+                    Err(_) => Err(status),
+                });
+            }
             match &result {
                 Ok(value) => entry.result = Some(value.clone()),
                 Err(e) => entry.error = Some(format!("{e:#}")),
@@ -832,6 +946,30 @@ fn reply_text(id: &Value, result: Result<Value>) -> Value {
     };
     json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":text}],"isError":failed}})
 }
+fn model_summary(m: &Model) -> Value {
+    let inputs: &[&str] = if m.family == Family::Wan22 {
+        if m.auto_aspect() {
+            &["first_frame"]
+        } else {
+            &["text"]
+        }
+    } else if m.accepts_end_frame() {
+        &["text", "first_frame", "first_last_frames"]
+    } else if m.reference() {
+        &["text", "references"]
+    } else if m.video() {
+        &["text", "first_frame"]
+    } else if m.id.contains("inpaint") {
+        &["image_mask", "image_region"]
+    } else {
+        &["text", "image", "image_mask", "image_region"]
+    };
+    json!({
+        "id":m.id, "family":m.family, "missing":m.missing,
+        "output":if m.video() {"video"} else {"image"}, "edit":!m.video(), "inputs":inputs
+    })
+}
+
 fn tools() -> Value {
     let empty = json!({"type":"object","properties":{},"additionalProperties":false});
     let size = json!({"type":"integer","minimum":64,"maximum":4096,"multipleOf":2,
@@ -864,7 +1002,7 @@ fn tools() -> Value {
         "upscale_scale":scale
     });
     let generate_description = concat!(
-        "Generate a local image or video. Returns path and seed. Use an ID from models. ",
+        "Generate with an ID from models. Video defaults to background:true (returns job_id, poll job_status). Images default to synchronous (path and seed). Explicit background overrides either default. ",
         r#"Example: {"model":"<id>","prompt":"A lighthouse at dawn","settings":{"width":1024,"height":1024}}. "#,
         "Image edits require input. Add mask or region for local edits (mandatory for inpaint). ",
         "Pika/MiniMax-H3 REF2VA uses references, not first/last frames (9 images total max). ",
@@ -872,7 +1010,7 @@ fn tools() -> Value {
     );
     let video_schema = json!({
         "type":"object","required":["input"],"additionalProperties":false,"properties":{
-            "input":{"type":"string","minLength":1,"description":"Existing local video file; prefer an absolute path."},
+            "input":{"type":"string","minLength":1,"description":"Local video path or a prior video job_id (e.g. job1) in this session. Job inputs default to background:true and run only after success."},
             "output":{"type":"string","description":"New .mp4 file; existing files are never overwritten."},
             "output_dir":output_dir,"background":background
         }
@@ -884,12 +1022,15 @@ fn tools() -> Value {
         {"name":"video_upscale","description":"Upscale an existing video with Kandinsky VSR (default 2x) or an ESRGAN/SRVGG/MoSR model from video_upscalers. Same frame count and average fps; H.264 MP4 with optional AAC audio. Requires FFmpeg and ffprobe and the chosen local model. Use background:true and job_status for long clips. Returns path, width, height and frame_rate.","inputSchema":video_upscale_schema},
         {"name":"video_upscalers","description":"List video upscaler IDs: kandinsky-vsr and installed ESRGAN/SRVGG/MoSR models.","inputSchema":empty},
         {"name":"video_interpolate","description":"Interpolate an existing video with local FILM: 2x frame count and average fps, unchanged dimensions. Requires film_net_fp32.pt in the model folder, FFmpeg and ffprobe. H.264 MP4 with optional AAC audio. Use background:true and job_status for long clips. Returns path, width, height and frame_rate.","inputSchema":video_schema},
-        {"name":"models","description":"List IDs, families, defaults and current settings. Choose a model with missing: [].","inputSchema":empty},
+        {"name":"models","description":"List model IDs, families, output type, edit support and input modes. Choose missing: []. Use model_details for settings.","inputSchema":empty},
+        {"name":"model_details","description":"Get one model's capabilities, defaults and saved settings.","inputSchema":{
+            "type":"object","required":["model"],"additionalProperties":false,"properties":{"model":{"type":"string","minLength":1,"description":"ID from models."}}
+        }},
         {"name":"loras","description":"List names for settings.loras.","inputSchema":empty},
         {"name":"upscalers","description":"List IDs for upscale or settings.upscale.","inputSchema":empty},
         {"name":"release_memory","description":"Unload this session's GPU worker.","inputSchema":empty},
-        {"name":"job_status","description":"Poll until done (result.path), error or cancelled. queue_position starts at 1 for waiting jobs. queue_length excludes the running job. queue_limit is the waiting capacity.","inputSchema":{
-            "type":"object","required":["job_id"],"additionalProperties":false,"properties":{"job_id":{"type":"string"}}
+        {"name":"job_status","description":"Wait up to wait_seconds (default 0) for done (result.path), error or cancelled. Returns current status on timeout. queue_position starts at 1 for waiting jobs. queue_length excludes the running job. queue_limit is the waiting capacity.","inputSchema":{
+            "type":"object","required":["job_id"],"additionalProperties":false,"properties":{"job_id":{"type":"string"},"wait_seconds":{"type":"integer","minimum":0,"maximum":MAX_WAIT_SECONDS,"default":0}}
         }},
         {"name":"job_cancel","description":"Cancel a queued or running job.","inputSchema":{
             "type":"object","required":["job_id"],"additionalProperties":false,"properties":{"job_id":{"type":"string"}}
@@ -952,19 +1093,16 @@ fn rpc(
             let result = (|| -> Result<Option<Value>> {
                 let args = &req["params"]["arguments"];
                 match req["params"]["name"].as_str().unwrap_or("") {
-                    "models" => {
-                        let cat = catalog(cat)?;
-                        Ok(Some(Value::Array(
-                            cat.models
-                                .iter()
-                                .map(|m| {
-                                    json!({
-                                        "id":m.id, "family":m.family, "missing":m.missing,
-                                        "defaults":m.defaults(), "settings":cfg.settings(m)
-                                    })
-                                })
-                                .collect(),
-                        )))
+                    "models" => Ok(Some(Value::Array(
+                        catalog(cat)?.models.iter().map(model_summary).collect(),
+                    ))),
+                    "model_details" => {
+                        let model = catalog(cat)?
+                            .find(args["model"].as_str().context("model is required")?)?;
+                        let mut details = model_summary(model);
+                        details["defaults"] = json!(model.defaults());
+                        details["settings"] = json!(cfg.settings(model));
+                        Ok(Some(details))
                     }
                     "loras" => {
                         let cat = catalog(cat)?;
@@ -979,7 +1117,13 @@ fn rpc(
                     }
                     "job_status" => {
                         let job_id = args["job_id"].as_str().context("job_id is required")?;
-                        Ok(Some(shared.status(job_id)?))
+                        let seconds = match args.get("wait_seconds") {
+                            Some(v) => v
+                                .as_u64()
+                                .context("wait_seconds must be a non-negative integer")?,
+                            None => 0,
+                        };
+                        shared.poll(job_id, seconds, id, cancel)
                     }
                     "job_cancel" => {
                         let job_id = args["job_id"].as_str().context("job_id is required")?;
@@ -1020,18 +1164,40 @@ fn rpc(
                     }
                     name @ ("video_upscale" | "video_interpolate") => {
                         let args: VideoArgs = serde_json::from_value(args.clone())?;
-                        let filter = if name == "video_upscale" { VideoFilter::Upscale } else { VideoFilter::Interpolate };
-                        let job = args.job(filter, cfg)?;
-                        shared.submit(gpu, Task::Video(job), id, args.background, token, cancel)
+                        let filter = if name == "video_upscale" {
+                            VideoFilter::Upscale
+                        } else {
+                            VideoFilter::Interpolate
+                        };
+                        let parent = args.input.to_str().filter(|s| {
+                            s.strip_prefix("job").is_some_and(|n| {
+                                !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+                            })
+                        });
+                        let job = match parent {
+                            Some(key) => args.with_input(filter, cfg, shared.video_input(key)?)?,
+                            None => args.job(filter, cfg)?,
+                        };
+                        shared.submit(
+                            gpu,
+                            Task::Video(job),
+                            id,
+                            args.background.unwrap_or(parent.is_some()),
+                            token,
+                            cancel,
+                        )
                     }
                     "release_memory" => shared.submit(gpu, Task::Release, id, false, token, cancel),
                     "generate" => {
-                        let background = args["background"].as_bool().unwrap_or(false);
                         let mut input = args.clone();
                         if let Some(map) = input.as_object_mut() {
                             map.remove("background");
                         }
-                        let job = serde_json::from_value::<Request>(input)?.job(catalog(cat)?, cfg)?;
+                        let job =
+                            serde_json::from_value::<Request>(input)?.job(catalog(cat)?, cfg)?;
+                        let background = args["background"]
+                            .as_bool()
+                            .unwrap_or_else(|| job.model.video());
                         shared.submit(gpu, Task::Generate(job), id, background, token, cancel)
                     }
                     _ => bail!("unknown tool"),
@@ -1107,6 +1273,118 @@ fn upscale_job(
 #[cfg(test)]
 mod queue_tests {
     use super::*;
+
+    #[test]
+    fn mcp_models_and_video_pipeline() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let cfg = Config {
+            root: temp.path().into(),
+            output: temp.path().into(),
+            ..Default::default()
+        };
+        let mut catalog = Catalog::default();
+        for (id, family) in [("wan_t2v", Family::Wan22), ("photo", Family::Sdxl)] {
+            catalog.models.push(Model {
+                id: id.into(),
+                family,
+                files: Default::default(),
+                missing: vec![],
+                preset_lora: None,
+            });
+        }
+        let cat = Ok(catalog);
+        let shared = Arc::new(Shared::new());
+        let (tx, _rx) = mpsc::sync_channel(1);
+        let call = |name: &str, args: Value| -> Result<Value> {
+            let req = json!({"id":1,"method":"tools/call","params":{"name":name,"arguments":args}});
+            let reply = rpc(&req, &cat, &cfg, &shared, &tx, &Arc::default()).context("deferred")?;
+            let body = &reply["result"]["content"][0]["text"];
+            ensure!(reply["result"]["isError"] == false, "{body}");
+            Ok(serde_json::from_str(body.as_str().unwrap())?)
+        };
+        let list = call("models", json!({}))?;
+        assert_eq!(list[0]["inputs"], json!(["text"]));
+        assert_eq!(list[1]["edit"], true);
+        assert!(list[0].get("settings").is_none() && list[0].get("defaults").is_none());
+        let details = call("model_details", json!({"model":"wan_t2v"}))?;
+        assert!(details["settings"].is_object() && details["defaults"].is_object());
+        let generate = || call("generate", json!({"model":"wan_t2v","prompt":"waves"}));
+        let first = generate()?;
+        let second = call("video_upscale", json!({"input":first["job_id"]}))?;
+        let third = call("video_interpolate", json!({"input":second["job_id"]}))?;
+        assert_eq!(
+            call(
+                "job_status",
+                json!({"job_id":third["job_id"],"wait_seconds":0})
+            )?["queue_position"],
+            3
+        );
+        assert!(call("job_status", json!({"job_id":"job1","wait_seconds":-1})).is_err());
+        let next = || shared.jobs.lock().unwrap().start_next().unwrap();
+        let producer = next();
+        let path = temp.path().join("render.mp4");
+        std::fs::write(&path, [])?;
+        shared.complete(&producer, Ok(json!({"path":path})));
+        let upscale = next();
+        let Task::Video(task) = &upscale.task else {
+            unreachable!()
+        };
+        assert_eq!(task.input.resolve()?, path);
+        shared.complete(&upscale, Err(anyhow::anyhow!("filter failed")));
+        shared.execute(&mut Session::default(), next());
+        assert!(
+            shared.status("job3")?["error"]
+                .as_str()
+                .unwrap()
+                .contains("job2")
+        );
+        assert!(call("video_interpolate", json!({"input":"job999"})).is_err());
+        let parent = generate()?;
+        let child = call("video_interpolate", json!({"input":parent["job_id"]}))?;
+        shared.cancel_job(parent["job_id"].as_str().unwrap())?;
+        shared.execute(&mut Session::default(), next());
+        assert!(
+            shared.status(child["job_id"].as_str().unwrap())?["error"]
+                .as_str()
+                .unwrap()
+                .contains("cancelled")
+        );
+        let photo = call(
+            "generate",
+            json!({"model":"photo","prompt":"tree","background":true}),
+        )?;
+        assert!(call("video_upscale", json!({"input":photo["job_id"]})).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn cancelling_a_long_poll_leaves_the_job_queued() -> Result<()> {
+        let shared = Arc::new(Shared::new());
+        let (tx, _rx) = mpsc::sync_channel(1);
+        shared.submit(&tx, Task::Release, &json!(1), true, None, &Arc::default())?;
+        let request = json!(2);
+        let flag = shared.register(&request);
+        assert!(
+            shared
+                .poll("job1", MAX_WAIT_SECONDS + 1, &request, &flag)
+                .is_err()
+        );
+        assert!(shared.poll("job1", 30, &request, &flag)?.is_none());
+        shared.cancel(&request);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while shared.cancels.lock().unwrap().active.contains_key("2") {
+            assert!(std::time::Instant::now() < deadline, "waiter did not exit");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(shared.jobs.lock().unwrap().waiters, 0);
+        assert_eq!(shared.status("job1")?["status"], "queued");
+        shared.cancel_job("job1")?;
+        let reply = shared
+            .poll("job1", 30, &json!(3), &Arc::default())?
+            .unwrap();
+        assert_eq!(reply["status"], "cancelled");
+        Ok(())
+    }
 
     #[test]
     fn waiting_limit_cancellation_and_retention_are_independent() -> Result<()> {

@@ -43,7 +43,9 @@ For a finished video, use the dedicated filters rather than image `upscale` or `
 .\iw.exe video-interpolate -i clip.mp4 -o clip-smooth.mp4
 ```
 
-Kandinsky VSR (default) doubles width and height; ESRGAN/SRVGG/MoSR video models use `-m`/MCP `model` and `--scale`/`scale` (0 = native), available IDs from `video-upscalers`/`video_upscalers`. FILM doubles average fps. Both need the local filter weights, FFmpeg and ffprobe; output is a new MP4 (first audio track retained as AAC). MCP names: `video_upscale`, `video_interpolate`. Pass an absolute local `input` and optionally a new `output` or `output_dir`. For long clips request `background:true`, poll `job_status` by `job_id` and read `result.path` when done; cancel with `job_cancel`.
+Kandinsky VSR (default) doubles width and height. ESRGAN/SRVGG/MoSR video models use `-m`/MCP `model` and `--scale`/`scale` (0 = native), available IDs from `video-upscalers`/`video_upscalers`. FILM doubles average fps. Both need the local filter weights, FFmpeg and ffprobe. Output is a new MP4 (first audio track retained as AAC).
+
+For MCP, use `models` to choose a compatible model and `model_details` with its `model` ID for settings. Video `generate` returns a `job_id` by default. Pass that ID directly as `input` to `video_upscale`, then pass the returned ID to `video_interpolate` without waiting between calls. Both filters also accept an absolute video path. With a path, request `background:true` for long clips. Keep the session open and poll only the last job with `job_status` using its `job_id` and `wait_seconds:20` if the client timeout allows. Read `result.path` when done or use `job_cancel` to stop a job.
 
 ## Batch
 
