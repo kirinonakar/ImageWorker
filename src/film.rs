@@ -32,8 +32,19 @@ pub fn is_video(path: &Path) -> bool {
         })
 }
 
+pub const FILM_BYTES: u64 = 137_905_674;
+pub const FILM_SHA256: &str = "10aadc0d25ad586e3af7dd7703f75ec1186fbfe2e11c0d219d30ecfe2db10aa3";
+
 pub fn worker(weights: &Path, width: i32, height: i32) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
+    if std::env::var("IW_FILM_CUDNN").as_deref() != Ok("0") {
+        match accelerated_worker(weights, width, height) {
+            Ok(0) => return Ok(()),
+            Ok(1) => anyhow::bail!("FILM failed after starting the video stream"),
+            Ok(_) => eprintln!("FILM CUDA initialization failed, using GGML"),
+            Err(err) => eprintln!("Using GGML FILM: {err:#}"),
+        }
+    }
     let path: Vec<u16> = weights.as_os_str().encode_wide().chain([0]).collect();
     let dll = std::env::current_exe()?.with_file_name("stable-diffusion.dll");
     // The DLL reads stdin and writes stdout only in this dedicated process.
@@ -45,6 +56,27 @@ pub fn worker(weights: &Path, width: i32, height: i32) -> Result<()> {
         ensure!(filter(path.as_ptr(), width, height) == 0, "FILM failed");
     }
     Ok(())
+}
+
+// The optional DLL may decline before reading stdin. Once it consumes a
+// frame, errors must abort the job rather than silently dropping frames.
+fn accelerated_worker(weights: &Path, width: i32, height: i32) -> Result<i32> {
+    use sha2::{Digest, Sha256};
+    ensure!((1..=8192).contains(&width) && (1..=8192).contains(&height), "Invalid FILM dimensions");
+    let pixels = (width as u64).next_multiple_of(64) * (height as u64).next_multiple_of(64);
+    let free = crate::sysmon::available_vram().unwrap_or_default();
+    ensure!(pixels <= 4_194_304 && free >= (2 << 30) + pixels * 3072, "Insufficient FILM workspace");
+    let dll = std::env::current_exe()?.with_file_name("iw-sr.dll");
+    let lib = unsafe { libloading::Library::new(dll)? };
+    type Filter = unsafe extern "C" fn(*const u8, usize, i32, i32) -> i32;
+    let filter = unsafe { lib.get::<Filter>(b"film_filter")? };
+    ensure!(weights.metadata()?.len() == FILM_BYTES, "Invalid FILM size");
+    let data = std::fs::read(weights)?;
+    ensure!(
+        Sha256::digest(&data).iter().map(|b| format!("{b:02x}")).collect::<String>() == FILM_SHA256,
+        "Unexpected FILM checkpoint"
+    );
+    Ok(unsafe { filter(data.as_ptr(), data.len(), width, height) })
 }
 
 struct Video {

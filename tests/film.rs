@@ -203,3 +203,51 @@ fn esrgan_worker_writes_exact_rgb_on_tiled_video() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires release iw, CUDA, cuDNN and IW_MODEL_ROOT"]
+fn film_cudnn_reuses_features_and_preserves_originals() -> Result<()> {
+    let root = std::path::PathBuf::from(std::env::var_os("IW_MODEL_ROOT").unwrap());
+    let weights = film::find_weights(&root)?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("frames.rgb");
+    let (w, h) = (191usize, 107usize);
+    let frame = w * h * 3;
+    let mut raw = vec![0u8; 6 * frame];
+    for (i, pixel) in raw.chunks_exact_mut(3).enumerate() {
+        let x = i % w;
+        let y = (i / w) % h;
+        let t = i / (w * h);
+        pixel.copy_from_slice(&[(x + 7*t) as u8, (2*y + t) as u8,
+            if x.abs_diff(50 + t*6) < 17 && y.abs_diff(45) < 18 { 255 } else { 0 }]);
+    }
+    std::fs::write(&path, &raw)?;
+    let run = |enabled: &str| -> Result<Vec<u8>> {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_iw"))
+            .arg("film-worker").arg(&weights)
+            .arg(w.to_string()).arg(h.to_string())
+            .env("IW_FILM_CUDNN", enabled)
+            .stdin(std::fs::File::open(&path)?).output()?;
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{log}");
+        assert_eq!(log.contains("FILM cuDNN FP16"), enabled == "1", "{log}");
+        assert!(log.contains("frame 6"));
+        assert_eq!(out.stdout.len(), raw.len() * 2);
+        Ok(out.stdout)
+    };
+    let reference = run("0")?;
+    let fast = run("1")?;
+    for (i, pair) in fast.chunks_exact(2*frame).enumerate() {
+        let src = &raw[i*frame..(i+1)*frame];
+        assert!(src == &pair[..frame]);
+        if i == 5 {
+            assert!(src == &pair[frame..]);
+        } else {
+            let start = (2*i+1)*frame;
+            let error: u64 = pair[frame..].iter().zip(&reference[start..start+frame])
+                .map(|(&x,&y)| u64::from(x.abs_diff(y))).sum();
+            assert!(error < frame as u64, "midpoint {i} MAE exceeds 1");
+        }
+    }
+    Ok(())
+}

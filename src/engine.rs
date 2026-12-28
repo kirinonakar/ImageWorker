@@ -784,6 +784,17 @@ impl Engine {
             let pixels = self.upscale_diffusion(&ups.path, vae, image, factor, vram)?;
             return Ok((pixels, factor as f32));
         }
+        if (0.0..=4.0).contains(&ups.scale)
+            && std::env::var("IW_ESRGAN_CUDNN").as_deref() != Ok("0")
+            && std::env::var("IW_ESRGAN_LEGACY").as_deref() != Ok("1")
+            && let Some(free) = sysmon::available_vram()
+        {
+            let scale = if ups.scale == 0. { 4. } else { ups.scale };
+            match video_cudnn::upscale_image(&ups.path, &image, scale, free) {
+                Ok(output) => return Ok((output, scale)),
+                Err(err) => eprintln!("Using standard image upscaler: {err:#}"),
+            }
+        }
         let upscaler = RgbUpscaler::new(&self.api, &ups.path, ups.scale, true, VideoTile::LEGACY)?;
         let pixels = upscaler.frame(&image, None)?;
         Ok((pixels, upscaler.target))

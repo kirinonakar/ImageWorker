@@ -70,9 +70,9 @@ impl Package {
                 title: t("프레임 보간", "Frame interpolation"),
                 path: film::find_weights(root)
                     .unwrap_or_else(|_| root.join("etcs/film_net_fp32.pt")),
-                size: 137_905_674,
+                size: film::FILM_BYTES,
                 url: FILM_URL.into(),
-                hash: "10aadc0d25ad586e3af7dd7703f75ec1186fbfe2e11c0d219d30ecfe2db10aa3",
+                hash: film::FILM_SHA256,
             }],
         }
     }

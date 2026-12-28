@@ -8,19 +8,7 @@
 #include <vector>
 using namespace std;
 using json = nlohmann::json;
-#define GPU(x)                                                                                               \
-    do {                                                                                                     \
-        auto s_ = (x);                                                                                       \
-        if (s_)                                                                                              \
-            throw runtime_error(cudaGetErrorString(s_));                                                     \
-    } while (0)
-#define DNN(x)                                                                                               \
-    do {                                                                                                     \
-        auto s_ = (x);                                                                                       \
-        if (s_)                                                                                              \
-            throw runtime_error(cudnnGetErrorString(s_));                                                    \
-    } while (0)
-#define K(n) <<<((n)+255)/256,256>>>
+#include "check.cuh"
 using byte_t = unsigned char;
 vector<byte_t> read_pth(const byte_t *, size_t);
 
