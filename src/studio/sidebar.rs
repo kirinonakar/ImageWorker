@@ -342,7 +342,8 @@ impl Studio {
                 let current = if video_upscalers { &self.cfg.video_upscale } else { &self.settings.upscale };
                 if terms.is_empty() || (video_upscalers && matches_search(["Kandinsky VSR 2×", film::VSR_MODEL], &terms)) {
                     list = list.child(
-                        div()
+                        row()
+                            .when(video_upscalers, |r| r.child(model_files::availability(self.vsr_ready())))
                             .id(if video_upscalers { "video-upscaler-vsr" } else { "upscaler-none" })
                             .flex_none()
                             .cursor_pointer()

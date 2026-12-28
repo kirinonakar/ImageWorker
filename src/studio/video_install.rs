@@ -1,0 +1,564 @@
+use super::*;
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, File},
+    io::{Read, Write},
+    os::windows::process::CommandExt,
+    path::Path,
+    process::{Command as Process, Stdio},
+};
+
+const BASE: &str = "https://huggingface.co/kandinskylab/Kandinsky-6.0-VSR-2.0-distilled2steps-GGUF/resolve/5932d05392420b67c1dac144d74212c442f0079e";
+const SOURCES: [(&str, &str, &str); 3] = [
+    (
+        "GGUF Q8_0",
+        film::VSR_MODEL,
+        "c89c35dfcf858cd72c494adad7561a456b1641681b628f7c85ebf1e9f180ea75",
+    ),
+    (
+        "VAE",
+        "vae/diffusion_pytorch_model.safetensors",
+        "76460024619d6be1618bea3d676b0164f597106f0a518cae306f71b66433266e",
+    ),
+    (
+        "Latent upscaler",
+        "latent_upscaler/diffusion_pytorch_model.safetensors",
+        "ee43faf02cda418cf368a9c391e27f90045b440d16088ad0c3d1a04b763dcd91",
+    ),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Package {
+    Vsr,
+    Film,
+}
+
+#[derive(Clone)]
+pub(super) struct Weight {
+    title: &'static str,
+    path: PathBuf,
+    size: u64,
+    url: String,
+    hash: &'static str,
+}
+
+impl Package {
+    pub(super) const ALL: [Self; 2] = [Self::Vsr, Self::Film];
+
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Vsr => "Kandinsky VSR 2×",
+            Self::Film => "FILM 2×",
+        }
+    }
+
+    pub(super) fn files(self, root: &Path) -> Vec<Weight> {
+        const FILM_URL: &str = "https://github.com/dajes/frame-interpolation-pytorch/releases/download/v1.0.0/film_net_fp32.pt";
+        match self {
+            Self::Vsr => film::VSR_FILES
+                .into_iter()
+                .zip(SOURCES)
+                .map(|((folder, name, size), (title, remote, hash))| Weight {
+                    title,
+                    path: root.join(folder).join(name),
+                    size,
+                    url: format!("{BASE}/{remote}"),
+                    hash,
+                })
+                .collect(),
+            Self::Film => vec![Weight {
+                title: t("프레임 보간", "Frame interpolation"),
+                path: film::find_weights(root)
+                    .unwrap_or_else(|_| root.join("etcs/film_net_fp32.pt")),
+                size: 137_905_674,
+                url: FILM_URL.into(),
+                hash: "10aadc0d25ad586e3af7dd7703f75ec1186fbfe2e11c0d219d30ecfe2db10aa3",
+            }],
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Install {
+    root: PathBuf,
+    stop: Option<Arc<AtomicBool>>,
+    message: String,
+    bad: Vec<bool>,
+}
+
+fn transfer(
+    mut input: impl Read,
+    mut output: impl Write,
+    size: u64,
+    hash: &str,
+    stop: &AtomicBool,
+    mut progress: impl FnMut(u64),
+) -> Result<bool> {
+    let mut buf = vec![0; 1024 * 1024];
+    let mut digest = Sha256::new();
+    let mut count = 0;
+    let mut last = Instant::now();
+    loop {
+        ensure!(
+            !stop.load(Ordering::Relaxed),
+            "{}",
+            t("취소됨", "Cancelled")
+        );
+        let n = input.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        count += n as u64;
+        if count > size {
+            return Ok(false);
+        }
+        digest.update(&buf[..n]);
+        output.write_all(&buf[..n])?;
+        if last.elapsed() >= Duration::from_millis(150) {
+            progress(count);
+            last = Instant::now();
+        }
+    }
+    Ok(count == size
+        && digest
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+            == hash)
+}
+
+fn download(
+    path: &Path,
+    url: &str,
+    size: u64,
+    hash: &str,
+    stop: &AtomicBool,
+    progress: impl FnMut(u64),
+) -> Result<()> {
+    let dir = path.parent().unwrap();
+    fs::create_dir_all(dir)?;
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    let mut child = Process::new("curl.exe")
+        .creation_flags(0x08000000)
+        .args([
+            "-q",
+            "-fsSL",
+            "--proto",
+            "=https",
+            "--connect-timeout",
+            "20",
+            "--speed-limit",
+            "1",
+            "--speed-time",
+            "30",
+            url,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("curl.exe")?;
+    let result = transfer(
+        child.stdout.take().unwrap(),
+        &mut temp,
+        size,
+        hash,
+        stop,
+        progress,
+    );
+    if !matches!(result, Ok(true)) {
+        let _ = child.kill();
+    }
+    let out = child.wait_with_output()?;
+    let valid = result?;
+    ensure!(
+        out.status.success(),
+        "curl {} {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    ensure!(
+        valid,
+        "{}",
+        t("크기 또는 SHA-256 불일치", "Size or SHA-256 mismatch")
+    );
+    temp.as_file().sync_all()?;
+    ensure!(
+        !stop.load(Ordering::Relaxed),
+        "{}",
+        t("취소됨", "Cancelled")
+    );
+    temp.persist(path)?;
+    Ok(())
+}
+
+fn run(
+    root: &Path,
+    files: &[Weight],
+    install: bool,
+    stop: &AtomicBool,
+    mut report: impl FnMut(String, &[bool]),
+) -> Result<String> {
+    ensure!(
+        root.is_dir(),
+        "{}",
+        t("모델 폴더를 확인하세요", "Check the model folder")
+    );
+    let mut bad = vec![false; files.len()];
+    for (i, file) in files.iter().enumerate() {
+        let path = &file.path;
+        let (title, size, hash) = (file.title, file.size, file.hash);
+        let status = |action: &str, n: u64| {
+            format!(
+                "{}/{} · {title} · {action} {}%",
+                i + 1,
+                files.len(),
+                n * 100 / size
+            )
+        };
+        ensure!(
+            !stop.load(Ordering::Relaxed),
+            "{}",
+            t("취소됨", "Cancelled")
+        );
+        if path
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.len() == size)
+        {
+            let check = t("검증 중", "Verifying");
+            report(status(check, 0), &bad);
+            if transfer(File::open(path)?, std::io::sink(), size, hash, stop, |n| {
+                report(status(check, n), &bad)
+            })? {
+                continue;
+            }
+        }
+        bad[i] = true;
+        report(status(t("확인 필요", "Needs attention"), 0), &bad);
+        if install {
+            let action = t("다운로드 중", "Downloading");
+            report(status(action, 0), &bad);
+            download(path, &file.url, size, hash, stop, |n| {
+                report(status(action, n), &bad)
+            })
+            .context(title)?;
+            bad[i] = false;
+            report(status(action, size), &bad);
+        }
+    }
+    Ok(if bad.contains(&true) {
+        t(
+            "누락되거나 손상된 파일이 있습니다",
+            "Missing or damaged files",
+        )
+    } else {
+        t(
+            "설치 완료 · SHA-256 검증 통과",
+            "Installed · SHA-256 verified",
+        )
+    }
+    .into())
+}
+
+impl Install {
+    fn state(&self, root: &Path, i: usize, path: &Path, size: u64) -> Option<&'static str> {
+        match path.metadata() {
+            Ok(m)
+                if m.is_file()
+                    && m.len() == size
+                    && !(self.root == root && self.bad.get(i) == Some(&true)) =>
+            {
+                None
+            }
+            Ok(_) => Some(t("손상", "Damaged")),
+            Err(_) => Some(t("누락", "Missing")),
+        }
+    }
+
+    pub(super) fn missing(&self, root: &Path, files: &[Weight]) -> usize {
+        files
+            .iter()
+            .enumerate()
+            .filter(|(i, f)| self.state(root, *i, &f.path, f.size).is_some())
+            .count()
+    }
+}
+
+impl Studio {
+    pub(super) fn vsr_ready(&self) -> bool {
+        let root = &self.cfg.root;
+        film::VSR_FILES
+            .iter()
+            .enumerate()
+            .all(|(i, (folder, name, size))| {
+                self.video_installs[Package::Vsr as usize]
+                    .state(root, i, &root.join(folder).join(name), *size)
+                    .is_none()
+            })
+    }
+
+    fn start_install(&mut self, package: Package, install: bool, cx: &mut Context<Self>) {
+        let index = package as usize;
+        if self.video_installs[index].stop.is_some() {
+            return;
+        }
+        let root = self.cfg.root.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        self.video_installs[index] = Install {
+            root: root.clone(),
+            stop: Some(stop.clone()),
+            ..Default::default()
+        };
+        let (tx, rx) = async_channel::unbounded();
+        thread::spawn(move || {
+            let files = package.files(&root);
+            let mut bad = Vec::new();
+            let result = run(&root, &files, install, &stop, |msg, flags| {
+                bad = flags.to_vec();
+                if tx.send_blocking((msg, bad.clone())).is_err() {
+                    stop.store(true, Ordering::Relaxed);
+                }
+            });
+            let _ = tx.send_blocking((result.unwrap_or_else(|e| format!("{e:#}")), bad));
+        });
+        cx.spawn(async move |this, cx| {
+            while let Ok((msg, bad)) = rx.recv().await {
+                if this
+                    .update(cx, |s, cx| {
+                        s.video_installs[index].message = msg;
+                        s.video_installs[index].bad = bad;
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            let _ = this.update(cx, |s, cx| {
+                s.video_installs[index].stop = None;
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn video_form(
+        &self,
+        package: Package,
+        files: &[Weight],
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let job = &self.video_installs[package as usize];
+        let root = &self.cfg.root;
+        let same = job.root == *root;
+        let mut panel = column()
+            .id("video-form")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(package.name()),
+            );
+        let mut needed = 0;
+        for (i, file) in files.iter().enumerate() {
+            let state = job.state(root, i, &file.path, file.size);
+            if state.is_some() {
+                needed += file.size;
+            }
+            let relative = file.path.strip_prefix(root).unwrap_or(&file.path);
+            panel = panel.child(
+                column()
+                    .flex_none()
+                    .gap(px(3.))
+                    .child(
+                        label(format!(
+                            "{} · {:.2} GB · {}",
+                            file.title,
+                            file.size as f64 / 1e9,
+                            state.unwrap_or(t("설치됨", "Installed"))
+                        ))
+                        .when(state.is_some(), |l| l.text_color(rgb(0xffb66b))),
+                    )
+                    .child(
+                        row()
+                            .rounded(px(7.))
+                            .p(px(8.))
+                            .bg(rgb(0x293240))
+                            .child(model_files::availability(state.is_none()))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(13.))
+                                    .child(relative.display().to_string()),
+                            ),
+                    ),
+            );
+        }
+        if same || job.stop.is_some() {
+            panel = panel.child(label(job.message.clone()).text_color(rgb(ACCENT)));
+        }
+        if let Some(stop) = job.stop.clone() {
+            return panel.child(
+                row().child(
+                    button("video-stop", t("취소", "Cancel"), false)
+                        .on_click(move |_, _, _| stop.store(true, Ordering::Relaxed)),
+                ),
+            );
+        }
+        panel
+            .child(
+                row()
+                    .flex_wrap()
+                    .flex_none()
+                    .child(
+                        button(
+                            "video-check",
+                            t("설치 확인 (SHA-256)", "Verify (SHA-256)"),
+                            false,
+                        )
+                        .on_click(
+                            cx.listener(move |s, _, _, cx| s.start_install(package, false, cx)),
+                        ),
+                    )
+                    .when(needed > 0, |r| {
+                        r.child(
+                            button(
+                                "video-download",
+                                format!(
+                                    "{} · {:.2} GB",
+                                    t("다운로드 및 복구", "Download and repair"),
+                                    needed as f64 / 1e9
+                                ),
+                                true,
+                            )
+                            .on_click(
+                                cx.listener(move |s, _, _, cx| s.start_install(package, true, cx)),
+                            ),
+                        )
+                    }),
+            )
+            .when(needed > 0, |p| {
+                p.child(label(t(
+                    "정상 파일은 유지하며 손상된 파일은 새 파일로 교체합니다.",
+                    "Valid files are kept. Damaged files will be replaced.",
+                )))
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AtomicBool, BASE, Install, Package, PathBuf, Result, download, fs, run, transfer};
+
+    #[test]
+    fn missing_files_and_corruption() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut bad = Vec::new();
+        run(
+            dir.path(),
+            &Package::Vsr.files(dir.path()),
+            false,
+            &AtomicBool::new(false),
+            |_, flags| bad = flags.to_vec(),
+        )?;
+        assert_eq!(bad, [true; 3]);
+        let hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        for (data, expected) in [
+            ("abc", true),
+            ("xyz", false),
+            ("ab", false),
+            ("abcd", false),
+        ] {
+            assert_eq!(
+                transfer(
+                    data.as_bytes(),
+                    std::io::sink(),
+                    3,
+                    hash,
+                    &AtomicBool::new(false),
+                    |_| {}
+                )?,
+                expected
+            );
+        }
+        assert!(
+            transfer(
+                "abc".as_bytes(),
+                std::io::sink(),
+                3,
+                hash,
+                &AtomicBool::new(true),
+                |_| {}
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "needs installed VSR files under IW_TEST_MODEL_ROOT"]
+    fn installed_weights() -> Result<()> {
+        let root = PathBuf::from(std::env::var("IW_TEST_MODEL_ROOT")?);
+        let mut job = Install {
+            root: root.clone(),
+            ..Default::default()
+        };
+        for package in Package::ALL {
+            let files = package.files(&root);
+            job.bad.clear();
+            assert_eq!(job.missing(&root, &files), 0);
+            run(&root, &files, false, &AtomicBool::new(false), |_, flags| {
+                job.bad = flags.to_vec()
+            })?;
+            assert_eq!(job.bad, vec![false; files.len()]);
+            job.bad[0] = true;
+            assert_eq!(job.missing(&root, &files), 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "downloads the FILM release from GitHub"]
+    fn film_install() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let files = Package::Film.files(dir.path());
+        let job = Install::default();
+        assert_eq!(job.missing(dir.path(), &files), 1);
+        run(dir.path(), &files, true, &AtomicBool::new(false), |_, _| {})?;
+        assert_eq!(job.missing(dir.path(), &files), 0);
+        let alt = dir.path().join("custom");
+        fs::create_dir(&alt)?;
+        let dest = alt.join("film_net_fp32.pt");
+        fs::rename(&files[0].path, &dest)?;
+        assert_eq!(Package::Film.files(dir.path())[0].path, dest);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "needs Hugging Face"]
+    fn verified_download() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("sample");
+        fs::write(&path, b"original")?;
+        let fetch = |hash: &str| {
+            download(
+                &path,
+                &format!("{BASE}/README.md"),
+                7830,
+                hash,
+                &AtomicBool::new(false),
+                |_| {},
+            )
+        };
+        assert!(fetch("wrong").is_err());
+        assert_eq!(fs::read(&path)?, b"original");
+        fetch("1dc4a61d218d53736a4a5eb23936292eb46e82f82441595d380e343d15c59252")?;
+        assert_eq!(path.metadata()?.len(), 7830);
+        Ok(())
+    }
+}

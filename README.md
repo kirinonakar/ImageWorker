@@ -101,8 +101,9 @@ Open a video or select a video result. Choose the video upscaler in the preview 
 
 The [native CUDA engine](https://github.com/tummypics/kandinsky-vsr-2.0-cpp-engine) runs in **iw-vsr.exe** with no Python runtime. The supplied build targets SM 120 and requires CUDA 13 cuBLAS, FFmpeg and ffprobe. The GGUF loader converts the Q8_0 weights to the engine’s rotated INT8 and floating-point formats in memory. The native engine uses the 2× branch only.
 
-Put the [official GGUF](https://huggingface.co/kandinskylab/Kandinsky-6.0-VSR-2.0-distilled2steps-GGUF) under the configured model root at `unet/Kandinsky-6.0-VSR-2.0-distilled2steps-Q8_0.gguf`. Run `.\setup-vsr.ps1 -ModelRoot D:\path\to\models` once to install or verify the two companion weights (10.8 GB).
+Open **Options → Model settings → Kandinsky VSR**. Check the three [official weights](https://huggingface.co/kandinskylab/Kandinsky-6.0-VSR-2.0-distilled2steps-GGUF) by size or run SHA-256 verification. Download installs missing weights and replaces damaged ones only after verification. A full installation uses 12.3 GB. ImageWorker uses Windows curl.exe and the configured model folder. No setup script is needed.
 
+- `unet/Kandinsky-6.0-VSR-2.0-distilled2steps-Q8_0.gguf`
 - `vae/kandinsky6_vsr2_kvae_bf16.safetensors`
 - `latent_upscale_models/kandinsky6_vsr2_latent_upscaler_x2_x4_bf16.safetensors`
 
@@ -110,7 +111,7 @@ Put the [official GGUF](https://huggingface.co/kandinskylab/Kandinsky-6.0-VSR-2.
 
 Open or drop a video (MP4, MOV, MKV, WebM, AVI and others), or select a generated video from history. Click **Interpolate 2× (FILM)** in the preview toolbar. The new MP4 appears in the output folder and history. The output has twice the frame count, twice the average frame rate, and the first audio track encoded as AAC when present. Variable-rate clips are converted to constant frame rate.
 
-ImageWorker runs FILM in the patched `stable-diffusion.dll` using GGML CUDA. It requires FFmpeg and ffprobe on PATH and the original [`film_net_fp32.pt`](https://github.com/dajes/frame-interpolation-pytorch/releases/download/v1.0.0/film_net_fp32.pt). ImageWorker searches the selected **Model Folder**, checking `etcs`, `vfi`, `film`, `checkpoints/film` and the root first, then all subfolders.
+Select **Options → Model settings → FILM 2×** to verify or download the weights (138 MB). New installations use `etcs/film_net_fp32.pt`. ImageWorker runs FILM in the patched `stable-diffusion.dll` using GGML CUDA. It requires FFmpeg and ffprobe on PATH and the original [`film_net_fp32.pt`](https://github.com/dajes/frame-interpolation-pytorch/releases/download/v1.0.0/film_net_fp32.pt). ImageWorker searches the selected **Model Folder**, checking `etcs`, `vfi`, `film`, `checkpoints/film` and the root first, then all subfolders.
 
 ## CLI
 

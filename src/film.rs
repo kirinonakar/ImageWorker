@@ -271,6 +271,12 @@ pub const VSR_VAE: &str = "vae/kandinsky6_vsr2_kvae_bf16.safetensors";
 pub const VSR_LATENT: &str =
     "latent_upscale_models/kandinsky6_vsr2_latent_upscaler_x2_x4_bf16.safetensors";
 
+pub const VSR_FILES: [(&str, &str, u64); 3] = [
+    ("unet", VSR_MODEL, 1_517_321_824),
+    ("", VSR_VAE, 3_477_800_286),
+    ("", VSR_LATENT, 7_308_101_968),
+];
+
 pub fn upscale(
     exe: &Path,
     root: &Path,
@@ -283,11 +289,8 @@ pub fn upscale(
     let mut cmd = cuda_command(exe, cuda)?;
     // The native kernels expect the exact tensor layouts in the pinned release.
     // Reject partial downloads before mapping the weights in the worker.
-    for (path, size) in [
-        (root.join("unet").join(VSR_MODEL), 1_517_321_824u64),
-        (root.join(VSR_VAE), 3_477_800_286),
-        (root.join(VSR_LATENT), 7_308_101_968),
-    ] {
+    for (folder, name, size) in VSR_FILES {
+        let path = root.join(folder).join(name);
         let meta = path.metadata().with_context(|| {
             crate::tr!(
                 "Kandinsky VSR 모델을 찾지 못했습니다: {}",

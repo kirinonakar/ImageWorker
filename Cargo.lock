@@ -2524,6 +2524,7 @@ dependencies = [
  "rfd",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "walkdir",
  "windows-sys 0.61.2",

@@ -94,7 +94,7 @@ cargo build --release --locked
 if ($LASTEXITCODE) { throw "Rust build failed" }
 New-Item -ItemType Directory -Force dist | Out-Null
 Copy-Item target/release/ImageWorker.exe,target/release/iw.exe,target/release/stable-diffusion.dll,$tok,LICENSE,README.md dist/
-Copy-Item target/release/iw-vsr.exe,setup-vsr.ps1 dist/
+Copy-Item target/release/iw-vsr.exe dist/
 Copy-Item native/vsr/third_party/nlohmann/LICENSE.MIT dist/LICENSE-json.txt
 Copy-Item native/sd/LICENSE dist/LICENSE-sd.txt
 Copy-Item native/sd/ggml/LICENSE dist/LICENSE-ggml.txt

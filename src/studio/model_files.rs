@@ -1,10 +1,13 @@
 use super::*;
+use video_install::{Package, Weight};
 
 pub(super) struct Editor {
     search: Field,
     selected: String,
     edits: BTreeMap<String, BTreeMap<String, String>>,
     picking: bool,
+    package: Option<Package>,
+    weights: [Vec<Weight>; 2],
 }
 
 fn display_order<'a>(
@@ -54,20 +57,19 @@ impl Studio {
         if self.model_editor.is_some() {
             return;
         }
-        let Some(id) = self
+        let id = self
             .cat
             .models
             .get(self.current)
             .map(|m| &m.id)
-            .or_else(|| self.cat.combinations.keys().next())
-        else {
-            return;
-        };
+            .or_else(|| self.cat.combinations.keys().next());
         let search = field("", cx);
         cx.observe(&search, |_, _, cx| cx.notify()).detach();
         self.model_editor = Some(Editor {
             search,
-            selected: id.clone(),
+            selected: id.cloned().unwrap_or_default(),
+            package: id.is_none().then_some(Package::Vsr),
+            weights: Package::ALL.map(|p| p.files(&self.cfg.root)),
             edits: BTreeMap::new(),
             picking: false,
         });
@@ -161,27 +163,74 @@ impl Studio {
     }
 
     pub(super) fn model_panel(&self, editor: &Editor, cx: &mut Context<Self>) -> Div {
-        let query = editor.search.read(cx).text().to_lowercase();
-        let terms: Vec<_> = query.split_whitespace().collect();
-        let models: HashMap<_, _> = self.cat.models.iter().map(|m| (&m.id, m)).collect();
-        let mut found = false;
-        let mut list = column()
-            .id("combos")
+        column()
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll();
-        for (i, id) in self.cat.combinations.keys().enumerate() {
-            let matches = match models.get(id) {
-                Some(model) => sidebar::matches_model(model, &terms),
-                None => sidebar::matches_search([id], &terms),
+            .child(
+                row()
+                    .justify_between()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(t("모델 설정", "Model settings")),
+                    )
+                    .child(
+                        row()
+                            .when(!self.cat.combinations.is_empty(), |r| {
+                                r.child(button("combo-save", t("저장", "Save"), true).on_click(
+                                    cx.listener(|s, _, _, cx| {
+                                        if let Err(e) = s.save_model_files(cx) {
+                                            s.fail(e)
+                                        }
+                                        cx.notify()
+                                    }),
+                                ))
+                            })
+                            .child(button("combo-close", t("닫기", "Close"), false).on_click(
+                                cx.listener(|s, _, _, cx| {
+                                    s.model_editor = None;
+                                    cx.notify()
+                                }),
+                            )),
+                    ),
+            )
+            .child(self.combinations_panel(editor, cx))
+    }
+
+    fn combinations_panel(&self, editor: &Editor, cx: &mut Context<Self>) -> Div {
+        let query = editor.search.read(cx).text().to_lowercase();
+        let terms: Vec<_> = query.split_whitespace().collect();
+        let models: HashMap<_, _> = self.cat.models.iter().map(|m| (m.id.as_str(), m)).collect();
+        let mut found = false;
+        let mut list = column().id("combos").flex_1().min_h_0().overflow_y_scroll();
+        let video = Package::ALL.into_iter().map(|p| (Some(p), p.name()));
+        let combinations = self.cat.combinations.keys().map(|id| (None, id.as_str()));
+        for (i, (package, id)) in video.chain(combinations).enumerate() {
+            let matches = match package {
+                Some(Package::Vsr) => sidebar::matches_search(
+                    [id, film::VSR_MODEL, "동영상 업스케일 video upscale"],
+                    &terms,
+                ),
+                Some(Package::Film) => sidebar::matches_search(
+                    [id, "film_net_fp32.pt", "프레임 보간 frame interpolation"],
+                    &terms,
+                ),
+                None => match models.get(id) {
+                    Some(model) => sidebar::matches_model(model, &terms),
+                    None => sidebar::matches_search([id], &terms),
+                },
             };
             if !matches {
                 continue;
             }
             found = true;
-            let active = id == &editor.selected;
-            let name = id.clone();
-            let missing = self.cfg.missing_count(&self.cat, id);
+            let active = editor.package == package && (package.is_some() || id == editor.selected);
+            let name = id.to_owned();
+            let missing = match package {
+                Some(p) => self.video_installs[p as usize]
+                    .missing(&self.cfg.root, &editor.weights[p as usize]),
+                None => self.cfg.missing_count(&self.cat, id),
+            };
             list = list.child(
                 column()
                     .id(("combo", i))
@@ -197,7 +246,7 @@ impl Studio {
                                 .flex_1()
                                 .min_w_0()
                                 .text_size(px(13.))
-                                .child(id.clone()),
+                                .child(id.to_owned()),
                         ),
                     )
                     .when(missing > 0, |d| {
@@ -207,7 +256,11 @@ impl Studio {
                         )
                     })
                     .on_click(cx.listener(move |s, _, _, cx| {
-                        s.model_editor.as_mut().unwrap().selected = name.clone();
+                        let editor = s.model_editor.as_mut().unwrap();
+                        editor.package = package;
+                        if package.is_none() {
+                            editor.selected = name.clone();
+                        }
                         cx.notify()
                     })),
             );
@@ -222,6 +275,17 @@ impl Studio {
             .child(label(t("모델 검색", "Search models")))
             .child(editor.search.clone())
             .child(list);
+        if let Some(p) = editor.package {
+            return column()
+                .flex_1()
+                .min_h_0()
+                .child(label(self.cfg.root.display().to_string()))
+                .child(row().flex_1().min_h_0().child(list).child(self.video_form(
+                    p,
+                    &editor.weights[p as usize],
+                    cx,
+                )));
+        }
         let id = &editor.selected;
         let mut form = column()
             .id("combo-form")
@@ -294,36 +358,111 @@ impl Studio {
         column()
             .flex_1()
             .min_h_0()
-            .child(
-                row()
-                    .justify_between()
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(t("모델 설정", "Model settings")),
-                    )
-                    .child(
-                        row()
-                            .child(button("combo-save", t("저장", "Save"), true).on_click(
-                                cx.listener(|s, _, _, cx| {
-                                    if let Err(e) = s.save_model_files(cx) {
-                                        s.fail(e)
-                                    }
-                                    cx.notify()
-                                }),
-                            ))
-                            .child(button("combo-close", t("닫기", "Close"), false).on_click(
-                                cx.listener(|s, _, _, cx| {
-                                    s.model_editor = None;
-                                    cx.notify()
-                                }),
-                            )),
-                    ),
-            )
             .child(label(t(
                 "파일명을 눌러 모델 폴더에서 선택하세요. 자동을 누르면 기본 조합으로 돌아갑니다.",
                 "Click a filename to browse the model folder. Auto restores default matching.",
             )))
             .child(row().flex_1().min_h_0().child(list).child(form))
     }
+}
+
+#[cfg(all(test, feature = "render-tests"))]
+#[core::prelude::v1::test]
+fn video_model_rows_switch_right_form() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut app = HeadlessAppContext::new(gpui_platform::current_platform(true).text_system());
+    let handle = app.open_window(size(px(1100.), px(850.)), |_, cx| {
+        cx.new(|cx| {
+            let mut s = Studio::with_config(
+                Ok(Config {
+                    root: tmp.path().into(),
+                    output: tmp.path().into(),
+                    ..Default::default()
+                }),
+                cx,
+            );
+            s.events.close();
+            s.cfg_ready = false;
+            s.cat.models.clear();
+            s.cat.combinations.clear();
+            s.cat
+                .combinations
+                .insert("fixture".into(), Default::default());
+            s.open_model_editor(cx);
+            s
+        })
+    })?;
+    let rects = |app: &mut HeadlessAppContext, colors: &[u32]| -> Result<Vec<Bounds<Pixels>>> {
+        app.run_until_parked();
+        app.update_window(handle.into(), |_, w, cx| {
+            w.draw(cx).clear(cx);
+            let scale = w.scale_factor();
+            w.painted_quads()
+                .iter()
+                .filter(|q| {
+                    colors
+                        .iter()
+                        .any(|&c| q.background == solid_background(rgb(c)))
+                })
+                .map(|q| {
+                    let b = q.bounds;
+                    Bounds::new(
+                        point(px(b.origin.x.0 / scale), px(b.origin.y.0 / scale)),
+                        size(px(b.size.width.0 / scale), px(b.size.height.0 / scale)),
+                    )
+                })
+                .collect()
+        })
+    };
+    let click = |app: &mut HeadlessAppContext, position| -> Result<()> {
+        app.update_window(handle.into(), |_, w, cx| {
+            w.draw(cx).clear(cx);
+            for e in [
+                PlatformInput::MouseMove(MouseMoveEvent {
+                    position,
+                    ..Default::default()
+                }),
+                PlatformInput::MouseDown(MouseDownEvent {
+                    position,
+                    button: MouseButton::Left,
+                    click_count: 1,
+                    ..Default::default()
+                }),
+                PlatformInput::MouseUp(MouseUpEvent {
+                    position,
+                    button: MouseButton::Left,
+                    click_count: 1,
+                    ..Default::default()
+                }),
+            ] {
+                w.dispatch_event(e, cx);
+            }
+        })?;
+        app.run_until_parked();
+        Ok(())
+    };
+
+    let mut cards: Vec<_> = rects(&mut app, &[PANEL, 0x1d3a57])?
+        .into_iter()
+        .filter(|b| {
+            b.origin.x > px(320.)
+                && b.size.width > px(150.)
+                && b.size.width < px(300.)
+                && b.size.height > px(25.)
+                && b.size.height < px(100.)
+        })
+        .collect();
+    cards.sort_by_key(|b| b.origin.y);
+    cards.dedup();
+    assert_eq!(cards.len(), 3, "{cards:?}");
+    for (i, expected) in [Some(Package::Vsr), Some(Package::Film), None]
+        .into_iter()
+        .enumerate()
+    {
+        click(&mut app, cards[i].center())?;
+        handle.update(&mut app, |s, _, _| {
+            assert!(s.model_editor.as_ref().unwrap().package == expected)
+        })?;
+    }
+    Ok(())
 }

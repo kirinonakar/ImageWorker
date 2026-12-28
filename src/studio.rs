@@ -12,6 +12,7 @@ mod inputs;
 mod jobs;
 mod layout;
 mod model_files;
+mod video_install;
 mod playback;
 mod prompts;
 mod persistence;
@@ -194,6 +195,7 @@ pub(super) struct Studio {
     frames_synced: String,
     fps_synced: String,
     title_dark: bool,
+    video_installs: [video_install::Install; 2],
     model_editor: Option<model_files::Editor>,
     mcp_open: bool,
     settings_open: bool,
@@ -417,6 +419,7 @@ impl Studio {
             frames_synced: String::new(),
             fps_synced: String::new(),
             title_dark: false,
+            video_installs: Default::default(),
             model_editor: None,
             mcp_open: false,
             settings_open: false,

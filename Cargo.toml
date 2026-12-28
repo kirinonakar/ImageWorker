@@ -12,9 +12,10 @@ required-features = ["gui"]
 [features]
 render-tests = ['gui','gpui/test-support','gpui_platform/test-support','dep:gpui_renderer_wgpu']
 default = ["gui"]
-gui = ["dep:gpui","dep:gpui_platform","dep:raw-window-handle","dep:rfd","windows-sys/Win32_UI_Input_KeyboardAndMouse","windows-sys/Win32_UI_Shell","windows-sys/Win32_UI_WindowsAndMessaging"]
+gui = ["dep:sha2","dep:gpui","dep:gpui_platform","dep:raw-window-handle","dep:rfd","windows-sys/Win32_UI_Input_KeyboardAndMouse","windows-sys/Win32_UI_Shell","windows-sys/Win32_UI_WindowsAndMessaging"]
 
 [dependencies]
+sha2 = { version="0.11", optional=true }
 windows-sys = { version="0.61", features=["Win32_Security","Win32_System_Console","Win32_System_Memory","Win32_System_Threading"] }
 raw-window-handle = { version="0.6", optional=true }
 async-channel = '2.5'
