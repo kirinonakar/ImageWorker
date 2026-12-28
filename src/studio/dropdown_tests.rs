@@ -7,13 +7,14 @@ fn dropdown_clicks_only_reach_the_visible_control() -> Result<()> {
     let mut app = HeadlessAppContext::new(gpui_platform::current_platform(true).text_system());
     let handle = app.open_window(size(px(1240.), px(850.)), |_, cx| {
         cx.new(|cx| {
-            let s = Studio::with_config(
+            let mut s = Studio::with_config(
                 Ok(Config {
                     root: tmp.path().into(),
                     ..Default::default()
                 }),
                 cx,
             );
+            s.cfg_ready = false; // Keep test clicks out of the user's settings.
             s.events.close();
             s
         })
@@ -84,6 +85,19 @@ fn dropdown_clicks_only_reach_the_visible_control() -> Result<()> {
         2,
         "two sampler/scheduler buttons: {anchors:?}"
     );
+    let toggle = rects(&mut app, &[0x253040])?
+        .into_iter()
+        .next()
+        .expect("sampling section toggle")
+        .center();
+    for collapsed in [true, false] {
+        click(&mut app, toggle)?;
+        assert_eq!(handle.update(&mut app, |s, _, _| s.cfg.sampling_collapsed)?, collapsed);
+        let visible = rects(&mut app, &[0x2b3544])?;
+        for field in &fields {
+            assert_eq!(visible.contains(field), !collapsed);
+        }
+    }
     let ratio = anchors
         .iter()
         .filter(|b| b.size.width > px(200.) && b.origin.y < fields[0].origin.y)

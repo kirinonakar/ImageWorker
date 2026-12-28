@@ -487,18 +487,50 @@ impl Studio {
                     )),
                 ))
             })
-            .child(self.pair(("steps", t("스텝", "Steps")), ("cfg", "CFG")))
             .child(
                 row()
-                    .items_start()
-                    .child(self.choice_cell("sampler", t("샘플러", "Sampler"), &SAMPLERS, cx))
-                    .child(self.choice_cell(
-                        "scheduler",
-                        t("스케줄러", "Scheduler"),
-                        &SCHEDULERS,
-                        cx,
-                    )),
+                    .id("sampling-toggle")
+                    .flex_none()
+                    .cursor_pointer()
+                    .justify_between()
+                    .h(px(24.))
+                    .px(px(8.))
+                    .rounded(px(6.))
+                    .bg(rgb(0x253040))
+                    .hover(|d| d.bg(rgb(0x354455)))
+                    .child(label(t("샘플링 및 VRAM 설정", "Sampling & VRAM settings")))
+                    .child(
+                        div()
+                            .font_family(ICON_FONT)
+                            .text_size(px(11.))
+                            .child(if self.cfg.sampling_collapsed { "▸" } else { "▾" }),
+                    )
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.cfg.sampling_collapsed ^= true;
+                        s.open_choice = None;
+                        s.schedule_save(cx);
+                        cx.notify();
+                    })),
             )
+            .when(!self.cfg.sampling_collapsed, |c| {
+                c.child(self.pair(("steps", t("스텝", "Steps")), ("cfg", "CFG")))
+                    .child(
+                        row()
+                            .items_start()
+                            .child(self.choice_cell("sampler", t("샘플러", "Sampler"), &SAMPLERS, cx))
+                            .child(self.choice_cell(
+                                "scheduler",
+                                t("스케줄러", "Scheduler"),
+                                &SCHEDULERS,
+                                cx,
+                            )),
+                    )
+                    .child(label(t(
+                        "VRAM (GiB)  ·  음수는 여유 공간, 0은 자동",
+                        "VRAM (GiB)  ·  negative = free space, 0 = auto",
+                    )))
+                    .child(row().child(div().flex_1().child(self.fields["vram"].clone())))
+            })
             .child(self.pair(
                 ("seed", t("시드  ·  -1 무작위", "Seed  ·  -1 random")),
                 ("strength", t("변경 강도", "Strength")),
@@ -573,12 +605,7 @@ impl Studio {
                 ),
             );
         }
-        col.child(label(t(
-            "VRAM (GiB)  ·  음수는 여유 공간, 0은 자동",
-            "VRAM (GiB)  ·  negative = free space, 0 = auto",
-        )))
-        .child(row().child(div().flex_1().child(self.fields["vram"].clone())))
-        .child(
+        col.child(
             row()
                 .child(
                     button("sage", if imageworker::engine::sage_fp4() {

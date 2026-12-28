@@ -37,6 +37,8 @@ pub struct Config {
     #[serde(default)]
     pub size: Option<SizeChoice>,
     #[serde(default)]
+    pub sampling_collapsed: bool,
+    #[serde(default)]
     pub presets: BTreeMap<String, Settings>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub workflows: BTreeMap<String, Workflow>,
@@ -78,6 +80,7 @@ impl Default for Config {
             root: ROOT.into(),
             output: PathBuf::new(),
             size: None,
+            sampling_collapsed: false,
             presets: BTreeMap::new(),
             workflows: BTreeMap::new(),
             model_files: BTreeMap::new(),
@@ -138,6 +141,20 @@ impl Config {
 mod tests {
     use super::*;
     use crate::{Family, Lora};
+    #[test]
+    fn sampling_section_defaults_open_and_remembers_toggles() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg: Config = serde_json::from_str(r#"{"root":"models"}"#)?;
+        assert!(!cfg.sampling_collapsed);
+        for collapsed in [true, false] {
+            cfg.sampling_collapsed = collapsed;
+            cfg.save_to(dir.path())?;
+            cfg = Config::read_from(dir.path())?;
+            assert_eq!(cfg.sampling_collapsed, collapsed);
+        }
+        Ok(())
+    }
+
     #[test]
     fn video_upscaler_preferences_are_optional_and_independent() -> Result<()> {
         let legacy: Config = serde_json::from_value(serde_json::json!({"root":"models","upscale":"still"}))?;
