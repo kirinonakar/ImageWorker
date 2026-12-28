@@ -19,11 +19,7 @@ impl Studio {
             .items_start()
             .flex_none()
             .child(
-                button("open", "🗁", false)
-                    .w(px(34.))
-                    .px(px(0.))
-                    .text_size(px(16.))
-                    .font_family(ICON_FONT)
+                icon_button("open", "\u{E8E5}", t("파일 열기", "Open file"))
                     .on_click(cx.listener(|s, _, _, cx| s.open(false, cx))),
             )
             .child(
