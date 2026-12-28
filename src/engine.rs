@@ -932,6 +932,12 @@ impl Engine {
             opts.set("force_sdxl_vae_conv_scale", true)?;
         }
         if s.sage {
+            // Qwen's automatic prefix cache uses FP32 outside Flash. At 1.5 MP
+            // the two CFG branches hold ~12 GiB per reference, forcing layer
+            // reloads between steps. Keep the prefix in FP16 for Sage too.
+            if model.family == Family::QwenImage21 {
+                opts.set("model_args", "qwen_image_2_1_prefix_cache_type=f16")?;
+            }
             opts.set("attn_type", "sage3")?
         } else {
             opts.set("flash_attn", true)?
