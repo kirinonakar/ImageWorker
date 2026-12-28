@@ -581,7 +581,11 @@ impl Studio {
         .child(
             row()
                 .child(
-                    button("sage", "Sage 3 · FP4", self.settings.sage)
+                    button("sage", if imageworker::engine::sage_fp4() {
+                        "Sage 3 · FP4"
+                    } else {
+                        "Sage 2++ · FP8"
+                    }, self.settings.sage)
                         .flex_1()
                         .px(px(4.))
                         .text_size(px(12.))

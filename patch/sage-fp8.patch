@@ -1,0 +1,104 @@
+diff --git a/src/core/cuda/sage_attention.cu b/src/core/cuda/sage_attention.cu
+index e285932..8a85b61 100644
+--- a/src/core/cuda/sage_attention.cu
++++ b/src/core/cuda/sage_attention.cu
+@@ -295,5 +295,5 @@ namespace sd_cuda {
+     // actual CUDA submissions. Print a bounded number of distinct shapes and
+     // use stderr so CLI JSON and MCP stdio remain machine-readable.
+-    static void trace_fp4(const sage::Problem& p) {
++    static void trace_sage(const sage::Problem& p, sage::Kernel kernel) {
+         static const bool enabled = [] {
+             const char* env = std::getenv("IMAGEWORKER_SAGE_TRACE");
+@@ -302,14 +302,16 @@ namespace sd_cuda {
+         if (!enabled)
+             return;
+-        using Shape = std::array<int, 6>;
++        using Shape = std::array<int, 7>;
+         static thread_local std::array<Shape, 16> seen{};
+         static thread_local size_t count = 0;
+-        const Shape shape{p.head_dim, p.lq, p.lk, p.hq, p.hk, p.batch};
++        const Shape shape{int(kernel), p.head_dim, p.lq, p.lk, p.hq, p.hk, p.batch};
+         if (count == seen.size() || std::find(seen.begin(), seen.begin() + count, shape) != seen.begin() + count)
+             return;
+         seen[count++] = shape;
+-        const auto workspace = sage::Workspace(p, sage::Kernel::Fp4);
+-        std::fprintf(stderr, "[Sage3 NVFP4] q=%d k=%d d=%d heads=%d/%d batch=%d scratch=%.1f MiB\n",
+-                     p.lq, p.lk, p.head_dim, p.hq, p.hk, p.batch, double(workspace.size) / (1024.0 * 1024.0));
++        const auto workspace = sage::Workspace(p, kernel);
++        const char* label = kernel == sage::Kernel::Fp4 ? "Sage3 NVFP4" :
++                            kernel == sage::Kernel::Fp8PlusPlus ? "Sage2++ FP8" : "Sage2 FP8";
++        std::fprintf(stderr, "[%s] q=%d k=%d d=%d heads=%d/%d batch=%d scratch=%.1f MiB\n",
++                     label, p.lq, p.lk, p.head_dim, p.hq, p.hk, p.batch, double(workspace.size) / (1024.0 * 1024.0));
+     }
+
+@@ -328,6 +330,6 @@ namespace sd_cuda {
+         const bool rotate  = kernel == sage::Kernel::Int8 && sage::int8_attention_rotation;
+         auto problem       = sage_problem(nodes[count - 1], params);
+-        if (mode == GGML_SAGE_ATTN_3)
+-            trace_fp4(problem);
++        if (kernel == sage::Kernel::Fp4 || kernel == sage::Kernel::Fp8 || kernel == sage::Kernel::Fp8PlusPlus)
++            trace_sage(problem, kernel);
+         if (count >= hidden_pair_min) {
+             const sage::Workspace work(problem, kernel);
+diff --git a/src/core/ggml_extend.cpp b/src/core/ggml_extend.cpp
+index 2d48ab1..963b52a 100644
+--- a/src/core/ggml_extend.cpp
++++ b/src/core/ggml_extend.cpp
+@@ -820,4 +820,10 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
+     float scale = (1.0f / sqrt((float)d_head));
+
++    // For short text/audio spans the cost of packing Q/K/V dominates.
++    // Preserve conditioning precision and keep Flash's strided fast path.
++    const bool sage_fp8 = attn_type == SDAttentionType::SAGE2_PLUS_PLUS || attn_type == SDAttentionType::SAGE2;
++    if (sage_fp8 && (L_q < 1024 || L_k < 1024 || mask != nullptr))
++        attn_type = SDAttentionType::FLASH;
++
+ #ifndef SD_USE_UPSTREAM_GGML
+     if (attn_type != SDAttentionType::DEFAULT && attn_type != SDAttentionType::FLASH) {
+@@ -836,5 +842,5 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
+     // full activation buffers before and after every UNet attention layer.
+     if (!skip_reshape && attn_type == SDAttentionType::FLASH && !mask && kv_scale == 1.f &&
+-        d_head == 64 && n_head == n_kv_head && C == d_head * n_head &&
++        (d_head == 64 || (sage_fp8 && d_head == 128)) && n_head == n_kv_head && C == d_head * n_head &&
+         k->ne[0] == C && k->ne[2] == N && ggml_are_same_shape(k, v) &&
+         q->ne[3] == 1 && k->ne[3] == 1 && q->type == GGML_TYPE_F32 &&
+diff --git a/src/model/diffusion/qwen_image_2_1.hpp b/src/model/diffusion/qwen_image_2_1.hpp
+index 5f967b0..0d8ae8f 100644
+--- a/src/model/diffusion/qwen_image_2_1.hpp
++++ b/src/model/diffusion/qwen_image_2_1.hpp
+@@ -224,8 +224,11 @@ namespace Qwen {
+                 auto prefix_v = ctx->load_cache_tensor(cache.name + ".v");
+                 GGML_ASSERT(prefix_k != nullptr && prefix_v != nullptr);
+-                // Automatic F16 caching already verified Flash Attention at unit scale.
+-                // Append only the new rows in its input type, without expanding the
+-                // entire prefix to F32 and then converting it back on every step.
+-                if (cache.flash_attn_used && ctx->attn_type == SDAttentionType::FLASH &&
++                // Reuse the packed FP16 prefix directly. Sage accepts the same
++                // [D, tokens, heads, batch] views as Flash, including strided V.
++                const bool flash = cache.flash_attn_used && ctx->attn_type == SDAttentionType::FLASH;
++                const bool sage = q->ne[1] >= 1024 && (ctx->attn_type == SDAttentionType::SAGE2_PLUS_PLUS ||
++                                                       ctx->attn_type == SDAttentionType::SAGE2) &&
++                                  (ctx->attn_scale <= 0.f || ctx->attn_scale == 1.f);
++                if ((flash || sage) &&
+                     prefix_k->type == GGML_TYPE_F16 && prefix_v->type == GGML_TYPE_F16 &&
+                     q->ne[3] == 1 && v->ne[3] == 1 && sd_backend_is(ctx->backend, "CUDA")) {
+@@ -248,8 +251,15 @@ namespace Qwen {
+                     auto keys = append(pk, k, false);
+                     auto values = append(pv, v, true);
+-                    auto attn = ggml_flash_attn_ext(gc, q, keys, values,
+-                                                    nullptr, 1.f / sqrt((float)dim_head), 0.f, 0.f);
+-                    if (ggml_backend_supports_op(ctx->backend, attn)) {
+-                        ggml_prec_set_acc(attn, GGML_PREC_F32);
++                    const float scale = 1.f / sqrt((float)dim_head);
++                    ggml_tensor* attn = nullptr;
++#ifndef SD_USE_UPSTREAM_GGML
++                    if (sage)
++                        attn = ggml_ext_sage_attn(ctx, q, keys, values, scale, sd_sage_attn_mode(ctx->attn_type));
++#endif
++                    if (flash)
++                        attn = ggml_flash_attn_ext(gc, q, keys, values, nullptr, scale, 0.f, 0.f);
++                    if (attn && ggml_backend_supports_op(ctx->backend, attn)) {
++                        if (flash)
++                            ggml_prec_set_acc(attn, GGML_PREC_F32);
+                         result = ggml_reshape_3d(gc, attn, dim_head * heads, q->ne[1], 1);
+                     }

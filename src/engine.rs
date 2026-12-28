@@ -330,6 +330,11 @@ fn ltx_tile(pixels: u32) -> u32 {
     (pixels - 128).div_ceil(count * 32) * 32 + 128
 }
 
+// FP4 remains available for long sequences where FP8 scratch space is too large.
+pub fn sage_fp4() -> bool {
+    std::env::var_os("IMAGEWORKER_SAGE_FP4").is_some_and(|v| v == "1")
+}
+
 // With numeric zero the native planner places weights automatically but does not
 // enforce a hard runtime budget. A large video graph can then page through WDDM
 // instead of using the engine's bounded layer-prefetch path.
@@ -938,7 +943,7 @@ impl Engine {
             if model.family == Family::QwenImage21 {
                 opts.set("model_args", "qwen_image_2_1_prefix_cache_type=f16")?;
             }
-            opts.set("attn_type", "sage3")?
+            opts.set("attn_type", if sage_fp4() { "sage3" } else { "sage2++" })?
         } else {
             opts.set("flash_attn", true)?
         }

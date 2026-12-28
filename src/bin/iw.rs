@@ -86,7 +86,7 @@ enum Cmd {
         scheduler: Option<String>,
         #[arg(long)]
         tile: bool,
-        /// Use Blackwell NVFP4 attention (may change the image)
+        /// Use Sage 2++ for long sequences and Flash for short ones (may change output)
         #[arg(long)]
         sage: bool,
         /// Combine positive and negative guidance (uses more VRAM)
@@ -853,7 +853,7 @@ fn tools() -> Value {
         "fps":{"type":"integer","minimum":1,"maximum":60},
         "sampler":{"type":"string","minLength":1}, "scheduler":{"type":"string","minLength":1},
         "vram":vram, "tile":{"type":"boolean","description":"VAE tiling saves VRAM."},
-        "sage":{"type":"boolean","description":"Blackwell NVFP4 attention."},
+        "sage":{"type":"boolean","description":"Sage 2++ with Flash for short or unsupported attention layers."},
         "batched_cfg":{"type":"boolean","description":"Uses more VRAM."},
         "hires_fix":{"type":"boolean","description":"SDXL/SD 1.5 only: second pass at 1.5x."},
         "loras":{"type":"array","description":"Names from loras. high: Wan 2.2 high-noise only.",
