@@ -182,6 +182,14 @@ impl Studio {
         self.set_image(first.clone(), false, cx)
     }
 
+    pub(super) fn select_source_video(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.input(None, cx);
+        self.error = false;
+        self.status = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        self.source_video = Some(path);
+        self.switch_view(true);
+    }
+
     pub(super) fn set_image(
         &mut self,
         path: PathBuf,
@@ -189,12 +197,8 @@ impl Studio {
         cx: &mut Context<Self>,
     ) -> Result<()> {
         if !mask && film::is_video(&path) {
-            self.input(None, cx);
             self.remember(path.clone(), false);
-            self.error = false;
-            self.status = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            self.source_video = Some(path);
-            self.switch_view(true);
+            self.select_source_video(path, cx);
             return Ok(());
         }
         Self::validate_image(&path)?;

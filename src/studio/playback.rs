@@ -794,6 +794,16 @@ fn video_source_and_result_tabs() -> Result<()> {
         assert_eq!(s.status, "source.mp4");
         s.select_preview_tab(false);
         assert_eq!(s.active_video(), Some(&output));
+        s.select_source_video(clip.clone(), cx);
+        assert_eq!(s.active_video(), Some(&clip));
+        assert_eq!(s.history[0].0, output);
+        assert_eq!(s.history[1].0, clip);
+        let next = dir.path().join("interpolated.mp4");
+        std::fs::copy(&clip, &next)?;
+        s.event(Event::VideoExported(Ok(next.clone())), cx);
+        assert_eq!(s.history[0].0, next);
+        assert_eq!(s.history[1].0, output);
+        assert_eq!(s.history[2].0, clip);
         s.input(None, cx);
         assert!(s.source_video.is_none() && s.result.is_none());
         Ok(())

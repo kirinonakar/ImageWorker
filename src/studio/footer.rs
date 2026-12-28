@@ -127,9 +127,7 @@ impl Studio {
                         if video_result {
                             s.show_video(path.clone(), "");
                         } else if video {
-                            if let Err(e) = s.set_image(path.clone(), false, cx) {
-                                s.fail(e);
-                            }
+                            s.select_source_video(path.clone(), cx);
                         } else if s.reference()
                             && (e.modifiers().control || s.selected_input(&path))
                         {
