@@ -79,6 +79,12 @@ if ($RebuildNative -or $patched -or !(Test-Path native/cuda/bin/stable-diffusion
 New-Item -ItemType Directory -Force target/release | Out-Null
 Copy-Item native/cuda/bin/stable-diffusion.dll target/release/
 & .\vsr\build.ps1 -RebuildNative:$RebuildNative
+# Optional video CNN backend. Uses the cuDNN installation paired with CUDA_PATH.
+$withSr = $env:CUDA_PATH -and (Test-Path "$env:CUDA_PATH/include/cudnn.h") -and (Test-Path "$env:CUDA_PATH/lib/x64/cudnn.lib")
+if ($withSr) {
+    & .\sr\build.cmd
+    if ($LASTEXITCODE) { throw "cuDNN video backend build failed" }
+}
 $tok='target/release/tokenizer_qwen3.5.json'
 if (!(Test-Path $tok)) {
     curl.exe -fsSL --retry 2 -o $tok https://huggingface.co/OpenMOSS-Team/MOSS-Image-Base/resolve/main/tokenizer/tokenizer.json
@@ -95,6 +101,7 @@ if ($LASTEXITCODE) { throw "Rust build failed" }
 New-Item -ItemType Directory -Force dist | Out-Null
 Copy-Item target/release/ImageWorker.exe,target/release/iw.exe,target/release/stable-diffusion.dll,$tok,LICENSE,README.md dist/
 Copy-Item target/release/iw-vsr.exe dist/
+if ($withSr) { Copy-Item target/release/iw-sr.dll dist/ }
 Copy-Item native/vsr/third_party/nlohmann/LICENSE.MIT dist/LICENSE-json.txt
 Copy-Item native/sd/LICENSE dist/LICENSE-sd.txt
 Copy-Item native/sd/ggml/LICENSE dist/LICENSE-ggml.txt

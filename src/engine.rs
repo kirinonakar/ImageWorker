@@ -1308,21 +1308,49 @@ impl<'a> RgbUpscaler<'a> {
     }
 }
 
-/// Raw RGB24 stdin/stdout worker. Keep model weights resident and only one
-/// input/output frame in memory; progress and size negotiation use stderr.
+#[path = "video_cudnn.rs"]
+mod video_cudnn;
+
+/// Raw RGB24 worker with bounded buffering. Progress and size use stderr.
 /// The parent can terminate this dedicated process even during native inference.
 pub fn video_esrgan_worker(path: &Path, scale: f32, w: u32, h: u32) -> Result<()> {
     use std::io::{Read, Write};
     ensure!((1..=8192).contains(&w) && (1..=8192).contains(&h), "Unsupported video dimensions");
     eprintln!("phase loading");
+    ensure!((0.0..=8.0).contains(&scale), "Invalid upscale scale");
+    let esrgan = crate::upscaler_architecture(path).is_some_and(|(arch, _)| matches!(arch, "esrgan" | "srvgg"));
+    let legacy = std::env::var("IW_ESRGAN_LEGACY").as_deref() == Ok("1");
+    let free = sysmon::available_vram();
+    let mut stdin = std::io::stdin().lock();
+    let mut count = 0;
+    let mut replay = Vec::new();
+    if esrgan && !legacy && scale <= 4.
+        && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("safetensors") || e.eq_ignore_ascii_case("pth"))
+        && std::env::var("IW_ESRGAN_CUDNN").as_deref() != Ok("0")
+    {
+        match video_cudnn::Model::load(path, w, h, free.unwrap_or_default()) {
+            Ok(fast) => {
+                let (nw, nh) = scaled_dimensions(w, h, 4.)?;
+                let (tw, th) = if scale == 0. { (nw, nh) } else { scaled_dimensions(w, h, scale)? };
+                ensure!(tw <= 8192 && th <= 8192, "Video output too large: {tw}x{th}");
+                let resize = if (nw, nh) != (tw, th) {
+                    Some(crate::video_resize::VideoResize::new(nw, nh, tw, th)?)
+                } else { None };
+                eprintln!("size {tw} {th}");
+                eprintln!("phase first_window");
+                (count, replay) = fast.stream(&mut stdin, resize)?;
+                if replay.is_empty() {
+                    ensure!(count > 0, "No video frames");
+                    return Ok(());
+                }
+                eprintln!("Retrying unfinished batch on the tiled backend");
+            }
+            Err(err) => eprintln!("Using tiled backend: {err:#}"),
+        }
+    }
     let api = Api::load()?;
     unsafe { (api.sd_set_log_callback)(log, null_mut(), false) };
-    let esrgan = crate::upscaler_architecture(path).is_some_and(|(arch, _)| matches!(arch, "esrgan" | "srvgg"));
-    let mut tile = if std::env::var("IW_ESRGAN_LEGACY").is_ok_and(|s| s == "1") {
-        VideoTile::LEGACY
-    } else {
-        video_tile_plan(w, h, scale, sysmon::available_vram(), esrgan)
-    };
+    let mut tile = if legacy { VideoTile::LEGACY } else { video_tile_plan(w, h, scale, free, esrgan) };
     let mut model = RgbUpscaler::new(&api, path, scale, false, tile)?;
     let (tw, th) = model.dimensions(w, h)?;
     let (nw, nh) = scaled_dimensions(w, h, model.total)?;
@@ -1331,12 +1359,13 @@ pub fn video_esrgan_worker(path: &Path, scale: f32, w: u32, h: u32) -> Result<()
     } else { None };
     eprintln!("video tile {} direct {}", tile.size, tile.direct);
     ensure!(tw <= 8192 && th <= 8192, "Video output too large: {tw}x{th}");
-    eprintln!("size {tw} {th}");
-    eprintln!("phase first_window");
-    let mut input = std::io::stdin().lock();
+    if replay.is_empty() {
+        eprintln!("size {tw} {th}");
+        eprintln!("phase first_window");
+    }
+    let mut input = replay.as_slice().chain(stdin);
     let mut output = std::io::stdout().lock();
     let mut frame = image::RgbImage::new(w, h);
-    let mut count = 0u64;
     loop {
         let raw = frame.as_mut();
         if input.read(&mut raw[..1])? == 0 { break; }
