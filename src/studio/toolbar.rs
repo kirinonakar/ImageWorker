@@ -1,5 +1,9 @@
 use super::*;
 
+fn toolbar_label(text: &'static str) -> Div {
+    row().h(px(34.)).child(label(text))
+}
+
 impl Studio {
     pub(super) fn toolbar(&self, cx: &mut Context<Self>) -> Div {
         let video = self.is_video();
@@ -10,7 +14,9 @@ impl Studio {
             && (self.input.is_some() || self.result.is_some())
             && (self.source || !self.video_result)
             && !self.showing_references();
+        // Taller input fields must not shift the buttons down when switching previews.
         row()
+            .items_start()
             .flex_none()
             .child(
                 button("open", "🗁", false)
@@ -123,8 +129,8 @@ impl Studio {
                 let vsr = model_id.is_empty();
                 let name = if vsr { "Kandinsky VSR".to_owned() } else { display_name(model_id) };
                 let model_hint = tr!("동영상 업스케일 모델 선택: {}", "Select video upscale model: {}", if vsr { film::VSR_MODEL } else { model_id });
-                // Keep both tabs, the model, scale and Run within the minimum window width.
-                r.gap(px(4.)).flex_wrap().child(
+                // Preserve the shared toolbar spacing and wrap on narrow windows.
+                r.flex_wrap().child(
                     icon_button(
                         "capture-last-frame",
                         "\u{E722}",
@@ -138,16 +144,6 @@ impl Studio {
                     })),
                 )
                 .child(
-                    button("film-2x", t("보간 2×", "Interpolate 2×"), false)
-                        .tooltip(tip(t("FILM 프레임 보간 2×", "FILM frame interpolation 2×")))
-                        .on_click(cx.listener(|s, _, _, cx| {
-                            if let Err(e) = s.filter_video(false, cx) {
-                                s.fail(e);
-                            }
-                            cx.notify()
-                        })),
-                )
-                .child(
                     fit_button("video-upscale-model", name, false, 110.)
                         .tooltip(tip(model_hint))
                         .on_click(cx.listener(|s, _, _, cx| {
@@ -157,23 +153,36 @@ impl Studio {
                         })),
                 )
                 .when(!vsr, |r| {
-                    r.child(label(t("배율", "Scale"))).child(
+                    r.child(toolbar_label(t("배율", "Scale"))).child(
                         div().id("video-upscale-scale").w(px(56.)).flex_none()
                             .tooltip(tip(t("배율: 0 = 모델 기본 배율", "Scale: 0 = native factor")))
                             .child(self.video_upscale_scale.clone())
                     )
                 })
                 .child(
-                    button("vsr-2x", if vsr { t("업스케일 2×", "Upscale 2×") } else { t("업스케일", "Upscale") }, false)
-                        .on_click(cx.listener(|s, _, _, cx| {
-                            if let Err(e) = s.filter_video(true, cx) {
-                                s.fail(e);
-                            }
-                            cx.notify()
-                        })),
+                    row().flex_none()
+                        .child(
+                            button("vsr-2x", if vsr { t("업스케일 2×", "Upscale 2×") } else { t("업스케일", "Upscale") }, false)
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    if let Err(e) = s.filter_video(true, cx) {
+                                        s.fail(e);
+                                    }
+                                    cx.notify()
+                                })),
+                        )
+                        .child(
+                            button("film-2x", t("보간 2×", "Interpolate 2×"), false)
+                                .tooltip(tip(t("FILM 프레임 보간 2×", "FILM frame interpolation 2×")))
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    if let Err(e) = s.filter_video(false, cx) {
+                                        s.fail(e);
+                                    }
+                                    cx.notify()
+                                })),
+                        )
                 )
             })
-            .when(self.input.is_some() && !video && !video_open, |r| {
+            .when(self.input.is_some() && !video_open, |r| {
                 let scale_field = self.fields.get("upscale_scale").cloned();
                 let full = if self.settings.upscale.is_empty() {
                     String::from(t("업스케일 모델", "Upscale model"))
@@ -201,7 +210,7 @@ impl Studio {
                         })),
                 )
                 .when_some(scale_field, |r, f| {
-                    r.child(label(t("배율", "Scale")))
+                    r.child(toolbar_label(t("배율", "Scale")))
                         .child(div().w(px(56.)).child(f))
                 })
                 .child(
@@ -221,7 +230,7 @@ impl Studio {
             .when(
                 !video_open && self.input.is_some() && (self.source || !self.video_result),
                 |r| {
-                    r.child(label("MP"))
+                    r.child(toolbar_label("MP"))
                         .child(div().w(px(56.)).child(self.resize_mp.clone()))
                         .child(
                             button("resize-run", t("리사이즈", "Resize"), false).on_click(

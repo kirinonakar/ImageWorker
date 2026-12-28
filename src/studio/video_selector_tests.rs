@@ -62,6 +62,15 @@ fn video_upscaler_selector_dispatches_only_on_run_and_keeps_image_preset() -> Re
     };
     let initial_image_scale = handle.update(&mut app, |s, _, cx| s.fields["upscale_scale"].read(cx).text())?;
     let selector = model_button(&mut app)?;
+    let mut icons: Vec<_> = rects(&mut app, &[0x293240, 0x3b475a])?.into_iter()
+        .filter(|b| b.origin.x >= px(340.) && b.origin.y > px(47.)
+            && b.origin.y <= selector.origin.y && b.size == size(px(34.), px(34.)))
+        .collect();
+    icons.sort_by_key(|b| (b.origin.y, b.origin.x));
+    icons.dedup();
+    let [open, recent, ..] = icons.as_slice() else { anyhow::bail!("missing toolbar icons") };
+    assert_eq!(recent.origin.y, open.origin.y);
+    assert_eq!(recent.origin.x - open.origin.x - open.size.width, px(8.));
     click(&mut app, selector.center())?;
     handle.update(&mut app, |s, _, _| {
         assert!(s.page == Page::VideoUpscalers);
@@ -97,12 +106,13 @@ fn video_upscaler_selector_dispatches_only_on_run_and_keeps_image_preset() -> Re
     let selector = model_button(&mut app)?;
     let mut buttons = rects(&mut app, &[0x293240, 0x3b475a])?;
     buttons.retain(|b| b.origin.x >= px(340.) && b.origin.y > px(47.) && b.origin.y < px(200.));
+    buttons.retain(|b| b.size.height == px(34.) && b.origin.y >= selector.origin.y);
+    buttons.sort_by_key(|b| (b.origin.y, b.origin.x));
     buttons.dedup();
-    let run = buttons.iter().copied()
-        .filter(|b| b.size.height == px(34.) && (b.origin.y > selector.origin.y + px(8.)
-            || (b.origin.x > selector.origin.x && (b.origin.y - selector.origin.y).abs() < px(8.))))
-        .max_by_key(|b| (b.origin.y, b.origin.x)).with_context(|| format!("run button; selector={selector:?} buttons={buttons:?}"))?;
-    assert!(run.origin.x + run.size.width <= px(980.), "scale and run must fit minimum window");
+    let [.., run, film] = buttons.as_slice() else { anyhow::bail!("missing video actions") };
+    assert_eq!(film.origin.y, run.origin.y);
+    assert_eq!(film.origin.x - run.origin.x - run.size.width, px(8.));
+    assert!(film.origin.x + film.size.width <= px(980.), "video actions must fit minimum window");
     click(&mut app, run.center())?;
     let Command::VideoFilter { filter: film::VideoFilter::Esrgan { path, scale }, input: seen, .. }
         = rx.try_recv()? else { anyhow::bail!("wrong filter command") };
@@ -114,5 +124,30 @@ fn video_upscaler_selector_dispatches_only_on_run_and_keeps_image_preset() -> Re
         assert_eq!(s.cfg.video_upscale_scale, Some(1.5));
         assert_eq!(s.fields["upscale_scale"].read(cx).text(), initial_image_scale);
     })?;
+
+    // Image tools follow the preview even when the generator is a video model.
+    let photo = tmp.path().join("source.png");
+    image::RgbImage::new(64, 64).save(&photo)?;
+    handle.update(&mut app, |s, _, cx| -> Result<()> {
+        s.busy = false;
+        s.cat.models = vec![Model {
+            id: "fixture".into(), family: Family::Ltx25,
+            files: Default::default(), missing: vec![], preset_lora: None,
+        }];
+        s.current = 0;
+        s.set_image(photo, false, cx)?;
+        assert!(s.is_video());
+        // Simulate a field measuring slightly taller than a standard button.
+        s.resize_mp = cx.new(|cx| BlockEditor::new("1".into(), font(FONT), cx).min_height(px(26.)));
+        cx.notify();
+        Ok(())
+    })??;
+    let image_model = rects(&mut app, &[0x293240, 0x3b475a])?.into_iter()
+        .find(|b| b.origin.x > px(322.) && b.size == size(px(100.), px(34.)))
+        .context("image upscale selector with video generator")?;
+    assert_eq!(image_model.origin.y, open.origin.y);
+    assert_eq!(image_model.size.height, open.size.height);
+    click(&mut app, image_model.center())?;
+    handle.update(&mut app, |s, _, _| assert!(s.page == Page::Upscalers))?;
     Ok(())
 }
