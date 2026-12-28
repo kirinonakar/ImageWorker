@@ -167,7 +167,7 @@ Use **MCP Settings** → **Copy JSON** in the GUI to connect an MCP client, or a
 
 Supports image generation and editing, video generation, image and video upscaling, frame interpolation, and background jobs. Agents discover the available tools and their input schemas through `tools/list`.
 
-`models` lists each model's ID, family, missing files, output type, edit support and input modes. Call `model_details` with `{"model":"<id>"}` for one model's defaults and current settings.
+`models` lists each model's ID, family, missing files, output type and input modes. The `edit` flag matches the studio's edit badge for reference-image and inpaint models. Check `inputs` for supported input modes. Call `model_details` with `{"model":"<id>"}` for one model's defaults and current settings.
 
 Video generation returns a background job ID by default. Images and filters on local paths run synchronously by default. An explicit `background` overrides these defaults. To queue a pipeline without waiting between stages, use the actual IDs returned in the same MCP session in place of the examples below.
 

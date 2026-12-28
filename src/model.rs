@@ -76,6 +76,10 @@ impl Model {
     pub fn video(&self) -> bool {
         matches!(self.family, Wan22 | MiniMaxH3 | Ltx25)
     }
+    /// The studio's edit badge identifies reference-image and inpaint models.
+    pub fn edit_badge(&self) -> bool {
+        !self.video() && (self.reference() || self.id.to_lowercase().contains("inpaint"))
+    }
     /// 선택 영역만 다시 그릴 때 주변을 함께 잘라 확대한 뒤 원본에 합성하는지.
     pub fn crop_edit(&self) -> bool {
         matches!(self.family, Sdxl | Anima | MossImage | ZImageTurbo | Krea2) && !self.reference()

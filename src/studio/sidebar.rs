@@ -25,7 +25,7 @@ pub(super) fn matches_model(m: &Model, terms: &[&str]) -> bool {
 fn model_tag(m: &Model) -> Option<&'static str> {
     if m.video() {
         Some("video")
-    } else if m.reference() || m.id.to_lowercase().contains("inpaint") {
+    } else if m.edit_badge() {
         Some("edit")
     } else {
         None

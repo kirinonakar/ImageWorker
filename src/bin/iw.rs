@@ -966,7 +966,7 @@ fn model_summary(m: &Model) -> Value {
     };
     json!({
         "id":m.id, "family":m.family, "missing":m.missing,
-        "output":if m.video() {"video"} else {"image"}, "edit":!m.video(), "inputs":inputs
+        "output":if m.video() {"video"} else {"image"}, "edit":m.edit_badge(), "inputs":inputs
     })
 }
 
@@ -1022,7 +1022,7 @@ fn tools() -> Value {
         {"name":"video_upscale","description":"Upscale an existing video with Kandinsky VSR (default 2x) or an ESRGAN/SRVGG/MoSR model from video_upscalers. Same frame count and average fps; H.264 MP4 with optional AAC audio. Requires FFmpeg and ffprobe and the chosen local model. Use background:true and job_status for long clips. Returns path, width, height and frame_rate.","inputSchema":video_upscale_schema},
         {"name":"video_upscalers","description":"List video upscaler IDs: kandinsky-vsr and installed ESRGAN/SRVGG/MoSR models.","inputSchema":empty},
         {"name":"video_interpolate","description":"Interpolate an existing video with local FILM: 2x frame count and average fps, unchanged dimensions. Requires film_net_fp32.pt in the model folder, FFmpeg and ffprobe. H.264 MP4 with optional AAC audio. Use background:true and job_status for long clips. Returns path, width, height and frame_rate.","inputSchema":video_schema},
-        {"name":"models","description":"List model IDs, families, output type, edit support and input modes. Choose missing: []. Use model_details for settings.","inputSchema":empty},
+        {"name":"models","description":"List model IDs, families, output type and input modes. edit matches the studio edit badge (reference-image or inpaint models). Choose missing: []. Use model_details for settings.","inputSchema":empty},
         {"name":"model_details","description":"Get one model's capabilities, defaults and saved settings.","inputSchema":{
             "type":"object","required":["model"],"additionalProperties":false,"properties":{"model":{"type":"string","minLength":1,"description":"ID from models."}}
         }},
@@ -1283,7 +1283,13 @@ mod queue_tests {
             ..Default::default()
         };
         let mut catalog = Catalog::default();
-        for (id, family) in [("wan_t2v", Family::Wan22), ("photo", Family::Sdxl)] {
+        for (id, family) in [
+            ("wan_t2v", Family::Wan22),
+            ("photo", Family::Sdxl),
+            ("demo_InPaint", Family::Sdxl),
+            ("qwen", Family::QwenImage21),
+            ("pika_h3_flex_ref2va", Family::MiniMaxH3),
+        ] {
             catalog.models.push(Model {
                 id: id.into(),
                 family,
@@ -1304,7 +1310,11 @@ mod queue_tests {
         };
         let list = call("models", json!({}))?;
         assert_eq!(list[0]["inputs"], json!(["text"]));
-        assert_eq!(list[1]["edit"], true);
+        for (model, expected) in list.as_array().unwrap().iter().zip([false, false, true, true, false]) {
+            assert_eq!(model["edit"], expected, "{}", model["id"]);
+            let details = call("model_details", json!({"model":model["id"]}))?;
+            assert_eq!(details["edit"], expected);
+        }
         assert!(list[0].get("settings").is_none() && list[0].get("defaults").is_none());
         let details = call("model_details", json!({"model":"wan_t2v"}))?;
         assert!(details["settings"].is_object() && details["defaults"].is_object());
