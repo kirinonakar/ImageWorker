@@ -440,6 +440,25 @@ fn direct_load(model: &Model, settings: &Settings, free: u64) -> bool {
     bytes.is_some_and(|n| n > 0 && n <= free.saturating_sub(6 << 30))
 }
 
+// Avoid asynchronous staging competing with mapped reads on large GPUs.
+// Leave the native auto-fit budget and eviction policy enabled. Count the
+// larger Wan expert, since only one is evaluated at a time.
+fn direct_video_load(model: &Model, s: &Settings, adapters: &[(PathBuf, f32, bool)], free: u64) -> bool {
+    if s.vram != 0. || free < 28 << 30 || !matches!(model.family, Family::Wan22 | Family::MiniMaxH3) {
+        return false;
+    }
+    let mut largest = 0;
+    for key in ["diffusion_model_path", "high_noise_diffusion_model_path"] {
+        let Some(path) = model.files.get(key) else { continue };
+        let Ok(meta) = fs::metadata(path) else { return false };
+        largest = largest.max(meta.len());
+    }
+    let bytes = adapters.iter().try_fold(largest, |size, (path, _, _)| {
+        size.checked_add(fs::metadata(path).ok()?.len())
+    });
+    largest > 0 && bytes.is_some_and(|n| n <= 22 << 30)
+}
+
 fn context_key(model: &Model, s: &Settings, adapters: &[(PathBuf, f32, bool)]) -> Result<String> {
     // Wan GGUF uses forward LoRAs bound on each generation request. DGL
     // keys the variants by adapter revision, so changing a strength or
@@ -513,8 +532,8 @@ impl Engine {
             .map(|p| media::ReferenceVideo::decode(p, s.frames, cancel))
             .transpose()?;
         let warm = self.context(&j.model, s, &j.adapters)?;
-        let _read_ahead = if !warm && j.model.family == Family::Wan22 {
-            prefetch::start_wan(j)
+        let _read_ahead = if !warm && matches!(j.model.family, Family::Wan22 | Family::MiniMaxH3) {
+            prefetch::start_video(j)
         } else {
             None
         };
@@ -987,7 +1006,10 @@ impl Engine {
             generation_vram(model.video(), s.vram)
         };
         opts.set("max_vram", budget)?;
-        if self.resident_ltx || (adapters.is_empty() && direct_load(model, s, free)) {
+        if self.resident_ltx
+            || (adapters.is_empty() && direct_load(model, s, free))
+            || direct_video_load(model, s, adapters, free)
+        {
             opts.set("disable_prefetch", true)?;
         }
         // Standalone SDXL VAEs do not inherit the scale used by embedded VAEs.
@@ -1666,6 +1688,16 @@ mod engine_tests {
         settings.vram = 0.;
         model.family = Family::Wan22;
         assert!(!direct_load(&model, &settings, 28 << 30));
+        assert!(!direct_video_load(&model, &settings, &[], 28 << 30));
+        model.files.insert("diffusion_model_path".into(), dir.path().join("weights.safetensors"));
+        for family in [Family::Wan22, Family::MiniMaxH3] {
+            model.family = family;
+            assert!(direct_video_load(&model, &settings, &[], 28 << 30));
+            assert!(!direct_video_load(&model, &settings, &[], 24 << 30));
+            settings.vram = 16.;
+            assert!(!direct_video_load(&model, &settings, &[], 32 << 30));
+            settings.vram = 0.;
+        }
         model.family = Family::Flux1;
         let packed = dir.path().join("weights.GGUF");
         fs::write(&packed, [1])?;

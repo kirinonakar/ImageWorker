@@ -5,6 +5,7 @@ enum Phase {
     Prepare,
     Encode,
     Sample,
+    LowNoise,
     Refine,
     Decode,
     Upscale,
@@ -74,10 +75,23 @@ impl Generation {
         );
         let refine = job.refinement_steps();
         let step = if video { 0.9 } else { 0.5 };
-        add(
-            Sample,
-            step * work * s.steps as f64 / if video && refine.is_some() { 4. } else { 1. },
-        );
+        if job.model.family == imageworker::Family::Wan22
+            && job
+                .model
+                .files
+                .contains_key("high_noise_diffusion_model_path")
+            && s.steps > 1
+        {
+            // The native Wan graph starts a new step counter at the expert handoff.
+            // Turbo splits evenly, other schedules choose the boundary at runtime.
+            add(Sample, step * work * (s.steps / 2) as f64);
+            add(LowNoise, step * work * s.steps.div_ceil(2) as f64);
+        } else {
+            add(
+                Sample,
+                step * work * s.steps as f64 / if video && refine.is_some() { 4. } else { 1. },
+            );
+        }
         if let Some(n) = refine {
             add(
                 Refine,
@@ -108,7 +122,13 @@ impl Generation {
     pub(super) fn update(&mut self, stage: &str, done: u32, total: u32, now: f64) {
         let current = self.stages[self.index].phase;
         let next = match stage {
-            "sampling" if current == Sample && self.fraction >= 1. && done == 0 => Refine,
+            "sampling" if current == Sample && self.fraction >= 1. && done == 0 => {
+                if self.stages[self.index + 1].phase == LowNoise {
+                    LowNoise
+                } else {
+                    Refine
+                }
+            }
             "sampling" => Sample,
             "vae_decode" | "audio_decode" => Decode,
             "upscale" => Upscale,
@@ -125,7 +145,11 @@ impl Generation {
             self.first_step = None;
         }
         let active = &mut self.stages[self.index];
-        if stage == "sampling" && matches!(active.phase, Sample | Refine) && total > 0 && done > 0 {
+        if stage == "sampling"
+            && matches!(active.phase, Sample | LowNoise | Refine)
+            && total > 0
+            && done > 0
+        {
             let elapsed = now - self.since;
             self.fraction = self.fraction.max(done as f64 / total as f64);
             // The first step can include lazy model loading. Charge it once.
@@ -158,7 +182,7 @@ impl Generation {
         let completed: f64 = self.stages[..self.index].iter().map(|x| x.weight).sum();
         let total: f64 = self.stages.iter().map(|x| x.weight).sum();
         let stage = &self.stages[self.index];
-        let part = if matches!(stage.phase, Sample | Refine) {
+        let part = if matches!(stage.phase, Sample | LowNoise | Refine) {
             self.fraction
         } else {
             ((now - self.since) / stage.weight).min(0.95)
@@ -176,24 +200,51 @@ impl Generation {
     }
 
     pub(super) fn caption(&self, stage: &str, done: u32, total: u32, model: &str) -> String {
+        let loading = || {
+            let label = t("모델 로딩", "Loading model");
+            if total > 0 {
+                format!(
+                    "{label} {}%",
+                    100 * u64::from(done.min(total)) / u64::from(total)
+                )
+            } else {
+                label.to_owned()
+            }
+        };
         let label = match self.stages[self.index].phase {
             Prepare => t("준비 중", "Preparing"),
             Encode if stage == "loading" => {
-                return tr!("모델 로딩 · {}", "Loading model · {}", model);
+                return format!("{} · {model}", loading());
             }
             Encode if stage == "vae_encode" => t("이미지 인코딩", "Encoding image"),
             Encode => t("모델 준비 및 인코딩", "Preparing model and encoding"),
+            // begin_sample precedes lazy weight loading. Keep these nested
+            // tensor counts separate from the step counter and ETA.
+            phase @ (Sample | LowNoise | Refine)
+                if self.fraction < 1. && stage == "loading" && (total == 0 || done < total) =>
+            {
+                return format!("{} · {}", self.sample_label(phase), loading());
+            }
+            phase @ (Sample | LowNoise | Refine) if self.fraction == 0. => {
+                return tr!(
+                    "{} · 첫 스텝 준비 및 계산 중",
+                    "{} · Preparing and running first step",
+                    self.sample_label(phase)
+                );
+            }
             // The native graph emits generic preparation and loading events
             // between the draft's last step and the high-resolution pass.
             Sample if self.spatial && self.fraction >= 1. && stage != "sampling" => {
                 if matches!(stage, "vae_encode" | "tiling") {
-                    t("고해상도 키프레임 인코딩", "Encoding high-resolution keyframes")
+                    t(
+                        "고해상도 키프레임 인코딩",
+                        "Encoding high-resolution keyframes",
+                    )
                 } else {
                     t("잠재 공간 업스케일", "Latent upscaling")
                 }
             }
-            Sample => t("샘플링", "Sampling"),
-            Refine => t("고해상도 샘플링", "High-resolution sampling"),
+            phase @ (Sample | LowNoise | Refine) => self.sample_label(phase),
             Decode if stage == "audio_decode" => t("오디오 디코딩", "Decoding audio"),
             Decode => t("디코딩", "Decoding"),
             Upscale => t("업스케일 중", "Upscaling"),
@@ -203,6 +254,17 @@ impl Generation {
             format!("{label}   {done} / {total}")
         } else {
             label.into()
+        }
+    }
+
+    fn sample_label(&self, phase: Phase) -> &'static str {
+        match phase {
+            LowNoise => t("저노이즈 샘플링", "Low-noise sampling"),
+            Refine => t("고해상도 샘플링", "High-resolution sampling"),
+            Sample if self.stages[self.index + 1].phase == LowNoise => {
+                t("고노이즈 샘플링", "High-noise sampling")
+            }
+            _ => t("샘플링", "Sampling"),
         }
     }
 }
@@ -228,6 +290,56 @@ fn progress_fixture(family: imageworker::Family) -> Job {
         output: Default::default(),
         adapters: vec![],
         upscale: None,
+    }
+}
+
+#[test]
+fn wan_handoff_keeps_progress_and_restarts_first_step_timing() {
+    let mut job = progress_fixture(imageworker::Family::Wan22);
+    job.model
+        .files
+        .insert("high_noise_diffusion_model_path".into(), "high.gguf".into());
+    job.settings.steps = 4;
+    let mut g = Generation::new(&job, false, None);
+    g.update("sampling", 0, 2, 1.);
+    let high = g.caption("sampling", 0, 2, "");
+    g.update("sampling", 1, 2, 11.);
+    g.update("sampling", 2, 2, 12.);
+    let before = g.percent(12.);
+    g.update("sampling", 0, 2, 12.);
+    assert_eq!(g.percent(12.), before);
+    assert_ne!(g.caption("sampling", 0, 2, ""), high);
+    g.update("loading", 50, 100, 15.);
+    assert!(g.caption("loading", 50, 100, "").ends_with("50%"));
+    assert_eq!(g.percent(15.), before);
+    g.update("sampling", 1, 2, 21.);
+    assert_eq!(g.first_step, Some(9.));
+    assert!(g.percent(21.) > before);
+    g.update("sampling", 2, 2, 22.);
+    assert_eq!(g.stages[g.index].seconds, 10.);
+}
+
+#[test]
+fn first_step_shows_nested_loading_without_counting_tensors_as_steps() {
+    let mut job = progress_fixture(imageworker::Family::Sdxl);
+    job.settings.hires_fix = true;
+    let mut g = Generation::new(&job, false, None);
+    for (start, steps) in [(1., 4), (5., 20)] {
+        g.update("sampling", 0, steps, start);
+        let first = g.caption("sampling", 0, steps, "");
+        assert!(!first.contains("0 /"));
+        let percent = g.percent(start);
+        g.update("loading", 25, 100, start + 1.);
+        assert!(g.caption("loading", 25, 100, "").ends_with("25%"));
+        assert_eq!(g.percent(start + 1.), percent);
+        g.update("loading", 100, 100, start + 2.);
+        assert_eq!(g.caption("loading", 100, 100, ""), first);
+        g.update("sampling", 1, steps, start + 3.);
+        assert!(
+            g.caption("sampling", 1, steps, "")
+                .ends_with(&format!("1 / {steps}"))
+        );
+        g.update("sampling", steps, steps, start + 4.);
     }
 }
 

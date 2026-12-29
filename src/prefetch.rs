@@ -1,4 +1,4 @@
-//! Warm reclaimable Windows file pages during selection and Wan generation.
+//! Warm reclaimable Windows file pages during selection and video generation.
 //! No CUDA allocations or persistent model copies.
 use crate::{Catalog, Family, Job, Model, Settings, sysmon};
 use std::{
@@ -50,10 +50,8 @@ fn ordered_paths<'a>(
             paths.push(path.clone());
         }
     }
-    // I2V encodes the source before the prompt. Do not queue this small
-    // file behind two multi-gigabyte checkpoints.
-    if model.family == Family::Wan22
-        && model.auto_aspect()
+    // I2V encodes the source before the prompt. Keep the VAE ahead of the DiT.
+    if ((model.family == Family::Wan22 && model.auto_aspect()) || model.family == Family::MiniMaxH3)
         && let Some(vae) = model.files.get("vae_path")
         && let Some(i) = paths.iter().position(|p| p == vae)
     {
@@ -89,7 +87,7 @@ pub fn start(paths: Vec<PathBuf>) -> Option<Arc<()>> {
     schedule(paths, Duration::from_millis(800))
 }
 
-pub(crate) fn start_wan(job: &Job) -> Option<Arc<()>> {
+pub(crate) fn start_video(job: &Job) -> Option<Arc<()>> {
     let paths = ordered_paths(
         &job.model,
         job.adapters.iter().map(|(p, _, high)| (p, *high)),
@@ -115,11 +113,14 @@ fn schedule(paths: Vec<PathBuf>, delay: Duration) -> Option<Arc<()>> {
                 }
                 let Ok(file) = File::open(path) else { continue };
                 let Ok(meta) = file.metadata() else { continue };
-                if !meta.is_file() || meta.len() == 0 || meta.len() > budget {
+                if !meta.is_file() || meta.len() == 0 {
                     continue;
                 }
-                budget -= meta.len();
-                hint(&file, meta.len() as usize, || {
+                // Large video checkpoints may exceed the remaining cache budget.
+                // Warm their leading pages instead of skipping the entire expert.
+                let bytes = budget.min(meta.len());
+                budget -= bytes;
+                hint(&file, bytes as usize, || {
                     weak.strong_count() > 0
                         && sysmon::available_host_memory().is_some_and(|(ram, _)| ram >= 6 << 30)
                 });
@@ -197,4 +198,28 @@ fn selected_components_and_adapters_are_unique_and_ordered() {
     );
     model.missing.push("missing".into());
     assert!(paths(&model, &settings, &cat).is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn pika_warms_input_and_conditioning_before_diffusion() {
+    let model = Model {
+        id: crate::model::PIKA_FL.into(),
+        family: Family::MiniMaxH3,
+        files: [
+            ("diffusion_model_path", "dit"),
+            ("llm_path", "text"),
+            ("vae_path", "video"),
+            ("audio_vae_path", "audio"),
+        ]
+        .into_iter()
+        .map(|(k, p)| (k.into(), p.into()))
+        .collect(),
+        missing: vec![],
+        preset_lora: None,
+    };
+    assert_eq!(
+        ordered_paths(&model, std::iter::empty()),
+        ["video", "text", "dit", "audio"].map(PathBuf::from)
+    );
 }

@@ -28,6 +28,7 @@ $at = @{}
 $loads = 0
 $kernels = @{}
 $passes = @()
+$conditioning = $null
 $log = [IO.StreamWriter]::new((Join-Path $dir 'timing.log'))
 try {
     $env:IMAGEWORKER_HOME = $dir
@@ -38,14 +39,20 @@ try {
         $ms = $timer.ElapsedMilliseconds
         $line = $_.ToString().Trim()
         $log.WriteLine("$ms $line")
-        if ($line -match '^sampling (\d+) (\d+)$') {
+        if ($line -eq 'conditioning 0 0') {
+            $conditioning = $ms
+        } elseif ($line -match '^sampling (\d+) (\d+)$') {
             $step = [int]$Matches[1]
             $total = [int]$Matches[2]
             if ($step -eq 0) { $at = @{}; $loads = 0 }
             $at[$step] = $ms
             if ($step -eq $total -and $at.ContainsKey(1)) {
                 $passes += [pscustomobject]@{
+                    Pass = $passes.Count + 1
                     Steps = $total
+                    FirstStepMs = if ($at.ContainsKey(0)) { $at[1] - $at[0] }
+                    FromConditioningToFirstStepMs = if ($null -ne $conditioning) { $at[1] - $conditioning }
+                    FromConditioningToPassEndMs = if ($null -ne $conditioning) { $ms - $conditioning }
                     ReloadsAfterFirstStep = $loads
                     MeanStepMsAfterFirst = if ($total -gt 1) {
                         [math]::Round(($ms - $at[1]) / ($total - 1), 1)
