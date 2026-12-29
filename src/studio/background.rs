@@ -6,7 +6,7 @@ use image::{
 use ort::{environment::Environment, session::Session, value::Tensor};
 use std::{path::Path, sync::OnceLock};
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) enum ModelKind {
     Rmbg,
     BiRefNet,
@@ -43,6 +43,7 @@ impl ModelKind {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Job {
     pub input: PathBuf,
     pub output: PathBuf,
@@ -120,7 +121,34 @@ impl Job {
     }
 }
 
+pub(crate) fn worker() -> Result<()> {
+    use std::io::Write;
+    let mut cache = None;
+    let (stop, input) = imageworker::session::worker_input();
+    while let Ok(line) = input.recv_timeout(imageworker::session::IDLE) {
+        let job: Job = serde_json::from_str(&line)?;
+        let result = match job.run(&stop, &mut cache) {
+            Ok(()) => json!({"path": job.output}),
+            Err(e) => json!({"error": format!("{e:#}")}),
+        };
+        println!("@result {result}");
+        std::io::stdout().flush()?;
+    }
+    Ok(())
+}
+
 fn session(path: &Path) -> Result<Session> {
+    // cuDNN 9 has the same file name for CUDA 12 and 13.
+    let cudnn = unsafe { libloading::Library::new("cudnn64_9.dll") }
+        .context("CUDA 13 / cuDNN 9: cudnn64_9.dll")?;
+    let version =
+        unsafe { cudnn.get::<unsafe extern "C" fn() -> usize>(b"cudnnGetCudartVersion\0")?() };
+    ensure!(
+        version / 1000 == 13,
+        "cuDNN 9 for CUDA 13 required (found {version})"
+    );
+    #[cfg(test)]
+    eprintln!("cuDNN CUDA {version}");
     static ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
     #[cfg(test)]
     let dll = std::path::absolute("target/release/onnxruntime.dll")?;
@@ -142,7 +170,7 @@ fn session(path: &Path) -> Result<Session> {
         .error_on_failure();
     let builder = Session::builder(env)?
         .with_execution_providers([cuda])
-        .map_err(|e| anyhow::anyhow!("CUDA 12 / cuDNN 9: {e}"))?
+        .map_err(|e| anyhow::anyhow!("CUDA 13 / cuDNN 9: {e}"))?
         .with_intra_threads(1)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     #[cfg(test)]

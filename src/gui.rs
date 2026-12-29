@@ -8,6 +8,14 @@ use imageworker::{Config, apply_language};
 use studio::Studio;
 
 fn main() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--background-worker")) {
+        apply_language(std::env::var("IMAGEWORKER_LANG").ok().as_deref());
+        if let Err(e) = studio::background::worker() {
+            eprintln!("{e:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     gpui_platform::application().run(|cx: &mut App| {
         let display = cx.primary_display().map(|d| d.bounds().size);
         let width = display.map_or(1280., |s| (f32::from(s.width) * 0.88).clamp(980., 1460.));

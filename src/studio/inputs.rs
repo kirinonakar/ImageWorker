@@ -387,6 +387,7 @@ impl Studio {
         self.pending_save.save(&updated)?;
         self.cfg = updated;
         if matches!(kind, Pick::Cuda) {
+            self.warm = false;
             let _ = self.commands.send(Command::Cuda(path));
         }
         self.error = false;

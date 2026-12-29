@@ -1,7 +1,7 @@
 //! Studio는 창 상태와 초기화를 담당한다. 각 기능의 동작과 화면은 하위 모듈에서 구현한다.
 //! 작업은 jobs에서 구성하고 worker에서 실행한 뒤 events에서 결과를 반영한다.
 
-mod background;
+pub(crate) mod background;
 mod brush;
 mod dialogs;
 mod diagnostics;

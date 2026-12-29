@@ -62,9 +62,8 @@ pub(super) fn spawn_worker(
     thread::spawn(move || {
         let mut session = Session::default();
         let mut prefetch = None;
-        let mut background = None;
         loop {
-            let cmd = if session.active() || background.is_some() {
+            let cmd = if session.active() {
                 match rx.recv_timeout(imageworker::session::IDLE) {
                     Ok(c) => c,
                     Err(mpsc::RecvTimeoutError::Timeout) => Command::Clear,
@@ -76,10 +75,6 @@ pub(super) fn spawn_worker(
             };
             // Every new command supersedes any outstanding file hints.
             drop(prefetch.take());
-            // Keep only one GPU backend resident. File hints and CPU edits need no VRAM.
-            if !matches!(cmd, Command::RemoveBackground(_) | Command::Prefetch(_) | Command::Resize(_)) {
-                background = None;
-            }
             match cmd {
                 Command::Prefetch(paths) => prefetch = imageworker::prefetch::start(paths),
                 Command::Render(jobs) => {
@@ -134,11 +129,7 @@ pub(super) fn spawn_worker(
                     let _ = send.send_blocking(Event::VideoExported(result.map(|_| output)));
                 }
                 Command::RemoveBackground(job) => {
-                    session.clear();
-                    let result = job.run(&stop, &mut background);
-                    if result.is_err() {
-                        background = None;
-                    }
+                    let result = session.remove_background(&job, &stop);
                     let _ = send.send_blocking(Event::BackgroundRemoved(result, job));
                 }
                 Command::Resize(job) => {

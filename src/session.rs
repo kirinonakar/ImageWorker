@@ -17,7 +17,8 @@ use std::{
 pub const IDLE: Duration = Duration::from_secs(600);
 pub const DEFAULT_CUDA: &str =
     r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0\bin\x64";
-pub fn worker() -> Result<()> {
+/// Read requests independently so cancellation can interrupt an active job.
+pub fn worker_input() -> (Arc<AtomicBool>, mpsc::Receiver<String>) {
     let cancel = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel();
     let stop = cancel.clone();
@@ -38,6 +39,11 @@ pub fn worker() -> Result<()> {
             }
         }
     });
+    (cancel, rx)
+}
+
+pub fn worker() -> Result<()> {
+    let (cancel, rx) = worker_input();
     let mut engine = engine::Engine::new()?;
     let handle = engine.cancel_handle();
     let watch = cancel.clone();
@@ -145,6 +151,7 @@ fn forward_cancel(stdin: Arc<Mutex<ChildStdin>>, cancel: &AtomicBool, finished: 
 pub struct Session {
     process: Option<Process>,
     cuda: PathBuf,
+    background: bool,
 }
 impl Session {
     pub fn clear(&mut self) {
@@ -167,18 +174,43 @@ impl Session {
         self.process.is_some()
     }
     pub(crate) fn worker_command(&self) -> Result<Command> {
-        let exe = std::env::current_exe()?.with_file_name("iw.exe");
+        let exe = std::env::current_exe()?;
         let cuda = if self.cuda.as_os_str().is_empty() {
             PathBuf::from(DEFAULT_CUDA)
         } else {
             self.cuda.clone()
         };
         let mut paths = vec![cuda];
+        if self.background {
+            // NVIDIA installs cuDNN for multiple CUDA majors under identical DLL names.
+            // Keep the user's CUDA folder first, ahead of the system PATH.
+            if let Some(programs) = std::env::var_os("ProgramFiles") {
+                let root = PathBuf::from(programs).join("NVIDIA/CUDNN");
+                let installed = walkdir::WalkDir::new(root).max_depth(5)
+                    .into_iter().filter_map(Result::ok)
+                    .filter(|e| e.file_name() == "cudnn64_9.dll")
+                    .filter_map(|e| e.path().parent().map(|d| d.to_owned()))
+                    .filter(|d| d.parent().and_then(|v| v.file_name())
+                        .is_some_and(|v| v.to_string_lossy().starts_with("13.")))
+                    .max_by_key(|d| d.join("cudnn64_9.dll").metadata().and_then(|m| m.modified()).ok());
+                paths.extend(installed);
+            }
+        }
         paths.extend(std::env::split_paths(
             &std::env::var_os("PATH").unwrap_or_default(),
         ));
-        let mut command = Command::new(exe);
-        command.arg("worker")
+        let mut command = if self.background {
+            #[cfg(test)]
+            let exe = std::path::absolute("target/release/ImageWorker.exe")?;
+            let mut cmd = Command::new(exe);
+            cmd.arg("--background-worker");
+            cmd
+        } else {
+            let mut cmd = Command::new(exe.with_file_name("iw.exe"));
+            cmd.arg("worker");
+            cmd
+        };
+        command
             .env("PATH", std::env::join_paths(paths)?)
             .env(
                 "IMAGEWORKER_LANG",
@@ -209,6 +241,7 @@ impl Session {
         cancel: &AtomicBool,
         update: impl FnMut(&str) -> bool,
     ) -> Result<Value> {
+        self.use_generation_worker();
         job.validate()?;
         ensure!(
             !job.model.video() || media::ffmpeg_available(),
@@ -227,8 +260,19 @@ impl Session {
         cancel: &AtomicBool,
         update: impl FnMut(&str) -> bool,
     ) -> Result<Value> {
+        self.use_generation_worker();
         job.validate()?;
         self.image_request(&json!({ "upscale_job": job }), true, cancel, update)
+    }
+
+    /// The GUI executable also hosts a dedicated ONNX worker. Its DLL search
+    /// path and lifetime follow the same CUDA setting as generation.
+    pub fn remove_background(&mut self, job: &impl serde::Serialize, cancel: &AtomicBool) -> Result<()> {
+        if !self.background {
+            self.clear();
+            self.background = true;
+        }
+        self.image_request(job, true, cancel, |_| true).map(|_| ())
     }
 
     fn image_request(
@@ -315,7 +359,14 @@ impl Session {
         }
         outcome
     }
+    fn use_generation_worker(&mut self) {
+        if self.background {
+            self.clear();
+            self.background = false;
+        }
+    }
     pub fn generate_text(&mut self, job: &TextJob, cancel: &AtomicBool) -> Result<String> {
+        self.use_generation_worker();
         if !self.active() {
             self.spawn()?;
         }
@@ -404,5 +455,44 @@ fn cancel_upscale_without_progress() -> Result<()> {
     assert_eq!(error.to_string(), crate::tr!("취소됨", "Cancelled"));
     assert!(start.elapsed() < Duration::from_secs(3));
     assert!(!session.active());
+    Ok(())
+}
+
+#[test]
+fn background_worker_uses_selected_cuda_first() -> Result<()> {
+    let mut session = Session { background: true, ..Default::default() };
+    for cuda in [PathBuf::new(), PathBuf::from(r"D:\Custom CUDA\bin")] {
+        session.set_cuda(cuda.clone());
+        let command = session.worker_command()?;
+        let paths = command.get_envs().find(|(k, _)| *k == "PATH").unwrap().1.unwrap();
+        let expected = if cuda.as_os_str().is_empty() { PathBuf::from(DEFAULT_CUDA) } else { cuda };
+        assert_eq!(std::env::split_paths(paths).next(), Some(expected));
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires release GUI, CUDA 13 and RMBG_DIR"]
+fn background_worker_switches_cuda() -> Result<()> {
+    let mut session = Session::default();
+    let dir = PathBuf::from(std::env::var_os("RMBG_DIR").unwrap());
+    let tmp = tempfile::tempdir()?;
+    let stop = AtomicBool::new(false);
+    for (cuda, model, name) in [
+        (PathBuf::new(), "Rmbg", "1RMBG2_model.onnx"),
+        (PathBuf::from(std::env::var_os("IW_TEST_CUDA").unwrap()), "BiRefNet", "BiRefNet_model.onnx"),
+    ] {
+        session.set_cuda(cuda);
+        assert!(!session.active());
+        for i in 0..2 {
+            let output = tmp.path().join(format!("{model}-{i}.png"));
+            let job = json!({"input": std::path::absolute("app.png")?, "output":output,
+                "model":model,"path":dir.join(name),"from_result":false,"replace_input":false});
+            let start = Instant::now();
+            session.remove_background(&job, &stop)?;
+            eprintln!("{model} worker {} {:?}", session.process.as_ref().unwrap().child.id(), start.elapsed());
+            assert!(image::open(output)?.color().has_alpha());
+        }
+    }
     Ok(())
 }
