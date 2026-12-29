@@ -31,6 +31,7 @@ const SOURCES: [(&str, &str, &str); 3] = [
 pub(super) enum Package {
     Vsr,
     Film,
+    Background,
 }
 
 #[derive(Clone)]
@@ -38,17 +39,18 @@ pub(super) struct Weight {
     title: &'static str,
     path: PathBuf,
     size: u64,
-    url: String,
+    url: Option<String>,
     hash: &'static str,
 }
 
 impl Package {
-    pub(super) const ALL: [Self; 2] = [Self::Vsr, Self::Film];
+    pub(super) const ALL: [Self; 3] = [Self::Vsr, Self::Film, Self::Background];
 
     pub(super) fn name(self) -> &'static str {
         match self {
             Self::Vsr => "Kandinsky VSR 2×",
             Self::Film => "FILM 2×",
+            Self::Background => "Background Removal",
         }
     }
 
@@ -62,16 +64,24 @@ impl Package {
                     title,
                     path: root.join(folder).join(name),
                     size,
-                    url: format!("{BASE}/{remote}"),
+                    url: Some(format!("{BASE}/{remote}")),
                     hash,
                 })
                 .collect(),
+            Self::Background => background::ModelKind::ALL.into_iter().map(|(kind, title)| {
+                use background::ModelKind;
+                let (size, hash) = match kind {
+                    ModelKind::Rmbg => (1_024_331_469, "5b486f08200f513f460da46dd701db5fbb47d79b4be4b708a19444bcd4e79958"),
+                    ModelKind::BiRefNet => (972_666_916, "58f621f00f5d756097615970a88a791584600dcf7c45b18a0a6267535a1ebd3c"),
+                };
+                Weight { title, path: root.join("RMBG").join(kind.file()), size, hash, url: None }
+            }).collect(),
             Self::Film => vec![Weight {
                 title: t("프레임 보간", "Frame interpolation"),
                 path: film::find_weights(root)
                     .unwrap_or_else(|_| root.join("etcs/film_net_fp32.pt")),
                 size: film::FILM_BYTES,
-                url: FILM_URL.into(),
+                url: Some(FILM_URL.into()),
                 hash: film::FILM_SHA256,
             }],
         }
@@ -235,10 +245,10 @@ fn run(
         }
         bad[i] = true;
         report(status(t("확인 필요", "Needs attention"), 0), &bad);
-        if install {
+        if let Some(url) = file.url.as_deref().filter(|_| install) {
             let action = t("다운로드 중", "Downloading");
             report(status(action, 0), &bad);
-            download(path, &file.url, size, hash, stop, |n| {
+            download(path, url, size, hash, stop, |n| {
                 report(status(action, n), &bad)
             })
             .context(title)?;
@@ -363,6 +373,26 @@ impl Studio {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(package.name()),
             );
+        if package == Package::Background {
+            use background::ModelKind;
+            let selected = ModelKind::selected(&self.cfg);
+            let mut choices = row().flex_none().flex_wrap();
+            for (kind, name) in ModelKind::ALL {
+                let choice = button(kind.file(), name, selected == Some(kind)).w(px(124.));
+                choices = if root.join("RMBG").join(kind.file()).is_file() {
+                    choices.child(choice.on_click(cx.listener(move |s, _, _, cx| {
+                        s.cfg.background_model = kind.file().into();
+                        s.schedule_save(cx);
+                        cx.notify();
+                    })))
+                } else {
+                    choices.child(choice.opacity(0.5).cursor_default())
+                };
+            }
+            panel = panel
+                .child(label(t("배경 제거에 사용할 모델 · 자동 저장", "Active model · Saved automatically")))
+                .child(choices);
+        }
         let mut needed = 0;
         for (i, file) in files.iter().enumerate() {
             let state = job.state(root, i, &file.path, file.size);
@@ -410,7 +440,12 @@ impl Studio {
                 ),
             );
         }
+        let can_download = needed > 0 && files.iter().all(|file| file.url.is_some());
         panel
+            .when(package == Package::Background, |p| {
+                p.child(label(t("각 모델은 개별 사용 가능합니다. ONNX 파일을 RMBG 폴더에 넣어 주세요.",
+                    "Each model works independently. Place the ONNX files in the RMBG folder.")))
+            })
             .child(
                 row()
                     .flex_wrap()
@@ -425,7 +460,7 @@ impl Studio {
                             cx.listener(move |s, _, _, cx| s.start_install(package, false, cx)),
                         ),
                     )
-                    .when(needed > 0, |r| {
+                    .when(can_download, |r| {
                         r.child(
                             button(
                                 "video-download",
@@ -442,7 +477,7 @@ impl Studio {
                         )
                     }),
             )
-            .when(needed > 0, |p| {
+            .when(can_download, |p| {
                 p.child(label(t(
                     "정상 파일은 유지하며 손상된 파일은 새 파일로 교체합니다.",
                     "Valid files are kept. Damaged files will be replaced.",

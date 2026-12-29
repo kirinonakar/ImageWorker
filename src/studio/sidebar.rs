@@ -249,7 +249,6 @@ impl Studio {
                 Page::Loras => "loras",
                 Page::Upscalers => "upscalers",
                 Page::VideoUpscalers => "video-upscalers",
-                Page::Background => "background-models",
             })
             .w(px(322.))
             .flex_none()
@@ -268,9 +267,7 @@ impl Studio {
             col = col.child(
                 row()
                     .justify_between()
-                    .child(if self.page == Page::Background {
-                        t("배경 제거 모델 선택", "Select background remover")
-                    } else if models || workflows {
+                    .child(if models || workflows {
                         t("모델 선택", "Select model")
                     } else if video_upscalers {
                         t("동영상 업스케일 모델 선택", "Select video upscaler")
@@ -285,27 +282,6 @@ impl Studio {
                         )),
                     ),
             );
-            if self.page == Page::Background {
-                use background::ModelKind;
-                col = col.child(label(t("모델을 누르면 투명 PNG로 저장합니다.", "Select a model to save a transparent PNG.")));
-                for (kind, name) in [(ModelKind::Rmbg, "RMBG 2.0"), (ModelKind::BiRefNet, "BiRefNet")] {
-                    let path = self.cfg.root.join("RMBG").join(kind.file());
-                    let item = button(kind.file(), name, false).tooltip(tip(path.display().to_string()));
-                    col = if path.is_file() {
-                        col.child(item.on_click(cx.listener(move |s, _, _, cx| {
-                            s.close_picker(cx);
-                            if let Err(e) = s.remove_background(kind) {
-                                s.fail(e);
-                            }
-                            cx.notify();
-                        })))
-                    } else {
-                        col.child(item.opacity(0.5).cursor_default())
-                            .child(label(t("모델 파일 없음", "Missing model file")))
-                    };
-                }
-                return col;
-            }
             if models || workflows {
                 col = col.child(self.catalog_tabs(cx));
             }

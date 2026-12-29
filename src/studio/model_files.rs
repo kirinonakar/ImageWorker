@@ -9,7 +9,7 @@ pub(super) struct Editor {
     edits: BTreeMap<String, BTreeMap<String, String>>,
     picking: bool,
     package: Option<Package>,
-    weights: [Vec<Weight>; 2],
+    weights: [Vec<Weight>; Package::ALL.len()],
 }
 
 fn display_order<'a>(
@@ -217,6 +217,10 @@ impl Studio {
                 ),
                 Some(Package::Film) => sidebar::matches_search(
                     [id, "film_net_fp32.pt", "프레임 보간 frame interpolation"],
+                    &terms,
+                ),
+                Some(Package::Background) => sidebar::matches_search(
+                    [id, "배경 제거 배경제거 RMBG 2.0 1RMBG2_model.onnx BiRefNet_model.onnx"],
                     &terms,
                 ),
                 None => match models.get(id) {
@@ -448,6 +452,11 @@ fn video_model_rows_switch_right_form() -> Result<()> {
         Ok(())
     };
 
+    let folder = tmp.path().join("RMBG");
+    std::fs::create_dir(&folder)?;
+    for (kind, _) in background::ModelKind::ALL {
+        std::fs::write(folder.join(kind.file()), [])?;
+    }
     let mut cards: Vec<_> = rects(&mut app, &[PANEL, 0x1d3a57])?
         .into_iter()
         .filter(|b| {
@@ -460,8 +469,8 @@ fn video_model_rows_switch_right_form() -> Result<()> {
         .collect();
     cards.sort_by_key(|b| b.origin.y);
     cards.dedup();
-    assert_eq!(cards.len(), 3, "{cards:?}");
-    for (i, expected) in [Some(Package::Vsr), Some(Package::Film), None]
+    assert_eq!(cards.len(), 4, "{cards:?}");
+    for (i, expected) in [Some(Package::Vsr), Some(Package::Film), Some(Package::Background), None]
         .into_iter()
         .enumerate()
     {
@@ -469,6 +478,18 @@ fn video_model_rows_switch_right_form() -> Result<()> {
         handle.update(&mut app, |s, _, _| {
             assert!(s.model_editor.as_ref().unwrap().package == expected)
         })?;
+        if expected == Some(Package::Background) {
+            let choice = rects(&mut app, &[0x293240, 0x3b475a])?.into_iter()
+                .filter(|b| b.origin.x > cards[i].right() && b.size.height == px(34.) && b.size.width == px(124.))
+                .min_by_key(|b| b.origin.y)
+                .context("BiRefNet model choice")?;
+            click(&mut app, choice.center())?;
+            handle.update(&mut app, |s, _, _| {
+                let cfg: Config = serde_json::from_value(serde_json::to_value(&s.cfg).unwrap()).unwrap();
+                assert_eq!(cfg.background_model, "BiRefNet_model.onnx");
+                assert!(background::ModelKind::selected(&cfg) == Some(background::ModelKind::BiRefNet));
+            })?;
+        }
     }
     Ok(())
 }

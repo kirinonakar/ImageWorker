@@ -13,11 +13,24 @@ pub(super) enum ModelKind {
 }
 
 impl ModelKind {
+    pub(super) const ALL: [(Self, &'static str); 2] =
+        [(Self::Rmbg, "RMBG 2.0"), (Self::BiRefNet, "BiRefNet")];
+
     pub(super) fn file(self) -> &'static str {
         match self {
             Self::Rmbg => "1RMBG2_model.onnx",
             Self::BiRefNet => "BiRefNet_model.onnx",
         }
+    }
+
+    pub(super) fn selected(cfg: &Config) -> Option<Self> {
+        Self::ALL.into_iter().map(|(kind, _)| kind).find(|kind| {
+            if cfg.background_model.is_empty() {
+                cfg.root.join("RMBG").join(kind.file()).is_file()
+            } else {
+                cfg.background_model == kind.file()
+            }
+        })
     }
 
     fn alpha(self, x: f32) -> u8 {
@@ -35,12 +48,18 @@ pub(super) struct Job {
     pub output: PathBuf,
     pub from_result: bool,
     pub replace_input: bool,
-    model: ModelKind,
+    pub(super) model: ModelKind,
     path: PathBuf,
 }
 
+pub(super) struct CachedSession {
+    path: PathBuf,
+    modified: std::time::SystemTime,
+    session: Session,
+}
+
 impl Job {
-    pub(super) fn run(&self, stop: &AtomicBool) -> Result<()> {
+    pub(super) fn run(&self, stop: &AtomicBool, cache: &mut Option<CachedSession>) -> Result<()> {
         const SIDE: usize = 1024;
         let check = || -> Result<()> {
             ensure!(!stop.load(Ordering::Relaxed), t("취소됨", "Cancelled"));
@@ -58,7 +77,19 @@ impl Job {
                     (p[c] as f32 / 255. - [0.485, 0.456, 0.406][c]) / [0.229, 0.224, 0.225][c];
             }
         }
-        let mut session = session(&self.path)?;
+        let modified = self.path.metadata()?.modified()?;
+        if !cache
+            .as_ref()
+            .is_some_and(|c| c.path == self.path && c.modified == modified)
+        {
+            *cache = None;
+            *cache = Some(CachedSession {
+                path: self.path.clone(),
+                modified,
+                session: session(&self.path)?,
+            });
+        }
+        let session = &mut cache.as_mut().unwrap().session;
         check()?;
         let input = Tensor::from_array(([1, 3, SIDE, SIDE], data))?;
         let outputs = session.run(ort::inputs![input])?;
@@ -74,7 +105,6 @@ impl Job {
             *a = self.model.alpha(v);
         }
         drop(outputs);
-        drop(session);
         let mut pixels = source.into_rgba8();
         let mask = imageops::resize(
             &mask,
@@ -106,15 +136,25 @@ fn session(path: &Path) -> Result<Session> {
         })
         .as_ref()
         .map_err(|e| anyhow::anyhow!("{}: {e}", dll.display()))?;
-    let threads = thread::available_parallelism().map_or(4, |n| n.get().min(8));
-    let mut builder = Session::builder(env)?
-        .with_intra_threads(threads)
+    let cuda = ort::ep::CUDA::default()
+        .with_conv_algorithm_search(ort::ep::cuda::ConvAlgorithmSearch::Heuristic)
+        .build()
+        .error_on_failure();
+    let builder = Session::builder(env)?
+        .with_execution_providers([cuda])
+        .map_err(|e| anyhow::anyhow!("CUDA 12 / cuDNN 9: {e}"))?
+        .with_intra_threads(1)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
+    #[cfg(test)]
+    let builder = builder
+        .with_profiling("target/rmbg-profile")
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let mut builder = builder;
     Ok(builder.commit_from_file(path)?)
 }
 
 impl Studio {
-    pub(super) fn remove_background(&mut self, model: ModelKind) -> Result<()> {
+    pub(super) fn remove_background(&mut self) -> Result<()> {
         ensure!(!self.busy, t("이미 작업 중입니다", "Already working"));
         ensure!(
             self.active_video().is_none()
@@ -122,6 +162,10 @@ impl Studio {
                 && (self.source || !self.video_result),
             t("이미지를 열어주세요", "Open an image")
         );
+        let model = ModelKind::selected(&self.cfg).context(t(
+            "모델 설정의 Background Removal에서 모델을 확인하세요.",
+            "Check Background Removal in Model settings.",
+        ))?;
         let path = self.cfg.root.join("RMBG").join(model.file());
         ensure!(
             path.is_file(),
@@ -148,7 +192,7 @@ impl Studio {
         self.error = false;
         self.started = Some(Instant::now());
         self.progress = None;
-        self.status = t("배경 제거 중…", "Removing background…").into();
+        self.status = t("배경 제거 중… (CUDA)", "Removing background… (CUDA)").into();
         Ok(())
     }
 }
@@ -176,7 +220,30 @@ fn local_models() -> Result<()> {
             model,
             path: dir.join(model.file()),
         };
-        job.run(&AtomicBool::new(false))?;
+        let started = Instant::now();
+        let mut cache = None;
+        job.run(&AtomicBool::new(false), &mut cache)?;
+        eprintln!("{} (cold): {:?}", model.file(), started.elapsed());
+        let started = Instant::now();
+        let mut job = job;
+        job.output.set_extension("warm.png");
+        job.run(&AtomicBool::new(false), &mut cache)?;
+        eprintln!("{}: {:?}", model.file(), started.elapsed());
+        {
+            let file = cache.as_mut().unwrap().session.end_profiling()?;
+            let events: Vec<serde_json::Value> =
+                serde_json::from_reader(std::fs::File::open(&file)?)?;
+            let count = events
+                .iter()
+                .filter(|e| {
+                    e["args"]["provider"] == "CUDAExecutionProvider"
+                        && e["args"]["op_name"] == "Conv"
+                })
+                .count();
+            eprintln!("CUDA Conv nodes: {count}");
+            assert!(count > 0);
+            std::fs::remove_file(file)?;
+        }
         let result = image::open(job.output)?.into_rgba8();
         let source = image::open(job.input)?.into_rgba8();
         assert_eq!(result.dimensions(), source.dimensions());

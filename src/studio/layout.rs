@@ -73,7 +73,7 @@ impl Studio {
                     && matches!(
                         s.page,
                         Page::Models | Page::Workflows | Page::Loras
-                            | Page::Upscalers | Page::VideoUpscalers | Page::Background
+                            | Page::Upscalers | Page::VideoUpscalers
                     )
                     && !s.settings_open
                     && !s.about_open

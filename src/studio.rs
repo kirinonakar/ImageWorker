@@ -79,7 +79,6 @@ enum Page {
     Loras,
     Upscalers,
     VideoUpscalers,
-    Background,
 }
 
 pub(super) struct Studio {
@@ -205,7 +204,7 @@ pub(super) struct Studio {
     frames_synced: String,
     fps_synced: String,
     title_dark: bool,
-    video_installs: [video_install::Install; 2],
+    video_installs: [video_install::Install; video_install::Package::ALL.len()],
     model_editor: Option<model_files::Editor>,
     mcp_open: bool,
     settings_open: bool,

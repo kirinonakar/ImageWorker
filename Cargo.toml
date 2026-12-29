@@ -15,7 +15,7 @@ default = ["gui"]
 gui = ["dep:ort","dep:gpui","dep:gpui_platform","dep:raw-window-handle","dep:rfd","windows-sys/Win32_UI_Input_KeyboardAndMouse","windows-sys/Win32_UI_Shell","windows-sys/Win32_UI_WindowsAndMessaging"]
 
 [dependencies]
-ort = { version = "=2.0.0-rc.15", optional=true, default-features=false, features=["std","load-dynamic","api-23"] }
+ort = { version = "=2.0.0-rc.15", optional=true, default-features=false, features=["std","load-dynamic","api-23","cuda"] }
 sha2 = "0.11"
 windows-sys = { version="0.61", features=["Win32_Security","Win32_System_Console","Win32_System_Memory","Win32_System_Threading"] }
 raw-window-handle = { version="0.6", optional=true }

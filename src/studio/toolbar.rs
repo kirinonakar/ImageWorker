@@ -237,10 +237,11 @@ impl Studio {
                         )
                         .child(
                             button("remove-background", t("배경 제거", "Remove BG"), false)
-                                .w(px(104.))
-                                .on_click(cx.listener(|s, _, window, cx| {
-                                    s.page = Page::Background;
-                                    s.window_focus.focus(window, cx);
+                                .w(px(84.)).px(px(5.))
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    if let Err(e) = s.remove_background() {
+                                        s.fail(e);
+                                    }
                                     cx.notify();
                                 })),
                         ))

@@ -321,6 +321,8 @@ impl Studio {
                 }
             }
             Event::BackgroundRemoved(result, job) => {
+                self.previous_generation = None;
+                self.warm = result.is_ok();
                 self.busy = false;
                 self.progress = None;
                 self.started = None;
