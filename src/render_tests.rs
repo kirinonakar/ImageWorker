@@ -293,6 +293,40 @@ fn layout() -> Result<()> {
     };
     capture(&mut test, "studio")?;
     handle.update(&mut test, |s, _, cx| {
+        s.stats = sysmon::Status {
+            cpu: 50., mem: 89., gpu: 90., vram: f32::NAN, temp: 105.,
+        };
+        cx.notify();
+    })?;
+    let monitor_left = |test: &mut HeadlessAppContext| test.update_window(handle.into(), |_, w, cx| {
+        w.draw(cx).clear(cx);
+        let scale = w.scale_factor();
+        let mut bars = w.painted_quads().into_iter().filter(|q| {
+            q.bounds.top().0 < 60. * scale && q.bounds.size.height.0 == 2. * scale
+                && (q.background == solid_background(rgb(ACCENT))
+                    || q.background == solid_background(rgb(0xff6b6b)))
+        }).collect::<Vec<_>>();
+        bars.sort_by(|a, b| a.bounds.left().0.total_cmp(&b.bounds.left().0));
+        assert_eq!(bars.len(), 4, "missing readings leave the track empty");
+        for (bar, (fraction, color)) in bars.iter().zip([
+            (0.50, ACCENT), (0.89, ACCENT), (0.90, 0xff6b6b), (1., 0xff6b6b),
+        ]) {
+            assert!(bar.background == solid_background(rgb(color)));
+            assert!((bar.bounds.size.width.0 - 69. * scale * fraction).abs() <= 1.);
+        }
+        bars[0].bounds.left()
+    });
+    let idle_left = monitor_left(&mut test)?;
+    for (warm, busy) in [(true, false), (false, true)] {
+        handle.update(&mut test, |s, _, cx| {
+            s.warm = warm;
+            s.busy = busy;
+            cx.notify();
+        })?;
+        assert_eq!(monitor_left(&mut test)?, idle_left, "status shifted the monitor");
+    }
+    handle.update(&mut test, |s, _, cx| {
+        s.busy = false;
         s.page = Page::Models;
         cx.notify()
     })?;

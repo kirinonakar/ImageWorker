@@ -181,49 +181,31 @@ impl Studio {
             let delete = name.clone();
             let confirming = self.deleting_workflow.as_ref() == Some(name);
             let mut card = column()
+                .id(("workflow-card", i))
                 .flex_none()
                 .rounded(px(8.))
                 .bg(rgb(0x232b36))
                 .p(px(9.))
+                .when(!confirming, |card| {
+                    card.cursor_pointer()
+                        .hover(|style| style.bg(rgb(0x354455)))
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            if let Err(e) = s.load_workflow(&load, cx) {
+                                s.fail(e);
+                            }
+                            cx.notify()
+                        }))
+                })
                 .child(
-                    div()
-                        .id(("workflow-title", i))
-                        .truncate()
-                        .tooltip(tip(name.clone()))
-                        .child(name.clone()),
-                )
-                .child(label(w.model.clone()).truncate())
-                .child(label(format!("LoRA {}", w.settings.loras.len())));
-            if confirming {
-                card = card.child(label(t(
-                    "이 워크플로우를 삭제할까요?",
-                    "Delete this workflow?",
-                )));
-            }
-            list = list.child(
-                card.child(
                     row()
                         .child(
-                            button(
-                                ("workflow-load", i),
-                                if confirming {
-                                    t("취소", "Cancel")
-                                } else {
-                                    t("불러오기", "Load")
-                                },
-                                false,
-                            )
-                            .flex_1()
-                            .on_click(cx.listener(
-                                move |s, _, _, cx| {
-                                    if confirming {
-                                        s.deleting_workflow = None;
-                                    } else if let Err(e) = s.load_workflow(&load, cx) {
-                                        s.fail(e);
-                                    }
-                                    cx.notify()
-                                },
-                            )),
+                            div()
+                                .id(("workflow-title", i))
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .tooltip(tip(name.clone()))
+                                .child(name.clone()),
                         )
                         .child(
                             icon_button(
@@ -231,20 +213,37 @@ impl Studio {
                                 widgets::TRASH_ICON,
                                 t("워크플로우 삭제", "Delete workflow"),
                             )
-                                .text_color(rgb(0xff908b))
-                                .on_click(cx.listener(move |s, _, _, cx| {
-                                    if confirming {
-                                        if let Err(e) = s.delete_workflow(&delete) {
-                                            s.fail(e);
-                                        }
-                                    } else {
-                                        s.deleting_workflow = Some(delete.clone());
+                            .text_color(rgb(0xff908b))
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                cx.stop_propagation();
+                                if confirming {
+                                    if let Err(e) = s.delete_workflow(&delete) {
+                                        s.fail(e);
                                     }
+                                } else {
+                                    s.deleting_workflow = Some(delete.clone());
+                                }
+                                cx.notify()
+                            })),
+                        ),
+                )
+                .child(label(w.model.clone()).truncate())
+                .child(label(format!("LoRA {}", w.settings.loras.len())));
+            if confirming {
+                card = card.child(
+                    row()
+                        .justify_between()
+                        .child(label(t("이 워크플로우를 삭제할까요?", "Delete this workflow?")))
+                        .child(
+                            button(("workflow-cancel-delete", i), t("취소", "Cancel"), false)
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    s.deleting_workflow = None;
                                     cx.notify()
                                 })),
                         ),
-                ),
-            );
+                );
+            }
+            list = list.child(card);
         }
         if empty {
             list = list.child(label(if self.cfg.workflows.is_empty() {
@@ -350,21 +349,54 @@ fn workflow_round_trip() -> Result<()> {
         s.cfg.workflows.remove("square");
         Ok(())
     })??;
-    for (page, deleting) in [
-        (Page::SaveWorkflow, None),
-        (Page::Workflows, None),
-        (Page::Workflows, Some("풍경".to_owned())),
-    ] {
+    for page in [Page::SaveWorkflow, Page::Workflows] {
         handle.update(&mut app, |s, _, cx| {
             s.page = page;
-            s.deleting_workflow = deleting;
             cx.notify();
         })?;
         app.run_until_parked();
         app.update_window(handle.into(), |_, window, cx| window.draw(cx).clear(cx))?;
     }
+    let click_card = |app: &mut HeadlessAppContext, trash: bool| -> Result<()> {
+        app.run_until_parked();
+        app.update_window(handle.into(), |_, w, cx| {
+            w.draw(cx).clear(cx);
+            let scale = w.scale_factor();
+            let card = w.painted_quads().into_iter().find(|q| {
+                [0x232b36, 0x354455].iter().any(|&c| q.background == solid_background(rgb(c)))
+                    && q.bounds.left().0 < 322. * scale && q.bounds.size.width.0 > 200. * scale
+            }).expect("workflow card").bounds;
+            let position = if trash {
+                point(px(card.right().0 / scale - 26.), px(card.top().0 / scale + 26.))
+            } else {
+                point(px(card.center().x.0 / scale), px(card.center().y.0 / scale))
+            };
+            for event in [
+                PlatformInput::MouseMove(MouseMoveEvent { position, ..Default::default() }),
+                PlatformInput::MouseDown(MouseDownEvent { position, button: MouseButton::Left, click_count: 1, ..Default::default() }),
+                PlatformInput::MouseUp(MouseUpEvent { position, button: MouseButton::Left, click_count: 1, ..Default::default() }),
+            ] {
+                w.dispatch_event(event, cx);
+            }
+        })
+    };
+    click_card(&mut app, false)?;
+    handle.update(&mut app, |s, _, cx| {
+        assert!(s.page == Page::Controls);
+        assert_eq!(s.pixel_size(cx), (1152, 896));
+        s.page = Page::Workflows;
+        s.prompt.update(cx, |f, cx| f.clear(cx));
+        cx.notify();
+    })?;
+    click_card(&mut app, true)?;
+    handle.update(&mut app, |s, _, cx| {
+        assert_eq!(s.deleting_workflow.as_deref(), Some("풍경"));
+        assert!(s.page == Page::Workflows);
+        assert_eq!(s.prompt.read(cx).text(), "");
+    })?;
+    click_card(&mut app, true)?;
     handle.update(&mut app, |s, _, _| -> Result<()> {
-        s.delete_workflow("풍경")?;
+        assert!(s.cfg.workflows.is_empty());
         assert!(Config::read()?.workflows.is_empty());
         Ok(())
     })??;

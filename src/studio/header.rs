@@ -2,49 +2,52 @@ use super::*;
 
 impl Studio {
     fn monitor(&self) -> Div {
-        let pct = |v: f32| {
-            if v.is_finite() {
-                format!("{v:.0}%")
+        let stat = |name: &'static str, value: f32, unit: &'static str| {
+            let (display, fraction, color) = if value.is_finite() {
+                (
+                    format!("{value:.0}{unit}"),
+                    (value / 100.).clamp(0., 1.),
+                    if value >= 90. { 0xff6b6b } else { ACCENT },
+                )
             } else {
-                "–".into()
-            }
-        };
-        let hot = |v: f32| v.is_finite() && v >= 90.;
-        let stat = |name: &'static str, value: String, alert: bool| {
-            row()
-                .gap(px(3.))
+                ("–".into(), 0., ACCENT)
+            };
+            column()
                 .flex_none()
+                .gap(px(2.))
                 .child(
-                    label(name)
-                        .text_size(px(11.))
-                        .w(px(32.))
-                        .whitespace_nowrap(),
+                    row()
+                        .gap(px(3.))
+                        .child(
+                            label(name)
+                                .text_size(px(11.))
+                                .w(px(32.))
+                                .whitespace_nowrap(),
+                        )
+                        .child(
+                            div()
+                                .w(px(34.))
+                                .text_size(px(11.))
+                                .whitespace_nowrap()
+                                .text_color(rgb(color))
+                                .child(display),
+                        ),
                 )
                 .child(
                     div()
-                        .w(px(34.))
-                        .text_size(px(11.))
-                        .whitespace_nowrap()
-                        .text_color(rgb(if alert { 0xff6b6b } else { ACCENT }))
-                        .child(value),
+                        .h(px(2.))
+                        .bg(rgb(BORDER))
+                        .child(div().h_full().w(relative(fraction)).bg(rgb(color))),
                 )
         };
         row()
             .gap(px(8.))
             .flex_none()
-            .child(stat("CPU", pct(self.stats.cpu), hot(self.stats.cpu)))
-            .child(stat("MEM", pct(self.stats.mem), hot(self.stats.mem)))
-            .child(stat("GPU", pct(self.stats.gpu), hot(self.stats.gpu)))
-            .child(stat("VRAM", pct(self.stats.vram), hot(self.stats.vram)))
-            .child(stat(
-                "TEMP",
-                if self.stats.temp.is_finite() {
-                    format!("{:.0}°C", self.stats.temp)
-                } else {
-                    "–".into()
-                },
-                hot(self.stats.temp),
-            ))
+            .child(stat("CPU", self.stats.cpu, "%"))
+            .child(stat("MEM", self.stats.mem, "%"))
+            .child(stat("GPU", self.stats.gpu, "%"))
+            .child(stat("VRAM", self.stats.vram, "%"))
+            .child(stat("TEMP", self.stats.temp, "°C"))
     }
 
     pub(super) fn header(&self, cx: &mut Context<Self>) -> Div {
@@ -98,28 +101,29 @@ impl Studio {
                             if self.queue.is_empty() {
                                 t("●  확장 중", "●  Enhancing").to_string()
                             } else {
-                                tr!("●  확장 중 · 예약 {}", "●  Enhancing · {} queued", self.queue.len())
+                                tr!("● 확장 중 +{}", "● Enhance +{}", self.queue.len())
                             }
                         } else if self.busy {
                             if self.queue.is_empty() {
                                 t("●  생성 중", "●  Generating").to_string()
                             } else {
-                                tr!(
-                                    "●  생성 중 · 예약 {}",
-                                    "●  Generating · {} queued",
-                                    self.queue.len()
-                                )
+                                tr!("● 생성 중 +{}", "● Generate +{}", self.queue.len())
                             }
                         } else if self.warm {
-                            t("●  모델 유지 중", "●  Model kept warm").to_string()
+                            t("●  모델 유지 중", "●  Model warm").to_string()
                         } else {
                             t("○  대기 중", "○  Idle").to_string()
                         })
+                        .w(px(96.))
+                        .flex_none()
+                        .truncate()
                         .text_color(rgb(ACCENT)),
                     )
                     .child(
-                        button("clear", t("메모리 정리", "Clear memory"), false).on_click(
-                            cx.listener(|s, _, _, cx| {
+                        button("clear", t("메모리 정리", "Clear memory"), false)
+                            .w(px(104.))
+                            .px(px(4.))
+                            .on_click(cx.listener(|s, _, _, cx| {
                                 if s.busy {
                                     s.status = t(
                                         "현재 작업이 끝나면 메모리를 정리합니다",
@@ -129,25 +133,27 @@ impl Studio {
                                 }
                                 let _ = s.commands.send(Command::Clear);
                                 cx.notify()
-                            }),
-                        ),
+                            })),
                     )
-                    .child(button("lang", t("EN", "KO"), false).on_click(cx.listener(
-                        |s, _, _, cx| {
-                            let en = !english();
-                            s.cfg.lang = Some(if en { "en" } else { "ko" }.into());
-                            apply_language(s.cfg.lang.as_deref());
-                            if s.cfg_ready
-                                && let Err(e) = s.pending_save.save(&s.cfg)
-                            {
-                                s.fail(e)
-                            }
-                            // 워커가 이전 언어로 실행 중이면 새 언어로 다시 시작한다.
-                            s.warm = false;
-                            let _ = s.commands.send(Command::Reset);
-                            cx.notify()
-                        },
-                    )))
+                    .child(
+                        button("lang", t("EN", "KO"), false)
+                            .w(px(40.))
+                            .px(px(4.))
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                let en = !english();
+                                s.cfg.lang = Some(if en { "en" } else { "ko" }.into());
+                                apply_language(s.cfg.lang.as_deref());
+                                if s.cfg_ready
+                                    && let Err(e) = s.pending_save.save(&s.cfg)
+                                {
+                                    s.fail(e)
+                                }
+                                // 워커가 이전 언어로 실행 중이면 새 언어로 다시 시작한다.
+                                s.warm = false;
+                                let _ = s.commands.send(Command::Reset);
+                                cx.notify()
+                            })),
+                    )
                     .child(div().w(px(1.)).h(px(22.)).bg(rgb(BORDER)))
                     .child(
                         button("settings", "⚙", self.settings_open)
@@ -166,7 +172,8 @@ impl Studio {
                             .on_click(cx.listener(|s, _, _, _| {
                                 let path = s.cfg.output_dir();
                                 let _ = std::fs::create_dir_all(&path);
-                                let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
+                                let _ =
+                                    std::process::Command::new("explorer.exe").arg(path).spawn();
                             })),
                     ),
             )
