@@ -22,6 +22,18 @@ pub(super) fn matches_model(m: &Model, terms: &[&str]) -> bool {
     )
 }
 
+fn upscaler_item(id: impl Into<ElementId>, selected: bool) -> Stateful<Div> {
+    column()
+        .id(id)
+        .flex_none()
+        .cursor_pointer()
+        .rounded(px(8.))
+        .p(px(9.))
+        .gap(px(2.))
+        .bg(rgb(if selected { 0x1d3a57 } else { 0x232b36 }))
+        .hover(|d| d.bg(rgb(0x354455)))
+}
+
 fn model_tag(m: &Model) -> Option<&'static str> {
     if m.video() {
         Some("video")
@@ -342,21 +354,22 @@ impl Studio {
                 let current = if video_upscalers { &self.cfg.video_upscale } else { &self.settings.upscale };
                 if terms.is_empty() || (video_upscalers && matches_search(["Kandinsky VSR 2×", film::VSR_MODEL], &terms)) {
                     list = list.child(
-                        row()
-                            .when(video_upscalers, |r| r.child(model_files::availability(self.vsr_ready())))
-                            .id(if video_upscalers { "video-upscaler-vsr" } else { "upscaler-none" })
-                            .flex_none()
-                            .cursor_pointer()
-                            .rounded(px(8.))
-                            .p(px(9.))
-                            .text_size(px(12.))
-                            .bg(rgb(if current.is_empty() {
-                                0x1d3a57
+                        upscaler_item(
+                            if video_upscalers { "video-upscaler-vsr" } else { "upscaler-none" },
+                            current.is_empty(),
+                        )
+                            .when(video_upscalers, |item| {
+                                item.child(
+                                    row()
+                                        .child(label("VSR").text_color(rgb(ACCENT)))
+                                        .when(!self.vsr_ready(), |r| r.child(label(t("· 누락", "· missing")))),
+                                )
+                            })
+                            .child(div().text_size(px(12.)).child(if video_upscalers {
+                                "Kandinsky VSR 2×"
                             } else {
-                                0x232b36
+                                t("사용 안 함", "None")
                             }))
-                            .hover(|d| d.bg(rgb(0x354455)))
-                            .child(if video_upscalers { "Kandinsky VSR 2×" } else { t("사용 안 함", "None") })
                             .on_click(cx.listener(move |s, _, _, cx| {
                                 s.apply_upscaler_choice(String::new(), video_upscalers, cx);
                             })),
@@ -371,15 +384,7 @@ impl Studio {
                     let name = id.clone();
                     let selected = current == &name;
                     list = list.child(
-                        column()
-                            .id(("upscaler", i))
-                            .flex_none()
-                            .cursor_pointer()
-                            .rounded(px(8.))
-                            .p(px(9.))
-                            .gap(px(2.))
-                            .bg(rgb(if selected { 0x1d3a57 } else { 0x232b36 }))
-                            .hover(|d| d.bg(rgb(0x354455)))
+                        upscaler_item(("upscaler", i), selected)
                             .child(label(u.arch.clone()).text_color(rgb(ACCENT)))
                             .child(div().text_size(px(12.)).child(name.clone()))
                             .on_click(cx.listener(move |s, _, _, cx| {
@@ -573,7 +578,7 @@ impl Studio {
             })
             .child(div().h(px(1.)).bg(rgb(BORDER)))
             .child(row().justify_between().child(label("LoRA")).child(
-                button("lora", t("+ 추가", "+ Add"), false).on_click(cx.listener(|s, _, _, cx| {
+                icon_button("lora", "\u{E710}", t("LoRA 추가", "Add LoRA")).on_click(cx.listener(|s, _, _, cx| {
                     s.page = Page::Loras;
                     s.search.update(cx, |field, cx| field.clear(cx));
                     cx.notify()
@@ -592,7 +597,11 @@ impl Studio {
                                 },
                             )))
                         })
-                        .child(button(("remove", i), t("삭제", "Remove"), false).on_click(
+                        .child(icon_button(
+                            format!("remove-lora-{i}"),
+                            widgets::X_ICON,
+                            t("LoRA 언로드", "Unload LoRA"),
+                        ).on_click(
                             cx.listener(move |s, _, _, cx| {
                                 s.settings.loras.remove(i);
                                 for n in i..s.settings.loras.len() {

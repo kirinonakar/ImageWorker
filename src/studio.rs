@@ -54,8 +54,8 @@ use std::{
     time::{Duration, Instant},
 };
 use widgets::{
-    ACCENT, BG, BORDER, FONT, Field, GREEN, ICON_FONT, PANEL, SOFT, TEXT, button, column, field,
-    fit_button, icon_button, label, menu_item, row, segment, stop_button, tip,
+    ACCENT, BG, BORDER, FONT, Field, GREEN, ICON_FONT, PANEL, SOFT, TEXT, button, close_button, column,
+    field, fit_button, icon_button, label, menu_item, row, segment, stop_button, tip,
 };
 use worker::{Command, Event, spawn_monitor, spawn_worker};
 

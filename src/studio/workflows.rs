@@ -226,7 +226,11 @@ impl Studio {
                             )),
                         )
                         .child(
-                            button(("workflow-delete", i), t("삭제", "Delete"), false)
+                            icon_button(
+                                format!("workflow-delete-{i}"),
+                                widgets::TRASH_ICON,
+                                t("워크플로우 삭제", "Delete workflow"),
+                            )
                                 .text_color(rgb(0xff908b))
                                 .on_click(cx.listener(move |s, _, _, cx| {
                                     if confirming {

@@ -32,7 +32,7 @@ impl Studio {
             )
             .when(has_src || video_open, |r| {
                 r.child(
-                    button("close", t("닫기", "Close"), false).on_click(cx.listener(
+                    close_button("close").on_click(cx.listener(
                         |s, _, _, cx| {
                             s.input(None, cx);
                             cx.notify()

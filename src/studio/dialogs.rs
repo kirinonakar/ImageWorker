@@ -64,11 +64,7 @@ impl Studio {
                                     cx.notify()
                                 }),
                             ))
-                            .child(button(
-                                "mcp-close",
-                                t("닫기", "Close"),
-                                false,
-                            )
+                            .child(close_button("mcp-close")
                             .on_click(cx.listener(
                                 |s, _, _, cx| {
                                     s.mcp_open = false;
@@ -235,8 +231,7 @@ impl Studio {
                             .on_click(cx.listener(|_, _, _, cx| cx.open_url(REPO))),
                     )
                     .child(
-                        button("about-close", t("닫기", "Close"), false)
-                            .w_full()
+                        close_button("about-close")
                             .on_click(cx.listener(|s, _, _, cx| {
                                 s.about_open = false;
                                 cx.notify()

@@ -186,7 +186,7 @@ impl Studio {
                                     }),
                                 ))
                             })
-                            .child(button("combo-close", t("닫기", "Close"), false).on_click(
+                            .child(close_button("combo-close").on_click(
                                 cx.listener(|s, _, _, cx| {
                                     s.model_editor = None;
                                     cx.notify()

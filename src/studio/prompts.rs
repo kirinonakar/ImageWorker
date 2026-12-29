@@ -96,8 +96,6 @@ impl Studio {
 
     pub(super) fn prompt_overlay(&self, list: List, cx: &mut Context<Self>) -> Stateful<Div> {
         let items = list.items(&self.cfg);
-        let current = self.prompt.read(cx).text();
-        let can_save = self.cfg_ready && !current.trim().is_empty() && !items.contains(&current);
         let history = list == List::History;
         let title = if history {
             t("프롬프트 히스토리", "Prompt history")
@@ -136,7 +134,7 @@ impl Studio {
                     )
                     .when(history && !favorite, |r| {
                         r.child(
-                            button(("prompt-star", i), t("즐겨찾기 저장", "Favorite"), false)
+                            icon_button(format!("prompt-star-{i}"), "\u{E734}", t("즐겨찾기 저장", "Add to favorites"))
                                 .on_click(cx.listener(move |s, _, _, cx| {
                                     s.update_prompts(List::Favorites, &text, true, cx);
                                 })),
@@ -157,11 +155,18 @@ impl Studio {
                         cx.listener(move |s, _, _, cx| s.set_prompt(apply.to_string(), cx)),
                     ))
                     .child(
-                        button(("prompt-remove", i), t("삭제", "Delete"), false).on_click(
-                            cx.listener(move |s, _, _, cx| {
-                                s.update_prompts(list, &remove, false, cx);
-                            }),
-                        ),
+                        icon_button(
+                            format!("prompt-remove-{i}"),
+                            widgets::TRASH_ICON,
+                            if history {
+                                t("히스토리에서 삭제", "Remove from history")
+                            } else {
+                                t("즐겨찾기에서 삭제", "Remove from favorites")
+                            },
+                        )
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.update_prompts(list, &remove, false, cx);
+                        })),
                     )
             }));
         div()
@@ -198,22 +203,26 @@ impl Studio {
                                     .text_size(px(17.))
                                     .child(format!("{title}  ·  {}", items.len())),
                             )
-                            .child(
-                                button(
-                                    "prompt-save",
-                                    t("현재 프롬프트 저장", "Save current prompt"),
-                                    can_save,
-                                )
-                                .when(!can_save, |d| d.opacity(0.45))
-                                .on_click(cx.listener(
-                                    move |s, _, _, cx| {
+                            .when(!history, |r| {
+                                let current = self.prompt.read(cx).text();
+                                let can_save = self.cfg_ready
+                                    && !current.trim().is_empty()
+                                    && !items.contains(&current);
+                                r.child(
+                                    button(
+                                        "prompt-save",
+                                        t("현재 프롬프트 저장", "Save current prompt"),
+                                        can_save,
+                                    )
+                                    .when(!can_save, |d| d.opacity(0.45))
+                                    .on_click(cx.listener(move |s, _, _, cx| {
                                         if can_save {
                                             s.update_prompts(list, &current, true, cx);
                                         }
-                                    },
-                                )),
-                            )
-                            .child(button("prompt-close", t("닫기", "Close"), false).on_click(
+                                    })),
+                                )
+                            })
+                            .child(close_button("prompt-close").on_click(
                                 cx.listener(|s, _, _, cx| {
                                     s.prompt_list = None;
                                     cx.notify();

@@ -53,7 +53,7 @@ impl Studio {
                                     }
                                 }),
                             ))
-                            .child(button("diag-close", t("닫기", "Close"), false).on_click(
+                            .child(close_button("diag-close").on_click(
                                 cx.listener(|s, _, _, cx| {
                                     s.diagnostics = None;
                                     cx.notify();

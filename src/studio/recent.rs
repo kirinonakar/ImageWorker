@@ -100,7 +100,7 @@ impl Studio {
                             )
                             .when(!files.is_empty(), |r| {
                                 r.child(
-                                    button("recent-clear", t("목록 지우기", "Clear list"), false)
+                                    icon_button("recent-clear", widgets::TRASH_ICON, t("목록 지우기", "Clear list"))
                                         .on_click(cx.listener(|s, _, _, cx| {
                                             s.cfg.recent_files.clear();
                                             s.schedule_save(cx);
@@ -108,7 +108,7 @@ impl Studio {
                                         })),
                                 )
                             })
-                            .child(button("recent-close", t("닫기", "Close"), false).on_click(
+                            .child(close_button("recent-close").on_click(
                                 cx.listener(|s, _, _, cx| {
                                     s.recent_open = false;
                                     cx.notify();

@@ -161,11 +161,13 @@ impl Studio {
                             })),
                     )
                     .child(
-                        button("out", "↗", false).on_click(cx.listener(|s, _, _, _| {
-                            let path = s.cfg.output_dir();
-                            let _ = std::fs::create_dir_all(&path);
-                            let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
-                        })),
+                        button("out", "↗", false)
+                            .tooltip(tip(t("출력 폴더 열기", "Open output folder")))
+                            .on_click(cx.listener(|s, _, _, _| {
+                                let path = s.cfg.output_dir();
+                                let _ = std::fs::create_dir_all(&path);
+                                let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
+                            })),
                     ),
             )
     }
