@@ -347,6 +347,19 @@ fn layout() -> Result<()> {
         ] { w.dispatch_event(e, cx); }
     })?;
     assert!(handle.update(&mut test, |s, _, _| s.page == Page::Controls)?);
+    for page in [Page::Models, Page::Workflows] {
+        handle.update(&mut test, |s, w, cx| {
+            s.page = page;
+            s.search.read(cx).focus.clone().focus(w, cx);
+            cx.notify();
+        })?;
+        test.run_until_parked();
+        test.update_window(handle.into(), |_, w, cx| {
+            w.draw(cx).clear(cx);
+            w.dispatch_keystroke(Keystroke::parse("escape").unwrap(), cx);
+        })?;
+        assert!(handle.update(&mut test, |s, _, _| s.page == Page::Controls)?);
+    }
     let temp = tempfile::tempdir()?;
     let file = temp.path().join("preview.png");
     image::RgbImage::from_fn(512, 512, |x, y| {

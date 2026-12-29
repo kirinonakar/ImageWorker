@@ -125,10 +125,16 @@ impl Studio {
                 let copy = text.clone();
                 let favorite = self.cfg.favorite_prompts.iter().any(|p| p == text.as_str());
                 row()
+                    .id(("prompt-card", i))
                     .flex_none()
                     .rounded(px(8.))
                     .p(px(10.))
                     .bg(rgb(BG))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(0x232b36)))
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.set_prompt(apply.to_string(), cx);
+                    }))
                     .child(
                         div()
                             .flex_1()
@@ -149,6 +155,7 @@ impl Studio {
                             )
                             .when(favorite, |d| d.text_color(rgb(0xffc857)))
                             .on_click(cx.listener(move |s, _, _, cx| {
+                                cx.stop_propagation();
                                 s.update_prompts(List::Favorites, &text, !favorite, cx);
                             })),
                         )
@@ -164,9 +171,6 @@ impl Studio {
                             cx.stop_propagation();
                         })),
                     )
-                    .child(button(("prompt-use", i), t("입력", "Use"), true).on_click(
-                        cx.listener(move |s, _, _, cx| s.set_prompt(apply.to_string(), cx)),
-                    ))
                     .child(
                         icon_button(
                             format!("prompt-remove-{i}"),
@@ -178,6 +182,7 @@ impl Studio {
                             },
                         )
                         .on_click(cx.listener(move |s, _, _, cx| {
+                            cx.stop_propagation();
                             s.update_prompts(list, &remove, false, cx);
                         })),
                     )

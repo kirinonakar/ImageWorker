@@ -121,7 +121,7 @@ fn prompt_buttons_and_saved_lists() -> Result<()> {
     };
     click(&mut app, handle, lists[0])?;
     let controls = actions(&mut app, 260.0..350.0)?;
-    assert_eq!(controls.len(), 4);
+    assert_eq!(controls.len(), 3);
     copy_row(&mut app, controls[1])?;
     assert_eq!(
         handle.update(&mut app, |s, _, cx| s.prompt.read(cx).text())?,
@@ -136,18 +136,26 @@ fn prompt_buttons_and_saved_lists() -> Result<()> {
     assert_eq!(cfg.prompt_history, [text]);
     click(&mut app, handle, controls[0])?;
     assert_eq!(Config::read()?.favorite_prompts, [text]);
-    click(&mut app, handle, controls[2])?;
-    assert_eq!(
-        handle.update(&mut app, |s, _, cx| s.prompt.read(cx).text())?,
-        text
-    );
+    let apply_card = |app: &mut HeadlessAppContext, y| -> Result<()> {
+        click(app, handle, point(px(300.), y))?;
+        handle.update(app, |s, _, cx| {
+            assert!(s.prompt_list.is_none());
+            assert_eq!(s.prompt.read(cx).text(), text);
+            assert_eq!(s.negative.read(cx).text(), "blur");
+        })
+    };
+    apply_card(&mut app, controls[0].y)?;
+    handle.update(&mut app, |s, _, cx| s.set_prompt("draft".into(), cx))?;
     click(&mut app, handle, lists[1])?;
     assert!(handle.update(&mut app, |s, _, _| s.prompt_list
         == Some(prompts::List::Favorites))?);
     let controls = actions(&mut app, 260.0..350.0)?;
-    assert_eq!(controls.len(), 3);
+    assert_eq!(controls.len(), 2);
     copy_row(&mut app, controls[0])?;
-    click(&mut app, handle, controls[2])?;
+    apply_card(&mut app, controls[0].y)?;
+    click(&mut app, handle, lists[1])?;
+    click(&mut app, handle, controls[1])?;
+    assert!(handle.update(&mut app, |s, _, _| s.prompt_list.is_some())?);
     let cfg = Config::read()?;
     assert!(cfg.favorite_prompts.is_empty());
     assert_eq!(cfg.prompt_history, [text]);

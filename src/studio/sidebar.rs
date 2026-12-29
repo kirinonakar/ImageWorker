@@ -223,6 +223,12 @@ impl Studio {
         cx.notify()
     }
 
+    pub(super) fn close_picker(&mut self, cx: &mut Context<Self>) {
+        self.deleting_workflow = None;
+        self.page = Page::Controls;
+        cx.notify();
+    }
+
     pub(super) fn sidebar(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let model = self.cat.models.get(self.current);
         let video = model.is_some_and(Model::video);
@@ -264,11 +270,7 @@ impl Studio {
                     })
                     .child(
                         icon_button("back", "\u{E72B}", t("돌아가기", "Back")).on_click(cx.listener(
-                            |s, _, _, cx| {
-                                s.deleting_workflow = None;
-                                s.page = Page::Controls;
-                                cx.notify()
-                            },
+                            |s, _, _, cx| s.close_picker(cx),
                         )),
                     ),
             );
@@ -464,9 +466,10 @@ impl Studio {
                             .text_size(px(11.))
                             .child("▾"),
                     )
-                    .on_click(cx.listener(|s, _, _, cx| {
+                    .on_click(cx.listener(|s, _, window, cx| {
                         s.page = Page::Models;
                         s.search.update(cx, |field, cx| field.clear(cx));
+                        s.search.read(cx).focus.clone().focus(window, cx);
                         cx.notify()
                     })),
             )

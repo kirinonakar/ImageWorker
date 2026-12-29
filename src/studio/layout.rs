@@ -67,6 +67,15 @@ impl Studio {
                     }
                     return;
                 }
+                if event.keystroke.key == "escape"
+                    && matches!(s.page, Page::Models | Page::Workflows)
+                    && !s.settings_open
+                    && !s.about_open
+                {
+                    cx.stop_propagation();
+                    s.close_picker(cx);
+                    return;
+                }
                 if event.keystroke.key == "enter" && event.keystroke.modifiers.control {
                     cx.stop_propagation();
                     let result = if s.busy { s.enqueue(cx) } else { s.run(cx) };
