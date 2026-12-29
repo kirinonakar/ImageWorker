@@ -50,7 +50,7 @@ function Test-PatchUnderlay($base, $overlay, $next = $null) {
 $patchDir=Join-Path $PSScriptRoot 'patch'
 $patched=$false
 $fp8Patch=Join-Path $patchDir 'sage-fp8.patch'
-foreach ($name in 'stable-diffusion.patch','kandinsky.patch','hires-cfg.patch','video-offload.patch','loader-progress.patch','sage-attention.patch','prompt-enhance.patch','film.patch','cuda-attention-layout.patch','wan-single-frame.patch','sampling-speed.patch','flux-qwen.patch','srvgg.patch','msvc-build.patch','sage-fp8.patch') {
+foreach ($name in 'stable-diffusion.patch','kandinsky.patch','hires-cfg.patch','video-offload.patch','loader-progress.patch','sage-attention.patch','prompt-enhance.patch','film.patch','cuda-attention-layout.patch','wan-single-frame.patch','sampling-speed.patch','flux-qwen.patch','srvgg.patch','msvc-build.patch','sage-fp8.patch','vae.patch') {
     $patch=Join-Path $patchDir $name
     if (!(Test-Path $patch)) { throw "Missing $patch" }
     if ((Invoke-GitQuiet @('-C', $sd, 'apply', '--reverse', '--check', $patch)) -ne 0) {
@@ -62,6 +62,16 @@ foreach ($name in 'stable-diffusion.patch','kandinsky.patch','hires-cfg.patch','
         if ($LASTEXITCODE) { throw "Failed to apply $name" }
         $patched=$true
     }
+}
+$ggmlPatch=Join-Path $patchDir 'vae-ggml.patch'
+if (!(Test-Path "$sd/ggml/.git")) {
+    git -C $sd submodule update --init --depth 1 ggml
+    if ($LASTEXITCODE) { throw "Failed to fetch ggml" }
+}
+if ((Invoke-GitQuiet @('-C', "$sd/ggml", 'apply', '--reverse', '--check', $ggmlPatch)) -ne 0) {
+    git -C "$sd/ggml" apply $ggmlPatch
+    if ($LASTEXITCODE) { throw "Failed to apply $ggmlPatch" }
+    $patched=$true
 }
 $toolkit = & .\cuda-toolkit.ps1
 $nativeBuild = "native/cuda-$($toolkit.Version)"

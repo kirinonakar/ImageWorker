@@ -1,0 +1,89 @@
+diff --git a/src/ggml-cuda/conv2d.cu b/src/ggml-cuda/conv2d.cu
+index 23c20b9..9b5b1c8 100644
+--- a/src/ggml-cuda/conv2d.cu
++++ b/src/ggml-cuda/conv2d.cu
+@@ -7,6 +7,53 @@
+ #include <algorithm>
+ #include "mma.cuh"
+ 
++#ifdef _WIN32
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#include <string>
++
++using vae_conv_fn = bool (*)(cudaStream_t, const float *, const void *, float *, bool,
++                             int, int, int, int, int, int, int, int, void *, void *, void *, size_t);
++
++static vae_conv_fn load_vae_conv() {
++    const char * mode = std::getenv("IW_VAE_CUDNN");
++    if (mode && !strcmp(mode, "0")) return nullptr;
++    HMODULE self = nullptr;
++    wchar_t path[32768];
++    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
++                            reinterpret_cast<LPCWSTR>(&load_vae_conv), &self)) return nullptr;
++    DWORD n = GetModuleFileNameW(self, path, 32768);
++    if (!n || n >= 32768) return nullptr;
++    std::wstring file(path, n);
++    file.resize(file.find_last_of(L'\\') + 1);
++    // Keep the module resident for the lifetime of the cached function pointer.
++    HMODULE lib = LoadLibraryW((file + L"iw-sr.dll").c_str());
++    return lib ? reinterpret_cast<vae_conv_fn>(GetProcAddress(lib, "iw_vae_conv_v1")) : nullptr;
++}
++bool iw_vae_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, int batch, int depth,
++                 int ic, int oc, int stride, int pad) {
++    // Small maps do not amortize layout conversion and plan setup.
++    if (dst->ne[0] * dst->ne[1] * (depth ? dst->ne[2] : 1) < 16384 || ic < 64 || oc < 64 ||
++        ic > 65535 || oc > 65535) return false;
++    static auto run = load_vae_conv();
++    if (!run) return false;
++    auto * input = dst->src[1];
++    auto * kernel = dst->src[0];
++    const size_t bytes = (8 << 20) + ggml_nelements(dst) * sizeof(float);
++    const size_t need = bytes + sizeof(half) * (ggml_nelements(input) + ggml_nelements(kernel));
++    size_t free_bytes, total_bytes;
++    if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess || free_bytes < need + (512ull << 20)) return false;
++    ggml_cuda_pool_alloc<half> x(ctx.pool(), ggml_nelements(input));
++    ggml_cuda_pool_alloc<half> w(ctx.pool(), ggml_nelements(kernel));
++    ggml_cuda_pool_alloc<char> scratch(ctx.pool(), bytes);
++    return run(ctx.stream(), (const float *) input->data, kernel->data, (float *) dst->data,
++               kernel->type == GGML_TYPE_F32, batch, depth, int(input->ne[1]), int(input->ne[0]),
++               ic, oc, stride, pad, x.get(), w.get(), scratch.get(), bytes);
++}
++#endif
++
+ struct conv_params {
+     const int64_t IW, IH;
+     const int64_t OW, OH;
+@@ -407,6 +454,12 @@ void ggml_cuda_op_conv2d(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+         PD_X >= 0 && PD_Y >= 0 && ST_X > 0 && ST_Y > 0 && DL_X > 0 && DL_Y > 0 &&
+         (OW - 1) * ST_X + (KW - 1) * DL_X < padded_w && (OH - 1) * ST_Y + (KH - 1) * DL_Y < padded_h &&
+         (OC + 63) / 64 <= 65535 && B <= 65535) {
++#ifdef _WIN32
++        if (p[15] == 0x56414531 && KW == 3 && KH == 3 && IC % 8 == 0 && OC % 8 == 0 &&
++            ST_X == ST_Y && PD_X == PD_Y && DL_X == 1 && DL_Y == 1) {
++            if (iw_vae_conv(ctx, dst, int(B), 0, int(IC), int(OC), ST_X, PD_X)) return;
++        }
++#endif
+         const int pw = int(padded_w), ph = int(padded_h);
+         const int padded_total = int(padded_w * padded_h * IC * B);
+ 
+diff --git a/src/ggml-cuda/conv3d.cu b/src/ggml-cuda/conv3d.cu
+index 1084b8b..5239d3c 100644
+--- a/src/ggml-cuda/conv3d.cu
++++ b/src/ggml-cuda/conv3d.cu
+@@ -315,6 +315,13 @@ void ggml_cuda_op_conv3d(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+         ggml_nelements(kernel) <= limit && total <= limit && padded_fits && p[3] >= 0 && p[4] >= 0 && p[5] >= 0 &&
+         (OW - 1) * p[0] + (KW - 1) * p[6] < pw && (OH - 1) * p[1] + (KH - 1) * p[7] < ph &&
+         (OD - 1) * p[2] + (KD - 1) * p[8] < pd && (OC + 63) / 64 <= 65535 && B <= 65535) {
++#ifdef _WIN32
++        if (p[15] == 0x56414531 && KW == 3 && KH == 3 && KD == 3 && IC % 8 == 0 && OC % 8 == 0 &&
++            p[0] == p[1] && p[2] == 1 && p[3] == p[4] && p[5] == 0 && p[6] == 1 && p[7] == 1 && p[8] == 1) {
++            extern bool iw_vae_conv(ggml_backend_cuda_context &, ggml_tensor *, int, int, int, int, int, int);
++            if (iw_vae_conv(ctx, dst, int(B), int(ID), int(IC), int(OC), p[0], p[3])) return;
++        }
++#endif
+         const int                  padded_total = int(pw * ph * pd * IC * B);
+         ggml_cuda_pool_alloc<half> x_half(ctx.pool(), padded_total);
+         // Match im2col's F16 input precision without materializing all patches in global memory.

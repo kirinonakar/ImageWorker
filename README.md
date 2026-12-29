@@ -195,6 +195,21 @@ To use another model folder, set `"args": ["--root", "D:/ComfyUI/models", "mcp"]
 
 ## Memory and Speed
 
+### VAE acceleration
+
+On Windows, the AutoEncoderKL, Wan and LTX video VAE runners use cuDNN 9 from `iw-sr.dll` for eligible direct 3×3 and 3×3×3 convolutions. The graph uses FP16 operands with FP32 accumulation and output. The first run of a new shape may take longer to compile plans. Repeated runs reuse them on the same worker thread. The extra layout conversions need GPU memory. Small maps, low available VRAM, missing cuDNN and unsupported plans fall back to GGML. Set `IW_VAE_CUDNN=0` before starting a worker to use GGML throughout. Set `IW_VAE_TRACE=1` to log the first successful execution of each plan.
+
+To compare backends after building, put CUDA 13 and cuDNN 9 on PATH and run the following from the project root with Python, NumPy, Pillow and the corresponding models under the configured model folder.
+
+```powershell
+python tests/benchmark-vae.py flux 1024 1024 1 7
+python tests/benchmark-vae.py sdxl 1024 1024 1 7
+python tests/benchmark-vae.py wan2 640 368 9 7
+python tests/benchmark-vae.py ltxav 512 320 9 7
+```
+
+Each process times deterministic encoding and decoding of the same reference latent. The first timing includes setup and is excluded from the median. The round-trip comparison decodes each backend's own latent. The input is the repository screenshot with a horizontal shift per video frame. SDXL uses the engine's 1/32 convolution scale in both runs. Set `IW_BIN` to select a directory other than `target/release` or `IW_BASELINE_BIN` to compare with a previous DLL.
+
 - Within a session, contexts and prompt caches are reused when the model, LoRAs, memory limit, and attention settings match. The inference process exits after 10 minutes without requests. **Release Memory** in the GUI takes effect after the current job finishes; **Stop** sends cancellation independently of progress events. If an upscale does not stop within 300 ms, the worker is terminated and the next task starts a fresh worker.
 - **Enhance** and **Kandinsky ImageSR** share the active generation context when the VRAM setting is unchanged. This keeps generation weights available across prompt rewrites and both standalone and automatic upscaling. Idle components can still be evicted under memory pressure.
 - VRAM values are in GiB. For videos, the default `0` caps managed memory at the available CUDA VRAM minus one eighth (at most 2 GiB is reserved). This leaves room for the display and CUDA workspace so the engine can stream layers from RAM rather than rely on slow Windows GPU paging. Image defaults are unchanged. A negative value reserves the specified amount, and a positive value sets your own cap. Usage may differ from Task Manager due to drivers and temporary buffers. If the workspace itself is insufficient, lower the resolution or frame count and enable VAE tiling.
