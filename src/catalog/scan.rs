@@ -90,8 +90,9 @@ impl Catalog {
             .iter()
             .find(|(name, _)| name.starts_with("ae."))
             .map(|(_, path)| path.clone());
+        let sr = std::cell::OnceCell::new();
         for (id, p) in upscale_files {
-            if let Some((arch, diffusion)) = upscaler_architecture(&p) {
+            if let Some((arch, diffusion)) = crate::upscale::probe_upscaler(&p, &sr) {
                 cat.upscalers.insert(
                     id,
                     Upscaler {
@@ -102,6 +103,7 @@ impl Catalog {
                 );
             }
         }
+        drop(sr);
         let resolver = Resolver::new(cfg, &root, &cat.loras);
         // Preserve the workflow identity and family when its original weight is renamed.
         let scanned = weights.len();

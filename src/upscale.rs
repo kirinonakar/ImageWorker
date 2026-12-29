@@ -133,9 +133,40 @@ fn transformer_header(h: &serde_json::Value) -> Option<&'static str> {
     Some(arch)
 }
 
+pub(crate) fn sr_library() -> anyhow::Result<libloading::Library> {
+    use anyhow::Context;
+    #[cfg(not(test))]
+    let dll = std::env::current_exe()?.with_file_name("iw-sr.dll");
+    #[cfg(test)]
+    let dll = std::path::absolute("target/release/iw-sr.dll")?;
+    unsafe { libloading::Library::new(dll).context("Cannot load iw-sr.dll (requires CUDA and cuDNN)") }
+}
+
+// The native reader only parses tensor metadata from the ZIP's data.pkl.
+// Reuse the safetensors shape checks and keep the legacy fallback for other PTHs.
+fn pth_transformer(path: &Path, lib: &libloading::Library) -> Option<&'static str> {
+    use std::ffi::{CString, c_char};
+    type Header = unsafe extern "C" fn(*const c_char, *mut u8, usize) -> usize;
+    let path = CString::new(path.to_str()?).ok()?;
+    let mut buf = vec![0u8; 1 << 20];
+    let len = unsafe {
+        let read = lib.get::<Header>(b"sr_pth_header\0").ok()?;
+        read(path.as_ptr(), buf.as_mut_ptr(), buf.len())
+    };
+    transformer_header(&serde_json::from_slice(buf.get(..len)?).ok()?)
+}
+
 /// Detect an image upscaler supported by the bundled backends.
 /// Returns the architecture name and whether it is a diffusion upscaler.
 pub fn upscaler_architecture(path: &Path) -> Option<(&'static str, bool)> {
+    probe_upscaler(path, &Default::default())
+}
+
+// Load the optional DLL once per scan, then release it with the catalog probe.
+pub(crate) fn probe_upscaler(
+    path: &Path,
+    sr: &std::cell::OnceCell<Option<libloading::Library>>,
+) -> Option<(&'static str, bool)> {
     if let Some(header) = safetensors_header(path) {
         let keys = header.as_object()?;
         let has = |name: &str| keys.contains_key(name);
@@ -161,6 +192,12 @@ pub fn upscaler_architecture(path: &Path) -> Option<(&'static str, bool)> {
         return None;
     }
     let name = path.file_name()?.to_string_lossy().to_lowercase();
+    if name.ends_with(".pth")
+        && let Some(lib) = sr.get_or_init(|| sr_library().ok()).as_ref()
+        && let Some(arch) = pth_transformer(path, lib)
+    {
+        return Some((arch, false));
+    }
     if name.contains("kandinsky") && name.contains("vsr") {
         return None;
     }

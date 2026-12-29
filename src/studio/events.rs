@@ -320,6 +320,29 @@ impl Studio {
                     self.fail(e)
                 }
             }
+            Event::BackgroundRemoved(result, job) => {
+                self.busy = false;
+                self.progress = None;
+                self.started = None;
+                let prefix = t("배경 제거 완료   ·   ", "Background removed   ·   ");
+                match result {
+                    Ok(()) if job.replace_input => {
+                        self.input(Some(job.output.clone()), cx);
+                        self.status = size_status(prefix, &job.output);
+                        self.remember(job.output, false);
+                    }
+                    Ok(()) => {
+                        if !job.from_result {
+                            self.result_input = Some(job.input);
+                        }
+                        self.show_image_result(job.output, prefix);
+                    }
+                    Err(e) => self.fail(e),
+                }
+                if let Err(e) = self.advance() {
+                    self.fail(e)
+                }
+            }
             Event::Resized(result, job) => {
                 self.busy = false;
                 self.progress = None;

@@ -7,6 +7,8 @@
 #include <memory>
 #include <nlohmann/json.hpp>
 
+std::vector<uint8_t> read_transformer_pth(const char *path);
+
 namespace transformer {
 using namespace std;
 using Byte = unsigned char;
@@ -484,6 +486,15 @@ extern "C" __declspec(dllexport) void *transformer_create(const Byte *bytes, siz
         return m.release();
     } catch (const exception &e) {
         fprintf(stderr, "Transformer load: %s\n", e.what());
+        return nullptr;
+    }
+}
+extern "C" __declspec(dllexport) void *transformer_create_pth(const char *path, int w, int h) {
+    try {
+        auto bytes = read_transformer_pth(path);
+        return transformer_create(bytes.data(), bytes.size(), w, h, 1);
+    } catch (const exception &e) {
+        fprintf(stderr, "Transformer PTH: %s\n", e.what());
         return nullptr;
     }
 }

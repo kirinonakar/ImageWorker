@@ -91,6 +91,19 @@ if (!(Test-Path $tok)) {
     if ($LASTEXITCODE) {throw "Missing MOSS tokenizer"}
 }
 if ((Get-FileHash $tok).Hash -ne '06B9509352D2AF50381AB2247E083B80D32D5C0ABA91C272CA9FF729B6A0E523') { throw 'Unexpected MOSS tokenizer content' }
+# CPU ONNX Runtime for background removal. Keep the archive in the build tree.
+$ort='onnxruntime-win-x64-1.23.2'
+$archive="target/$ort.zip"
+if (!(Test-Path $archive)) {
+    curl.exe -fsSL --retry 2 -o "$archive.part" "https://github.com/microsoft/onnxruntime/releases/download/v1.23.2/$ort.zip"
+    if ($LASTEXITCODE) { throw "ONNX Runtime download failed" }
+    Move-Item -LiteralPath "$archive.part" -Destination $archive -Force
+}
+if ((Get-FileHash $archive).Hash -ne '0B38DF9AF21834E41E73D602D90DB5CB06DBD1CA618948B8F1D66D607AC9F3CD') {
+    throw "Unexpected ONNX Runtime archive. Remove $archive and retry."
+}
+Expand-Archive -LiteralPath $archive -DestinationPath target/ort -Force
+Copy-Item "target/ort/$ort/lib/onnxruntime.dll" target/release/
 if ($Test) {
     cargo test --release --locked --features render-tests
     if ($LASTEXITCODE) {throw 'Test failure'}
@@ -100,6 +113,9 @@ cargo build --release --locked
 if ($LASTEXITCODE) { throw "Rust build failed" }
 New-Item -ItemType Directory -Force dist | Out-Null
 Copy-Item target/release/ImageWorker.exe,target/release/iw.exe,target/release/stable-diffusion.dll,$tok,LICENSE,README.md dist/
+Copy-Item target/release/onnxruntime.dll dist/
+Copy-Item "target/ort/$ort/LICENSE" dist/LICENSE-onnxruntime.txt
+Copy-Item "target/ort/$ort/ThirdPartyNotices.txt" dist/ThirdPartyNotices-onnxruntime.txt
 Copy-Item target/release/iw-vsr.exe dist/
 if ($withSr) { Copy-Item target/release/iw-sr.dll dist/ }
 Copy-Item native/vsr/third_party/nlohmann/LICENSE.MIT dist/LICENSE-json.txt

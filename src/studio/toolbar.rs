@@ -17,6 +17,7 @@ impl Studio {
         // Taller input fields must not shift the buttons down when switching previews.
         row()
             .items_start()
+            .when(!video_open && self.input.is_some(), |r| r.flex_wrap())
             .flex_none()
             .child(
                 icon_button("open", "\u{E8E5}", t("파일 열기", "Open file"))
@@ -222,7 +223,7 @@ impl Studio {
             .when(
                 !video_open && self.input.is_some() && (self.source || !self.video_result),
                 |r| {
-                    r.child(toolbar_label("MP"))
+                    r.child(row().items_start().flex_none().child(toolbar_label("MP"))
                         .child(div().w(px(56.)).child(self.resize_mp.clone()))
                         .child(
                             button("resize-run", t("리사이즈", "Resize"), false).on_click(
@@ -234,6 +235,15 @@ impl Studio {
                                 }),
                             ),
                         )
+                        .child(
+                            button("remove-background", t("배경 제거", "Remove BG"), false)
+                                .w(px(104.))
+                                .on_click(cx.listener(|s, _, window, cx| {
+                                    s.page = Page::Background;
+                                    s.window_focus.focus(window, cx);
+                                    cx.notify();
+                                })),
+                        ))
                 },
             )
             .when(zoomable, |r| {

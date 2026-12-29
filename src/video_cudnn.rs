@@ -4,7 +4,7 @@ use crate::video_resize::VideoResize;
 use anyhow::{Context, Result, ensure};
 use libloading::Library;
 use std::{
-    ffi::c_void,
+    ffi::{CString, c_char, c_void},
     io::{Read, Write},
     path::Path,
     sync::mpsc,
@@ -13,6 +13,7 @@ use std::{
 
 type Handle = *mut c_void;
 type Create = unsafe extern "C" fn(*const u8, usize, i32, i32, i32) -> Handle;
+type CreatePth = unsafe extern "C" fn(*const c_char, i32, i32) -> Handle;
 type Run = unsafe extern "C" fn(Handle, *const u8, *mut u8, i32) -> i32;
 type Free = unsafe extern "C" fn(Handle);
 pub(super) struct Model {
@@ -62,24 +63,8 @@ impl Model {
 
     fn create(path: &Path, w: u32, h: u32, batch: usize, transformer: bool) -> Result<Self> {
         let pixels = w as usize * h as usize;
-        ensure!(
-            path.metadata()?.len() <= (if transformer { 192 } else { 80 }) << 20,
-            "Unsupported weight size"
-        );
-        #[cfg(not(test))]
-        let dll = std::env::current_exe()?.with_file_name("iw-sr.dll");
-        #[cfg(test)]
-        let dll = std::path::absolute("target/release/iw-sr.dll")?;
-        let lib = unsafe {
-            Library::new(dll).context("Cannot load iw-sr.dll (requires CUDA and cuDNN)")?
-        };
-        let bytes = std::fs::read(path)?;
+        let lib = crate::upscale::sr_library()?;
         unsafe {
-            let create = *lib.get::<Create>(if transformer {
-                b"transformer_create\0".as_slice()
-            } else {
-                b"sr_create\0"
-            })?;
             let run = *lib.get::<Run>(if transformer {
                 b"transformer_run\0".as_slice()
             } else {
@@ -90,13 +75,34 @@ impl Model {
             } else {
                 b"sr_free\0"
             })?;
-            let handle = create(
-                bytes.as_ptr(),
-                bytes.len(),
-                w as i32,
-                h as i32,
-                batch as i32,
-            );
+            let handle = if transformer
+                && path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("pth"))
+            {
+                // Open the archive directly to avoid buffering unselected training weights.
+                let create = lib.get::<CreatePth>(b"transformer_create_pth\0")?;
+                let path = CString::new(path.to_str().context("Invalid PTH path")?)?;
+                create(path.as_ptr(), w as i32, h as i32)
+            } else {
+                ensure!(
+                    path.metadata()?.len() <= (if transformer { 192 } else { 80 }) << 20,
+                    "Unsupported weight size"
+                );
+                let bytes = std::fs::read(path)?;
+                let create = lib.get::<Create>(if transformer {
+                    b"transformer_create\0".as_slice()
+                } else {
+                    b"sr_create\0"
+                })?;
+                create(
+                    bytes.as_ptr(),
+                    bytes.len(),
+                    w as i32,
+                    h as i32,
+                    batch as i32,
+                )
+            };
             ensure!(!handle.is_null(), "cuDNN model unavailable");
             Ok(Self {
                 handle,
@@ -411,6 +417,26 @@ mod tests {
             "Mean RGB difference at seams: {}",
             diff as f64 / count as f64
         );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires release iw-sr.dll and matching IW_SR_MODEL and IW_SR_PTH weights"]
+    fn transformer_pth_matches_safetensors() -> Result<()> {
+        let original = std::env::var_os("IW_SR_MODEL").context("Set IW_SR_MODEL")?;
+        let pth = std::env::var_os("IW_SR_PTH").context("Set IW_SR_PTH")?;
+        let arch = crate::upscaler_architecture(original.as_ref());
+        assert!(matches!(arch, Some(("dat" | "hat", false))));
+        assert_eq!(crate::upscaler_architecture(pth.as_ref()), arch);
+        let input = image::RgbImage::from_fn(73, 51, |x, y| {
+            image::Rgb([(x * 3) as u8, (y * 5) as u8, (x ^ y) as u8])
+        });
+        let render = |path: &Path| -> Result<_> {
+            TiledModel::new(path, 73, 51, 4., 8 << 30, true)?.frame(&input, false)
+        };
+        let reference = render(original.as_ref())?;
+        assert_eq!(reference.dimensions(), (292, 204));
+        assert_eq!(render(pth.as_ref())?, reference);
         Ok(())
     }
 

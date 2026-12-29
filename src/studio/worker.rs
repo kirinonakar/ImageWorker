@@ -20,6 +20,7 @@ pub(super) enum Command {
     /// 업스케일 작업과, 업스케일 대상이 현재 결과였는지 여부.
     Upscale(UpscaleJob, bool),
     Resize(ResizeJob),
+    RemoveBackground(super::background::Job),
     CaptureLastFrame { input: PathBuf, output: PathBuf },
     VideoFilter {
         filter: imageworker::film::VideoFilter,
@@ -43,6 +44,7 @@ pub(super) enum Event {
     Enhanced(u64, Result<String>),
     Upscaled(Result<Value>, PathBuf, bool),
     Resized(Result<Value>, ResizeJob),
+    BackgroundRemoved(Result<()>, super::background::Job),
     VideoExported(Result<PathBuf>),
     FrameSaved(Result<PathBuf>),
     SeekPreview(u64, f32, image::RgbaImage),
@@ -125,6 +127,10 @@ pub(super) fn spawn_worker(
                         send.send_blocking(Event::Progress(s)).is_ok()
                     });
                     let _ = send.send_blocking(Event::VideoExported(result.map(|_| output)));
+                }
+                Command::RemoveBackground(job) => {
+                    let result = job.run(&stop);
+                    let _ = send.send_blocking(Event::BackgroundRemoved(result, job));
                 }
                 Command::Resize(job) => {
                     let result = media::resize_image(

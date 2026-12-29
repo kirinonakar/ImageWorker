@@ -23,6 +23,8 @@ Open **Settings → Diagnostics** or run `iw doctor` to check the local files, G
 
 ## Image Edit
 
+Open an image and click **Remove BG** next to **Resize**. Choose **RMBG 2.0** or **BiRefNet** to process the displayed image and save a new transparent PNG at its original resolution. Place either or both files in the model folder under `RMBG/1RMBG2_model.onnx` and `RMBG/BiRefNet_model.onnx`. Inference runs locally on the CPU with the bundled ONNX Runtime.
+
 Editing works on the whole image, a rectangle, or a painted mask. For edit models, a prompt rewritten by **Enhance** works better than a short, simple prompt.
 
 ### Input
@@ -95,7 +97,7 @@ The **Wiring** column shows the default file pairing for each model. Open **Mode
 - The upscaler scan covers the `upscale_models`, `upscalers`, and `esrgan` folders (RealESRGAN RRDB, SRVGG (realesr-animevideov3, realesr-general-x4v3, realesr-general-wdn-x4v3), MoSR) and Kandinsky ImageSR in `diffusion_models`. SRVGG accepts safetensors and PyTorch tensor-only PTH checkpoints; general and WDN are separate models. Kandinsky ImageSR 2.0 reads official weights and ComfyUI BF16/FP8 files without conversion, and requires the FLUX VAE (`ae.safetensors`). Models with only 19 saved timesteps use the lowest usable noise value (0.07) for 1× refinement; 2× and 4× keep their existing settings.
 - Enable **Hires fix 1.5×** in the SDXL or SD 1.5 settings. The second pass uses nearest-exact latent upscaling, 20 steps, CFG 5 and denoising strength 0.6 with the selected sampler and scheduler.
 
-- The CUDA backend in `iw-sr.dll` also supports FP32 x4 safetensors for 4xNomos8kDAT (8×32 windows) and Real_HAT_GAN_sharper / Real_HAT_GAN_SRx4 (16×16 windows). These 180-channel, six-group models use cuBLAS and require the CUDA/cuDNN build. Images and individual video frames use overlapping tiles when needed. A custom scale resizes the 4× result with Lanczos. No Python runtime or weight conversion is required.
+- The CUDA backend in `iw-sr.dll` also supports FP32 x4 safetensors and PyTorch ZIP PTH checkpoints (bare weights, `params_ema`, `params`, or `state_dict`) for 4xNomos8kDAT (8×32 windows) and Real_HAT_GAN_sharper / Real_HAT_GAN_SRx4 (16×16 windows). These 180-channel, six-group models use cuBLAS and require the CUDA/cuDNN build. Images and individual video frames use overlapping tiles when needed. A custom scale resizes the 4× result with Lanczos. No Python runtime or weight conversion is required.
 
 ### Video upscaling
 

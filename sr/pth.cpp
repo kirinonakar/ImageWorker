@@ -2,6 +2,7 @@
 // No Python runtime, extraction to disk or execution of pickle code.
 #include "pickle_io.h"
 #include "zip.h"
+#include <algorithm>
 #include <cstdarg>
 #include <memory>
 #include <nlohmann/json.hpp>
@@ -18,11 +19,10 @@ string sd_format(const char *fmt, ...) {
     return buf;
 }
 
-vector<uint8_t> read_pth(const uint8_t *file, size_t len) {
-    unique_ptr<zip_t, decltype(&zip_stream_close)> archive(
-        zip_stream_open(reinterpret_cast<const char *>(file), len, 0, 'r'), zip_stream_close);
-    auto z = archive.get();
-    if (!z || zip_entries_total(z) > 4096)
+// A catalog probe opens the ZIP directory and data.pkl only. Inference reads
+// just the selected state dict, even when the archive contains both EMA and raw weights.
+static nlohmann::json read_weights(zip_t *z, vector<uint8_t> *data, bool transformer) {
+    if (!z || zip_entries_total(z) > (transformer ? 8192 : 4096))
         throw runtime_error("unsupported PyTorch archive");
     string prefix;
     bool found = false;
@@ -64,32 +64,52 @@ vector<uint8_t> read_pth(const uint8_t *file, size_t len) {
     string error;
     if (!parse_torch_state_dict_pickle(pickle.data(), pickle.size(), tensors, sizes, &error, true))
         throw runtime_error(error);
-    if (tensors.empty() || tensors.size() > 800)
+    if (tensors.empty() || tensors.size() > (transformer ? 4096 : 800))
         throw runtime_error("unsupported model");
     nlohmann::json header = nlohmann::json::object();
-    vector<uint8_t> data;
-    data.reserve(len);
+    size_t offset = 0;
+    const size_t limit = (transformer ? 192u : 80u) << 20;
+    const bool module = transformer && all_of(tensors.begin(), tensors.end(), [](const TensorStorage &t) {
+        return t.name.rfind("module.", 0) == 0;
+    });
     for (auto &t : tensors) {
-        if (t.type != GGML_TYPE_F32 || t.is_f64 || t.n_dims < 1 || t.n_dims > 4 || t.storage_key.empty() ||
+        if (module)
+            t.name.erase(0, 7);
+        // Batch counters are training-only. Shift masks are generated from the current tile dimensions.
+        if (transformer && (t.name.find(".num_batches_tracked") != string::npos ||
+                            t.name.find(".attn_mask") != string::npos))
+            continue;
+        const bool index = transformer && t.is_i64 && t.name.find("relative_position_index") != string::npos;
+        if ((!index && t.type != GGML_TYPE_F32) || t.is_f64 || t.n_dims < 1 || t.n_dims > 4 || t.storage_key.empty() ||
             header.contains(t.name))
             throw runtime_error("unsupported PTH tensor");
         t.reverse_ne();
         vector<int64_t> shape(t.ne, t.ne + t.n_dims);
-        size_t bytes = 4;
+        size_t bytes = index ? 8 : 4;
         for (auto d : shape) {
             if (d <= 0 || d > 4096 || bytes > (8 << 20) / d)
                 throw runtime_error("invalid PTH shape");
             bytes *= d;
         }
-        if (data.size() + bytes > (80 << 20) || t.offset || sizes.at(t.storage_key) != bytes)
+        if (index)
+            offset = (offset + 7) & ~size_t(7);
+        if (offset + bytes > limit || t.offset || sizes.at(t.storage_key) != bytes)
             throw runtime_error("unsupported PTH storage");
-        auto raw = entry("data/" + t.storage_key, bytes);
-        if (raw.size() != bytes)
-            throw runtime_error("truncated tensor");
-        header[t.name] = {
-            {"dtype", "F32"}, {"shape", shape}, {"data_offsets", {data.size(), data.size() + bytes}}};
-        data.insert(data.end(), raw.begin(), raw.end());
+        if (data) {
+            auto raw = entry("data/" + t.storage_key, bytes);
+            if (raw.size() != bytes)
+                throw runtime_error("truncated tensor");
+            data->resize(offset);
+            data->insert(data->end(), raw.begin(), raw.end());
+        }
+        header[t.name] = {{"dtype", index ? "I64" : "F32"}, {"shape", shape},
+                          {"data_offsets", {offset, offset + bytes}}};
+        offset += bytes;
     }
+    return header;
+}
+
+static vector<uint8_t> serialize_weights(const nlohmann::json &header, const vector<uint8_t> &data) {
     auto text = header.dump();
     uint64_t size = text.size();
     vector<uint8_t> out(8);
@@ -98,4 +118,38 @@ vector<uint8_t> read_pth(const uint8_t *file, size_t len) {
     out.insert(out.end(), text.begin(), text.end());
     out.insert(out.end(), data.begin(), data.end());
     return out;
+}
+
+vector<uint8_t> read_pth(const uint8_t *file, size_t len) {
+    unique_ptr<zip_t, decltype(&zip_stream_close)> archive(
+        zip_stream_open(reinterpret_cast<const char *>(file), len, 0, 'r'), zip_stream_close);
+    auto z = archive.get();
+    vector<uint8_t> data;
+    data.reserve(len);
+    auto header = read_weights(z, &data, false);
+    return serialize_weights(header, data);
+}
+
+static auto open_pth(const char *path) {
+    return unique_ptr<zip_t, decltype(&zip_close)>(zip_open(path, 0, 'r'), zip_close);
+}
+
+vector<uint8_t> read_transformer_pth(const char *path) {
+    auto archive = open_pth(path);
+    vector<uint8_t> data;
+    auto header = read_weights(archive.get(), &data, true);
+    return serialize_weights(header, data);
+}
+
+extern "C" __declspec(dllexport) size_t sr_pth_header(const char *path, char *out, size_t capacity) {
+    try {
+        auto archive = open_pth(path);
+        auto header = read_weights(archive.get(), nullptr, true).dump();
+        if (header.size() > capacity)
+            return 0;
+        memcpy(out, header.data(), header.size());
+        return header.size();
+    } catch (const exception &) {
+        return 0; // Other PTH formats can still use the legacy backend.
+    }
 }

@@ -147,6 +147,24 @@ fn video_upscaler_selector_dispatches_only_on_run_and_keeps_image_preset() -> Re
         .context("image upscale selector with video generator")?;
     assert_eq!(image_model.origin.y, open.origin.y);
     assert_eq!(image_model.size.height, open.size.height);
+    let folder = tmp.path().join("RMBG");
+    std::fs::create_dir(&folder)?;
+    std::fs::write(folder.join("BiRefNet_model.onnx"), [])?;
+    let remove = rects(&mut app, &[0x293240, 0x3b475a])?.into_iter()
+        .find(|b| b.origin.y >= image_model.origin.y && b.origin.x > px(322.) && b.size == size(px(104.), px(34.)))
+        .context("background removal button")?;
+    assert!(remove.right() <= px(980.));
+    click(&mut app, remove.center())?;
+    handle.update(&mut app, |s, _, _| assert!(s.page == Page::Background))?;
+    let birefnet = rects(&mut app, &[0x293240, 0x3b475a])?.into_iter()
+        .filter(|b| b.origin.x < px(322.) && b.size.height == px(34.) && b.size.width > px(200.))
+        .max_by_key(|b| b.origin.y)
+        .context("BiRefNet choice")?;
+    click(&mut app, birefnet.center())?;
+    let Command::RemoveBackground(job) = rx.try_recv()? else { panic!("expected background removal") };
+    assert!(job.replace_input);
+    assert_eq!(job.output.extension().unwrap(), "png");
+    handle.update(&mut app, |s, _, _| s.busy = false)?;
     click(&mut app, image_model.center())?;
     handle.update(&mut app, |s, _, _| assert!(s.page == Page::Upscalers))?;
     Ok(())
