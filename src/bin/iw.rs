@@ -115,6 +115,19 @@ enum Cmd {
         #[arg(long)]
         upscale_scale: Option<f32>,
     },
+    /// List background removal models, available files and the saved selection
+    BackgroundModels,
+    /// Remove the background of an image and write a transparent PNG
+    #[command(alias = "rmbg")]
+    RemoveBackground {
+        #[arg(short, long)]
+        input: PathBuf,
+        /// ID from background-models (defaults to the Studio selection)
+        #[arg(short, long)]
+        model: Option<String>,
+        #[arg(short, long, conflicts_with = "output_dir")]
+        output: Option<PathBuf>,
+    },
     /// List upscaler model IDs
     Upscalers,
     /// Upscale an image with an upscaler model
@@ -152,6 +165,10 @@ enum Cmd {
     EsrganWorker { weights: PathBuf, scale: f32, width: u32, height: u32 },
 }
 fn main() -> Result<()> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--background-worker")) {
+        apply_language(std::env::var("IMAGEWORKER_LANG").ok().as_deref());
+        return background::worker();
+    }
     let cli = Cli::parse();
     if let Cmd::FilmWorker { weights, width, height } = cli.cmd {
         return film::worker(&weights, width, height);
@@ -180,15 +197,24 @@ fn main() -> Result<()> {
         return Ok(());
     }
     // MCP·배치는 잘못된 모델 폴더에서도 연결을 유지하고 요청 시점에 오류를 돌려준다.
-    // Standalone video filters need only their own weights, not a diffusion catalog.
-    match &cli.cmd {
+    let mut session = Session::default();
+    session.set_cuda(cfg.cuda.clone());
+    // Standalone filters can run without scanning the generation catalog.
+    match cli.cmd {
         Cmd::VideoUpscale(args) => return args.run_cli(VideoFilter::Upscale, &cfg),
         Cmd::VideoInterpolate(args) => return args.run_cli(VideoFilter::Interpolate, &cfg),
+        Cmd::BackgroundModels => {
+            println!("{}", background::ModelKind::list(&cfg));
+            return Ok(());
+        }
+        Cmd::RemoveBackground { input, model, output } => {
+            let job = background::Job::new(&cfg, input, model.as_deref(), output, None)?;
+            println!("{}", session.remove_background(&job, &AtomicBool::new(false))?);
+            return Ok(());
+        }
         _ => {}
     }
     let cat = cfg.catalog();
-    let mut session = Session::default();
-    session.set_cuda(cfg.cuda.clone());
     match cli.cmd {
         Cmd::VideoUpscalers => {
             println!("{}", json!(video::video_upscalers(&cat?)));
@@ -419,7 +445,7 @@ fn main() -> Result<()> {
                 }
             }
         }
-        Cmd::Doctor | Cmd::Worker | Cmd::FilmWorker { .. } | Cmd::EsrganWorker { .. } | Cmd::VideoUpscale(_) | Cmd::VideoInterpolate(_) => unreachable!(),
+        Cmd::BackgroundModels | Cmd::RemoveBackground { .. } | Cmd::Doctor | Cmd::Worker | Cmd::FilmWorker { .. } | Cmd::EsrganWorker { .. } | Cmd::VideoUpscale(_) | Cmd::VideoInterpolate(_) => unreachable!(),
     }
     Ok(())
 }
@@ -509,6 +535,7 @@ struct GpuJob {
 enum Task {
     Generate(Job),
     Upscale(UpscaleJob),
+    RemoveBackground(background::Job),
     Video(VideoJob),
     Release,
 }
@@ -602,6 +629,10 @@ impl Shared {
                 .collect();
             let output = match &mut task {
                 Task::Generate(job) => {
+                    job.output = unique_path_avoiding(job.output.clone(), &taken);
+                    Some(job.output.clone())
+                }
+                Task::RemoveBackground(job) => {
                     job.output = unique_path_avoiding(job.output.clone(), &taken);
                     Some(job.output.clone())
                 }
@@ -852,6 +883,7 @@ impl Shared {
                     self.progress(&job.id, job.token.as_ref()),
                 )
             }
+            Task::RemoveBackground(task) => session.remove_background(task, &job.cancel),
             Task::Upscale(task) => {
                 session.upscale(
                     task,
@@ -1042,6 +1074,15 @@ fn tools() -> Value {
             "type":"object","required":["model"],"additionalProperties":false,"properties":{"model":{"type":"string","minLength":1,"description":"ID from models."}}
         }},
         {"name":"loras","description":"List names for settings.loras.","inputSchema":empty},
+        {"name":"background_models","description":"List background removal IDs, availability, missing files and the saved selection.","inputSchema":empty},
+        {"name":"remove_background","description":"Remove an image background on CUDA. Returns a transparent PNG at original resolution with path, model, width and height.","inputSchema":{
+            "type":"object","required":["input"],"additionalProperties":false,"properties":{
+                "input":{"type":"string","description":"Local image path."},
+                "model":{"type":"string","description":"ID from background_models. Omit to use the Studio selection."},
+                "output":{"type":"string","description":"New .png path. Excludes output_dir."},
+                "output_dir":output_dir,"background":background
+            }
+        }},
         {"name":"upscalers","description":"List IDs for upscale or settings.upscale.","inputSchema":empty},
         {"name":"release_memory","description":"Unload this session's GPU worker.","inputSchema":empty},
         {"name":"job_status","description":"Poll or wait for done (result.path), error or cancelled. Timeout returns current status.","inputSchema":{
@@ -1138,6 +1179,24 @@ fn rpc(
                     "job_cancel" => {
                         let job_id = args["job_id"].as_str().context("job_id is required")?;
                         Ok(Some(shared.cancel_job(job_id)?))
+                    }
+                    "background_models" => Ok(Some(background::ModelKind::list(cfg))),
+                    "remove_background" => {
+                        #[derive(serde::Deserialize)]
+                        #[serde(deny_unknown_fields)]
+                        struct Args {
+                            input: PathBuf,
+                            model: Option<String>,
+                            output: Option<PathBuf>,
+                            output_dir: Option<PathBuf>,
+                            #[serde(default)]
+                            background: bool,
+                        }
+                        let args: Args = serde_json::from_value(args.clone())?;
+                        let job = background::Job::new(
+                            cfg, args.input, args.model.as_deref(), args.output, args.output_dir,
+                        )?;
+                        shared.submit(gpu, Task::RemoveBackground(job), id, args.background, token, cancel)
                     }
                     "upscale" => {
                         let background = args["background"].as_bool().unwrap_or(false);
@@ -1283,6 +1342,50 @@ fn upscale_job(
 #[cfg(test)]
 mod queue_tests {
     use super::*;
+
+    #[test]
+    fn background_commands_and_queue() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cfg = Config { root: dir.path().into(), output: dir.path().into(), ..Default::default() };
+        let input = dir.path().join("source.png");
+        std::fs::write(&input, [])?;
+        std::fs::create_dir(dir.path().join("RMBG"))?;
+        std::fs::write(dir.path().join("RMBG/RMBG2.safetensors"), [])?;
+        assert!(Cli::try_parse_from(["iw", "remove-background", "-i", "in.png", "-m", "rmbg2"]).is_ok());
+        assert!(Cli::try_parse_from(["iw", "remove-background", "-i", "in.png", "-o", "out.png", "--output-dir", "dir"]).is_err());
+        let shared = Arc::new(Shared::new());
+        let (tx, _rx) = mpsc::sync_channel(1);
+        let cat = Ok(Catalog::default());
+        let call = |name: &str, args: Value| -> Result<Value> {
+            let req = json!({"id":1,"method":"tools/call","params":{"name":name,"arguments":args}});
+            let reply = rpc(&req, &cat, &cfg, &shared, &tx, &Arc::default()).context("deferred")?;
+            let body = &reply["result"]["content"][0]["text"];
+            ensure!(reply["result"]["isError"] == false, "{body}");
+            Ok(serde_json::from_str(body.as_str().unwrap())?)
+        };
+        let models = call("background_models", json!({}))?;
+        assert_eq!(models.as_array().unwrap().len(), 5);
+        assert_eq!(models[0]["selected"], true);
+        assert_eq!(models[0]["available"], true);
+        assert_eq!(models[2]["available"], false);
+        for args in [
+            json!({"input":input,"model":"unknown"}),
+            json!({"input":input,"model":"rmbg3-int8"}),
+            json!({"input":input,"output":"opaque.jpg"}),
+            json!({"input":input,"output":"out.png","output_dir":"dir"}),
+        ] {
+            assert!(call("remove_background", args).is_err());
+        }
+        let args = json!({"input":input,"background":true,"output":dir.path().join("cutout.png")});
+        let a = call("remove_background", args.clone())?;
+        let b = call("remove_background", args)?;
+        let status = |j: &Value| call("job_status", json!({"job_id":j["job_id"]}));
+        assert_eq!(status(&a)?["status"], "queued");
+        assert_ne!(status(&a)?["output"], status(&b)?["output"]);
+        call("job_cancel", json!({"job_id":a["job_id"]}))?;
+        assert_eq!(status(&a)?["status"], "cancelled");
+        Ok(())
+    }
 
     #[test]
     fn mcp_models_and_video_pipeline() -> Result<()> {

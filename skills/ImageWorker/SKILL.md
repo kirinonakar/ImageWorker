@@ -1,39 +1,93 @@
 ---
 name: ImageWorker CLI
-description: Generate, edit, inpaint and upscale local images or generate, upscale and interpolate video with iw.exe.
+description: Use iw.exe to generate or edit local images and video, inpaint, remove backgrounds, upscale, and interpolate frames.
 ---
 
 # ImageWorker CLI
 
-Run from the folder containing `iw.exe`. Use local paths and replace placeholders with installed IDs.
+Run PowerShell in the folder containing `iw.exe`. Use `.\iw.exe generate --help` to check flags. Quote paths containing spaces. Use local files. Read JSON from stdout and progress from stderr. Check `$LASTEXITCODE` and report the actual returned `path`.
 
-1. Run `.\iw.exe models`. Select an `id` with `missing: []` and matching `output` and `inputs`. Use `.\iw.exe model-details <id>` for defaults and current settings.
-2. Override only what the task needs. See `.\iw.exe generate --help` for flags. Use `--root <folder>` to override the model folder per command.
-3. Read JSON from stdout and progress from stderr. Omit `-o` for automatic naming or specify a new file for a single result.
+## Choose a command
+
+- To create or edit with a prompt, use `generate`. For several references or repeated requests, see **Batch**.
+- To process an existing file without a prompt, skip to **File filters**. Each filter has its own model list.
+- Use `--root "D:\models"` on each command to override the configured model folder. Run `.\iw.exe doctor` for missing runtime or model dependencies.
+
+## Generate
+
+`-m / --model` and `-p / --prompt` are required. From `models`, choose an exact ID with an empty `missing` list, the desired `output` (image or video), and the needed mode in `inputs`. Check `model-details` for saved settings and defaults before overriding them.
 
 ```powershell
-.\iw.exe generate -m <id> -p "A lighthouse at dawn" --width 1024 --height 1024
-.\iw.exe generate -m <id> -p "A wooden pier" -i coast.png --mask mask.png -o pier.webp
-.\iw.exe upscale -i photo.png -m <upscaler-id> --scale 2 -o large.png
+$models = .\iw.exe models | ConvertFrom-Json
+$models | Where-Object { !$_.missing.Count } | Format-Table id, output, inputs
+$model = ($models | Where-Object { !$_.missing.Count -and $_.output -eq 'image' -and 'text' -in $_.inputs } | Select-Object -First 1).id
+.\iw.exe model-details "$model"
+.\iw.exe generate -m "$model" -p "A lighthouse at dusk" --width 1024 --height 768 --seed 42 -o lighthouse.png
 ```
 
-## Images
+### What to pass as `-i / --input`
 
-- Edit with `-i`. For local edits add `--mask` (white edits, black keeps) or `--region "x,y,w,h"` in output pixels. Inpaint requires one. Lower `--strength` preserves more detail.
-- Use `loras` for `--lora "name:0.8"` and `upscalers` for `upscale -m` or `generate --upscale`. Scale 0 uses native size.
-- Use multiples of 16 for dimensions. On GPU memory errors try `--tile`, smaller dimensions or fewer frames.
+| Mode in `inputs` | Files and interpretation |
+|---|---|
+| `text` | Omit `-i`. Use a text-to-video model for video from a prompt alone. |
+| `image` | `-i photo.png` supplies the image to edit. Describe the desired result in `-p`. |
+| `image_mask` | `-i photo.png --mask mask.png`. White changes, black stays, gray blends. |
+| `image_region` | `-i photo.png --region "80,40,320,200"`. Left, top, width, height in output pixels. Keep the rectangle inside the output. |
+| `first_frame`, `video_first_frame` | Wan I2V needs `-i first.png` or `-i clip.mp4` to extract its first frame. Wan T2V takes neither. |
+| `first_last_frames`, `video_endpoints` | FL2VA and LTX accept `-i first.png --end-image last.png`, just the first image, or `-i clip.mp4` for both endpoints. |
+| `references` | `-i person.png` supplies the first reference. Add more through `batch` using `refs`. REF2VA uses these for content, without fixing the endpoints. |
+| `reference_video` | REF2VA uses `-i clip.mp4` as `<Video 1>` with optional `<Audio 1>`. |
 
-## Video
+Inpainting requires exactly one of `--mask` and `--region` plus the source image. A video must be the only input file. Replace the example IDs below with compatible installed IDs.
 
-- Wan I2V requires `-i`. Omit it for Wan T2V. FL2VA and LTX accept `-i first.png --end-image last.png` or a clip for both endpoints.
-- LTX 2.5 needs 8n+1 frames and dimensions divisible by 32 (even with spatial x2). Keep width × height × frames ≤ 512000000.
-- Use `.\iw.exe video-upscale -i clip.mp4 -o large.mp4` for 2× resolution. Choose alternatives with `video-upscalers` and `-m`. Use `.\iw.exe video-interpolate -i clip.mp4 -o smooth.mp4` for 2× fps.
+```powershell
+.\iw.exe generate -m "EDIT_ID" -p "Replace the sky with clouds" -i coast.png --mask sky.png -o clouds.png
+.\iw.exe generate -m "I2V_ID" -p "Waves roll ashore" -i coast.png --frames 33 --fps 24 -o waves.mp4
+```
+
+### Generation options
+
+| Option | Effect |
+|---|---|
+| `--negative "text"` | Features to avoid. Empty uses the default negative prompt. |
+| `--width W --height H` | Set both for exact dimensions. Use 64-4096 pixels in multiples of 16. LTX 2.5 requires multiples of 32, or even dimensions with spatial 2x. |
+| `--strength 0.6` | Image-to-image denoising, greater than 0 through 1. Lower preserves more source detail. |
+| `--steps N`, `--cfg N` | Sampling iterations (1-200) and prompt guidance (0-50). Start with model defaults. |
+| `--sampler NAME`, `--scheduler NAME` | Sampling method and noise schedule. Use the model's current values unless a change is requested. |
+| `--seed N`, `--count N` | Nonnegative seed for repeatability, -1 for random. Count 1-100 increments the seed per result. Omit `-o` for multiple results. |
+| `--frames N --fps N` | Video length in frames (2-481) and playback rate (1-60). LTX 2.5 needs 8n+1 frames. Keep width x height x frames <= 512000000. |
+| `--lora "name:0.8"` | Use a name from `.\iw.exe loras`. Repeat for multiple adapters. Weight defaults to 1, range -4 to 4. `--high-lora` targets Wan 2.2 high-noise only. |
+| `--upscale ID --upscale-scale 2` | Upscale the generated image with an ID from `upscalers`. Scale 0 uses native size. |
+| `--hires-fix` | SDXL or SD 1.5 second diffusion pass at 1.5x resolution. |
+| `--vram N`, `--tile` | VRAM budget in GiB (0 automatic). Tile the VAE to save memory. |
+| `--sage`, `--batched-cfg` | Enable Sage attention with Flash fallback, or batch guidance passes at higher VRAM cost. |
+
+## File filters
+
+Each command requires `-i` with one existing local file. Replace `UPSCALER_ID` with an exact ID from the preceding list.
+
+```powershell
+.\iw.exe background-models
+.\iw.exe remove-background -i photo.jpg -o cutout.png
+.\iw.exe upscalers
+.\iw.exe upscale -i photo.jpg -m "UPSCALER_ID" --scale 2 -o large.png
+.\iw.exe video-upscalers
+.\iw.exe video-upscale -i clip.mp4 -o large.mp4
+.\iw.exe video-interpolate -i clip.mp4 -o smooth.mp4
+```
+
+- Background removal keeps the source size and transparency. Omit `-m` for the Studio selection or pass an ID with `available: true`, e.g. `-m rmbg3-int8`. See `missing` for required files. Output must be PNG.
+- Image upscaling requires `-m`. `--scale` sets the total factor up to 8 (0 or omitted uses native). Kandinsky ImageSR accepts 1, 2 or 4. `--vram` applies to diffusion upscalers.
+- Video upscaling preserves fps. Default Kandinsky VSR is fixed at 2x. Use `-m` from `video-upscalers` and `--scale` for per-frame alternatives. Interpolation uses FILM to double fps without model or scale options. Both write MP4 and preserve audio when present.
+
+## Output
+
+Use `-o / --output` for a new file, `--output-dir` for automatic naming in a folder, or omit both for the configured folder. For generation and image upscaling, the extension selects the format and must match any explicit `--format`. Images support png, jpeg (.jpg), webp. Generated videos support mp4, webp, avif.
 
 ## Batch
 
-Pipe JSON lines to `.\iw.exe batch` to reuse the worker. Read one result or error per line. REF2VA accepts up to nine images in input-then-refs order.
+Pipe one JSON request per line to `batch` to reuse the worker. Put file paths at the top level and generation overrides under `settings`. REF2VA accepts up to nine images. `input` is `<Picture 1>` and `refs` starts at `<Picture 2>`. For FL2VA/LTX a single `refs` entry is the last frame. Read one result or error per line.
 
-```jsonl
-{"model":"<id>","prompt":"A yellow sailboat","input":"coast.png","settings":{"strength":0.8,"seed":99}}
-{"model":"pika_h3_flex_ref2va","prompt":"<Picture 1> walks through <Picture 2>","input":"person.png","refs":["scene.png"]}
+```powershell
+'{"model":"pika_h3_flex_ref2va","prompt":"<Picture 1> walks through <Picture 2>","input":"person.png","refs":["scene.png"],"settings":{"seed":42}}' | .\iw.exe batch
 ```

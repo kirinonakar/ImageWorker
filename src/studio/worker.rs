@@ -129,7 +129,7 @@ pub(super) fn spawn_worker(
                     let _ = send.send_blocking(Event::VideoExported(result.map(|_| output)));
                 }
                 Command::RemoveBackground(job) => {
-                    let result = session.remove_background(&job, &stop);
+                    let result = session.remove_background(&job, &stop).map(|_| ());
                     let _ = send.send_blocking(Event::BackgroundRemoved(result, job));
                 }
                 Command::Resize(job) => {

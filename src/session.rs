@@ -239,14 +239,14 @@ impl Session {
         self.image_request(&json!({ "upscale_job": job }), true, cancel, update)
     }
 
-    /// The GUI executable also hosts a dedicated background removal worker. Its DLL search
+    /// Both executables host a dedicated background removal worker. Its DLL search
     /// path and lifetime follow the same CUDA setting as generation.
-    pub fn remove_background(&mut self, job: &impl serde::Serialize, cancel: &AtomicBool) -> Result<()> {
+    pub fn remove_background(&mut self, job: &crate::background::Job, cancel: &AtomicBool) -> Result<Value> {
         if !self.background {
             self.clear();
             self.background = true;
         }
-        self.image_request(job, true, cancel, |_| true).map(|_| ())
+        self.image_request(job, true, cancel, |_| true)
     }
 
     fn image_request(

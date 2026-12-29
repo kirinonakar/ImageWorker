@@ -135,6 +135,8 @@ Run from the distribution folder in PowerShell. `--root` temporarily overrides t
 .\iw.exe model-details z_image_turbo
 .\iw.exe loras
 .\iw.exe upscalers
+.\iw.exe background-models
+.\iw.exe remove-background -i photo.jpg -m rmbg3-int8 -o cutout.png
 .\iw.exe defaults z_image_turbo
 .\iw.exe generate --help
 .\iw.exe upscale -i photo.png -m RealESRGAN_x4plus.safetensors --scale 2 -o big.png

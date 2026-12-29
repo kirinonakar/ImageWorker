@@ -10,7 +10,7 @@ use studio::Studio;
 fn main() {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--background-worker")) {
         apply_language(std::env::var("IMAGEWORKER_LANG").ok().as_deref());
-        if let Err(e) = studio::background::worker() {
+        if let Err(e) = imageworker::background::worker() {
             eprintln!("{e:#}");
             std::process::exit(1);
         }

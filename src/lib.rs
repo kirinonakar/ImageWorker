@@ -14,6 +14,7 @@ mod settings;
 mod upscale;
 pub(crate) mod video_resize;
 
+pub mod background;
 pub mod cuda;
 pub mod diagnostics;
 pub mod engine;
