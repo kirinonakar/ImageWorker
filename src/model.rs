@@ -182,7 +182,7 @@ impl Model {
             scheduler: match self.family {
                 Sdxl => "normal",
                 Sd15 => "karras",
-                Anima => "simple",
+                Anima | QwenImage21 => "simple",
                 _ => "auto",
             }
             .into(),

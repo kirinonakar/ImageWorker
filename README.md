@@ -68,7 +68,7 @@ After an edit, **Brush** on the **Result** tab restores pixels from the input us
 | SDXL | 30 / 7 | checkpoints/SDXL unified model, or sdxl-inpaint + CLIP L/G + SDXL VAE |
 | Ideogram 4.6 | 12 / 1 | Qwen3-VL 8B + FLUX.2 VAE |
 | MOSS-Image SFT | 25 / 2.5 | Qwen3.5 9B + FLUX.2 VAE + Qwen3.5 tokenizer |
-| Qwen-Image 2.1 | 25 / 1 | Qwen3-VL 8B + dedicated 2.1 VAE |
+| Qwen-Image 2.1 | 25 / 1 | Qwen3-VL 8B + dedicated 2.1 VAE, Simple scheduler |
 | Z-Image Turbo | 8 / 1 | Qwen3 4B + ae |
 | Anima | 30 / 4 (8 / 1 if `turbo` in the name) | Qwen3 0.6B + Qwen-Image VAE, euler / simple |
 | FLUX.1 dev | 20 / 1 | CLIP L + T5 XXL + ae |
