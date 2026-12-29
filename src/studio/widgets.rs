@@ -46,23 +46,32 @@ pub(super) fn icon_button(
     glyph: &'static str,
     name: &'static str,
 ) -> Stateful<Div> {
-    toggle_icon_button(id, glyph, name, false)
+    icon_button_style(id, name, false)
+        .font_family("Segoe MDL2 Assets")
+        .text_size(px(16.))
+        .child(glyph)
 }
 
-pub(super) fn toggle_icon_button(
+pub(super) fn brush_button(active: bool) -> Stateful<Div> {
+    icon_button_style("brush", t("브러시", "Brush"), active).child(
+        svg()
+            .data(include_bytes!("brush/icon.svg"))
+            .size(px(16.))
+            .text_color(rgb(button_foreground(active))),
+    )
+}
+
+fn icon_button_style(
     id: impl Into<SharedString>,
-    glyph: &'static str,
     name: &'static str,
     active: bool,
 ) -> Stateful<Div> {
     let id = id.into();
-    button(id.clone(), glyph, active)
+    button_style(id.clone(), active)
         .role(Role::Button)
         .accessibility_id(id)
         .aria_label(name)
         .tooltip(tip(name))
-        .font_family("Segoe MDL2 Assets")
-        .text_size(px(16.))
         .w(px(34.))
         .px(px(0.))
 }
@@ -100,11 +109,15 @@ pub(super) fn tip(
     let text = text.into();
     move |_, cx| cx.new(|_| Tip(text.clone())).into()
 }
+fn button_foreground(active: bool) -> u32 {
+    if active { 0x0b1c30 } else { TEXT }
+}
+
 fn button_style(id: impl Into<ElementId>, active: bool) -> Stateful<Div> {
     button_colors(
         id,
         if active { ACCENT } else { 0x293240 },
-        if active { 0x0b1c30 } else { TEXT },
+        button_foreground(active),
         if active { 0x86c1ff } else { 0x3b475a },
     )
 }
