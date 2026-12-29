@@ -24,7 +24,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dist", type=Path, default=Path("dist"))
     ap.add_argument("--model", type=Path, required=True)
-    ap.add_argument("--cuda", default=r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0\bin\x64")
+    ap.add_argument("--cuda", help="CUDA 13 runtime directory (defaults to the selected toolkit)")
     ap.add_argument("--tokens", type=int, default=320)
     ap.add_argument("--greedy", action="store_true", help="compare cache on/off without sampler randomness")
     ap.add_argument("--vision", action="store_true")
@@ -36,6 +36,10 @@ def main():
     dist = opts.dist.resolve()
     prompts = (root/"src/enhance.rs").read_text(encoding="utf-8")
     system = re.search(r'pub const ENHANCE_SYSTEM_PROMPT: &str = r#"(.*?)"#;', prompts, re.S)[1]
+    if not opts.cuda:
+        script = Path(__file__).resolve().parents[1] / "cuda-toolkit.ps1"
+        toolkit = subprocess.check_output(["powershell.exe", "-NoProfile", "-File", str(script), "-PrintRoot"], text=True)
+        opts.cuda = str(Path(toolkit.strip()) / "bin/x64")
     env = {**os.environ, "PATH": opts.cuda + os.pathsep + os.environ["PATH"], "IMAGEWORKER_LANG":"en"}
     base = dict(llm_path=str(opts.model.resolve()), tokenizer=str(dist/"tokenizer_qwen3.5.json"),
                 vram=0, prompt="A lighthouse at blue hour on the coast.", system=system, max_tokens=opts.tokens,

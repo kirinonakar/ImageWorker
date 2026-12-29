@@ -1,8 +1,8 @@
 # Optional developer regression. Requires a built native/sd checkout, matching CUDA
-# 12.8+ toolkit, MSVC x64 and an idle RTX 50-series GPU. No models or downloads.
+# 13.x toolkit, MSVC x64 and an idle RTX 50-series GPU. No models or downloads.
 [CmdletBinding()]
 param(
-    [string] $Cuda = 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0',
+    [string] $Cuda = (& "$PSScriptRoot/../cuda-toolkit.ps1").Root,
     [string] $VcVars = 'C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat',
     [string] $Toolset = '14.44',
     [string] $Arch = 'sm_120a'
@@ -28,7 +28,7 @@ try {
         '@echo off'
         ('call "{0}" -vcvars_ver={1} >nul || exit /b 1' -f $vc,$Toolset)
         'set "CL=%CL% /utf-8 /wd4068"'
-        ('set "PATH={0}\bin;%PATH%"' -f $Cuda)
+        ('set "PATH={0}\bin;{0}\bin\x64;%PATH%"' -f $Cuda)
         ('"{0}" -std=c++17 -arch={1} -O3 --use_fast_math --diag-suppress=177,221 -DNDEBUG -I"%~1" -I"{2}" "{3}" -o "%~2.exe"' -f $nvcc,$Arch,$include,$cu)
     ) | Set-Content -LiteralPath compile.cmd -Encoding ascii
     foreach ($variant in 'original','patched') {

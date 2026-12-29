@@ -63,21 +63,23 @@ foreach ($name in 'stable-diffusion.patch','kandinsky.patch','hires-cfg.patch','
         $patched=$true
     }
 }
-$stamp='native/cuda/imageworker-revision.txt'
-if ($RebuildNative -or $patched -or !(Test-Path native/cuda/bin/stable-diffusion.dll) -or
+$toolkit = & .\cuda-toolkit.ps1
+$nativeBuild = "native/cuda-$($toolkit.Version)"
+$stamp="$nativeBuild/imageworker-revision.txt"
+if ($RebuildNative -or $patched -or !(Test-Path "$nativeBuild/bin/stable-diffusion.dll") -or
     !(Test-Path $stamp) -or (Get-Content $stamp -Raw).Trim() -ne $commit) {
     if (Test-Path $stamp) { Remove-Item -LiteralPath $stamp }
     git -C $sd submodule update --init --depth 1 ggml thirdparty/cutlass
     if ($LASTEXITCODE) { throw "Failed to fetch ggml / CUTLASS" }
     # Ninja may miss header dependencies in localized MSVC /showIncludes output.
-    $pch='native/cuda/CMakeFiles/stable-diffusion.dir/cmake_pch.hxx'
+    $pch="$nativeBuild/CMakeFiles/stable-diffusion.dir/cmake_pch.hxx"
     if (Test-Path $pch) { (Get-Item $pch).LastWriteTime=Get-Date }
-    & .\build-native.cmd
+    & .\build-native.cmd $toolkit.Root $toolkit.Version
     if ($LASTEXITCODE) { throw "CUDA build failed" }
     Set-Content -LiteralPath $stamp -Value $commit -Encoding ascii
 }
 New-Item -ItemType Directory -Force target/release | Out-Null
-Copy-Item native/cuda/bin/stable-diffusion.dll target/release/
+Copy-Item "$nativeBuild/bin/stable-diffusion.dll" target/release/
 & .\vsr\build.ps1 -RebuildNative:$RebuildNative
 $withSr = & .\sr\build.ps1
 $tok='target/release/tokenizer_qwen3.5.json'

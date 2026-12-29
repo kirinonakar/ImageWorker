@@ -2,7 +2,7 @@
 //! subpixel-dependent final convolution, and the nearest RGB residual.
 use anyhow::Result;
 use serde_json::{Map, Value, json};
-use std::{fs, io::Write, path::Path, process::{Command, Stdio}};
+use std::{fs, io::Write, path::Path, process::Stdio};
 
 fn tiny_srvgg(path: &Path) -> Result<()> {
     let mut header = Map::new();
@@ -47,12 +47,10 @@ fn srvgg_pixel_shuffle_prelu_and_residual_match_oracle() -> Result<()> {
     let raw = dir.path().join("input.rgb");
     let data: Vec<u8> = (0..w*h*3*2).map(|i| ((i*37 + 19) % 256) as u8).collect();
     fs::write(&raw, &data)?;
-    let mut paths = vec![std::path::PathBuf::from(imageworker::session::DEFAULT_CUDA)];
-    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
-    let env = std::env::join_paths(paths)?;
+    let cuda = imageworker::Config::read()?.cuda;
     for legacy in ["0", "1"] {
-        let out = Command::new("target/release/iw.exe").arg("esrgan-worker").arg(&weights)
-            .args(["0", "31", "17"]).env("PATH", &env).env("IW_ESRGAN_LEGACY", legacy)
+        let out = imageworker::cuda::command(Path::new("target/release/iw.exe"), &cuda)?.arg("esrgan-worker").arg(&weights)
+            .args(["0", "31", "17"]).env("IW_ESRGAN_LEGACY", legacy)
             .stdin(Stdio::from(fs::File::open(&raw)?)).output()?;
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         assert_eq!(out.stdout.len(), w * h * 3 * 16 * 2);

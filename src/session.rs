@@ -446,7 +446,7 @@ fn workers_share_selected_cuda_first() -> Result<()> {
         assert_eq!(path(&generation), path(&command));
         assert_eq!(path(&video), path(&command));
         let paths = path(&command);
-        let expected = if cuda.as_os_str().is_empty() { PathBuf::from(DEFAULT_CUDA) } else { cuda };
+        let expected = crate::cuda::runtime_dir(&cuda);
         assert_eq!(std::env::split_paths(&paths).next(), Some(expected));
     }
     Ok(())

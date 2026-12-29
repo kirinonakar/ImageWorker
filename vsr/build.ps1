@@ -14,7 +14,9 @@ try {
     if ((git -C $vsr rev-parse HEAD) -ne $vsrCommit) { throw "Expected VSR revision $vsrCommit" }
     $patch=Join-Path $PSScriptRoot '../patch/vsr.patch'
     $worker='target/release/iw-vsr.exe'
-    $compileVsr=$RebuildNative -or !(Test-Path $worker)
+    $toolkit = & .\cuda-toolkit.ps1
+    $stamp='target/release/iw-vsr.cuda-version'
+    $compileVsr=$RebuildNative -or !(Test-Path $worker) -or !(Test-Path $stamp) -or (Get-Content $stamp -Raw).Trim() -ne $toolkit.Version
     # An unpatched checkout is expected on the first build.
     $ErrorActionPreference='Continue'
     git -C $vsr apply --reverse --check $patch 2>$null
@@ -25,7 +27,8 @@ try {
         $compileVsr=$true
     }
     if ($compileVsr -or (Get-Item vsr/*.cu,vsr/*.inc,vsr/build.cmd,$patch | Where-Object LastWriteTimeUtc -gt (Get-Item $worker).LastWriteTimeUtc)) {
-        & .\vsr\build.cmd
+        & .\vsr\build.cmd $toolkit.Root
         if ($LASTEXITCODE) { throw "Kandinsky VSR CUDA build failed" }
+        Set-Content $stamp $toolkit.Version -Encoding ascii
     }
 } finally { Pop-Location }
