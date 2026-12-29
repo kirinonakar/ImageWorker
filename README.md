@@ -128,6 +128,7 @@ Run from the distribution folder in PowerShell. `--root` temporarily overrides t
 
 ```powershell
 .\iw.exe models
+.\iw.exe model-details z_image_turbo
 .\iw.exe loras
 .\iw.exe upscalers
 .\iw.exe defaults z_image_turbo

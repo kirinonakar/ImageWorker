@@ -33,7 +33,12 @@ struct Cli {
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)] // Parsed once per process.
 enum Cmd {
+    /// List model IDs, input modes, output type and missing files
     Models,
+    /// Show one model's capabilities, defaults and current settings
+    ModelDetails {
+        model: String,
+    },
     Loras,
     Defaults {
         model: String,
@@ -188,10 +193,8 @@ fn main() -> Result<()> {
         Cmd::VideoUpscalers => {
             println!("{}", json!(video::video_upscalers(&cat?)));
         }
-        Cmd::Models => {
-            let cat = cat?;
-            println!("{}", serde_json::to_string_pretty(&cat.models)?)
-        }
+        Cmd::Models => println!("{}", model_list(&cat?)),
+        Cmd::ModelDetails { model } => println!("{}", model_details(&cat?, &cfg, &model)?),
         Cmd::Upscalers => {
             let cat = cat?;
             println!("{}", json!(cat.upscalers.keys().collect::<Vec<_>>()))
@@ -947,6 +950,18 @@ fn reply_text(id: &Value, result: Result<Value>) -> Value {
     };
     json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":text}],"isError":failed}})
 }
+fn model_list(cat: &Catalog) -> Value {
+    Value::Array(cat.models.iter().map(model_summary).collect())
+}
+
+fn model_details(cat: &Catalog, cfg: &Config, id: &str) -> Result<Value> {
+    let model = cat.find(id)?;
+    let mut details = model_summary(model);
+    details["defaults"] = json!(model.defaults());
+    details["settings"] = json!(cfg.settings(model));
+    Ok(details)
+}
+
 fn model_summary(m: &Model) -> Value {
     let inputs: &[&str] = if m.family == Family::Wan22 {
         if m.auto_aspect() {
@@ -980,7 +995,7 @@ fn tools() -> Value {
     let output = json!({"type":"string","description":"New file. Extension sets or must match format (.jpg = jpeg)."});
     let output_dir = json!({"type":"string","description":"Auto-name here or in default folder. Excludes output."});
     let background =
-        json!({"type":"boolean","description":"True: poll job_status with returned job_id."});
+        json!({"type":"boolean","description":"Return job_id for job_status."});
     let vram = json!({"type":"number","minimum":-32,"maximum":128,"description":"GiB, 0 = auto."});
     let scale = json!({"type":"number","minimum":0,"maximum":8,"description":"0 = native. Kandinsky ImageSR: 0 (2x), 1, 2, 4."});
     let props = json!({
@@ -994,7 +1009,7 @@ fn tools() -> Value {
         "fps":{"type":"integer","minimum":1,"maximum":60},
         "sampler":{"type":"string","minLength":1}, "scheduler":{"type":"string","minLength":1},
         "vram":vram, "tile":{"type":"boolean","description":"VAE tiling saves VRAM."},
-        "sage":{"type":"boolean","description":"Sage 2++ with Flash for short or unsupported attention layers."},
+        "sage":{"type":"boolean","description":"Sage 2++ with Flash fallback."},
         "batched_cfg":{"type":"boolean","description":"Uses more VRAM."},
         "hires_fix":{"type":"boolean","description":"SDXL/SD 1.5 only: second pass at 1.5x."},
         "loras":{"type":"array","description":"Names from loras. high: Wan 2.2 high-noise only.",
@@ -1005,40 +1020,37 @@ fn tools() -> Value {
         "upscale_scale":scale
     });
     let generate_description = concat!(
-        "Generate with an ID from models. Video defaults to background:true (returns job_id, poll job_status). Images default to synchronous (path and seed). Explicit background overrides either default. ",
-        r#"Example: {"model":"<id>","prompt":"A lighthouse at dawn","settings":{"width":1024,"height":1024}}. "#,
-        "Image edits require input. Add mask or region for local edits (mandatory for inpaint). ",
-        "Pika/MiniMax-H3 REF2VA uses references, not first/last frames (9 images total max). ",
-        r#"Example: {"model":"pika_h3_flex_ref2va","prompt":"<Picture 1> walks through <Picture 2>","input":"D:/images/person.png","refs":["D:/images/scene.png"]}."#
+        "Generate with an ID from models. Images return path and seed. Videos default to background. ",
+        "Edits require input. For local edits use mask or region (required for inpaint)."
     );
     let video_schema = json!({
         "type":"object","required":["input"],"additionalProperties":false,"properties":{
-            "input":{"type":"string","minLength":1,"description":"Local video path or a prior video job_id (e.g. job1) in this session. Job inputs default to background:true and run only after success."},
-            "output":{"type":"string","description":"New .mp4 file; existing files are never overwritten."},
+            "input":{"type":"string","minLength":1,"description":"Local video path or session video job_id. Jobs chain on success and default to background."},
+            "output":{"type":"string","description":"New .mp4 file."},
             "output_dir":output_dir,"background":background
         }
     });
     let mut video_upscale_schema = video_schema.clone();
-    video_upscale_schema["properties"]["model"] = json!({"type":"string","description":"ID from video_upscalers. Omit for kandinsky-vsr (temporal 2x); ESRGAN/SRVGG/MoSR/DAT/HAT upscales each frame with its image model."});
-    video_upscale_schema["properties"]["scale"] = json!({"type":"number","minimum":0,"maximum":8,"description":"ESRGAN/SRVGG/MoSR/DAT/HAT total scale; 0 or omitted uses native scale. Kandinsky VSR accepts only 2x (or omitted/0)."});
+    video_upscale_schema["properties"]["model"] = json!({"type":"string","description":"ID from video_upscalers. Default: kandinsky-vsr (temporal 2x)."});
+    video_upscale_schema["properties"]["scale"] = json!({"type":"number","minimum":0,"maximum":8,"description":"0 or omitted uses native scale. VSR supports only 2x."});
     json!({"tools":[
-        {"name":"video_upscale","description":"Upscale an existing video with Kandinsky VSR (default 2x) or an ESRGAN/SRVGG/MoSR/DAT/HAT model from video_upscalers. Same frame count and average fps; H.264 MP4 with optional AAC audio. Requires FFmpeg and ffprobe and the chosen local model. Use background:true and job_status for long clips. Returns path, width, height and frame_rate.","inputSchema":video_upscale_schema},
-        {"name":"video_upscalers","description":"List video upscaler IDs: kandinsky-vsr and installed ESRGAN/SRVGG/MoSR/DAT/HAT models.","inputSchema":empty},
-        {"name":"video_interpolate","description":"Interpolate an existing video with local FILM: 2x frame count and average fps, unchanged dimensions. Requires film_net_fp32.pt in the model folder, FFmpeg and ffprobe. H.264 MP4 with optional AAC audio. Use background:true and job_status for long clips. Returns path, width, height and frame_rate.","inputSchema":video_schema},
-        {"name":"models","description":"List model IDs, families, output type and input modes. edit matches the studio edit badge (reference-image or inpaint models). Choose missing: []. Use model_details for settings.","inputSchema":empty},
-        {"name":"model_details","description":"Get one model's capabilities, defaults and saved settings.","inputSchema":{
+        {"name":"video_upscale","description":"Enlarge video at the original frame rate. Returns MP4 with audio if present.","inputSchema":video_upscale_schema},
+        {"name":"video_upscalers","description":"List video upscaler IDs.","inputSchema":empty},
+        {"name":"video_interpolate","description":"Double video frame rate with FILM. Returns MP4 with audio if present.","inputSchema":video_schema},
+        {"name":"models","description":"Choose an ID with missing: [] and matching output and inputs. Use model_details for settings.","inputSchema":empty},
+        {"name":"model_details","description":"Get defaults and current settings for one model.","inputSchema":{
             "type":"object","required":["model"],"additionalProperties":false,"properties":{"model":{"type":"string","minLength":1,"description":"ID from models."}}
         }},
         {"name":"loras","description":"List names for settings.loras.","inputSchema":empty},
         {"name":"upscalers","description":"List IDs for upscale or settings.upscale.","inputSchema":empty},
         {"name":"release_memory","description":"Unload this session's GPU worker.","inputSchema":empty},
-        {"name":"job_status","description":"Wait up to wait_seconds (default 0) for done (result.path), error or cancelled. Returns current status on timeout. queue_position starts at 1 for waiting jobs. queue_length excludes the running job. queue_limit is the waiting capacity.","inputSchema":{
+        {"name":"job_status","description":"Poll or wait for done (result.path), error or cancelled. Timeout returns current status.","inputSchema":{
             "type":"object","required":["job_id"],"additionalProperties":false,"properties":{"job_id":{"type":"string"},"wait_seconds":{"type":"integer","minimum":0,"maximum":MAX_WAIT_SECONDS,"default":0}}
         }},
         {"name":"job_cancel","description":"Cancel a queued or running job.","inputSchema":{
             "type":"object","required":["job_id"],"additionalProperties":false,"properties":{"job_id":{"type":"string"}}
         }},
-        {"name":"upscale","description":"Enlarge a local image with an ID from upscalers. Default: native scale. Returns path and size.","inputSchema":{
+        {"name":"upscale","description":"Enlarge an image with an ID from upscalers. Returns path and size.","inputSchema":{
             "type":"object","required":["input","model"],"additionalProperties":false,"properties":{
                 "input":{"type":"string","description":"Absolute local image path."},"model":{"type":"string"},"scale":scale,
                 "output":output,"output_dir":output_dir,"format":{"type":"string","enum":["png","jpeg","webp"]},
@@ -1049,13 +1061,13 @@ fn tools() -> Value {
             "type":"object","required":["model","prompt"],"additionalProperties":false,"properties":{
                 "model":{"type":"string"},"prompt":{"type":"string","minLength":1},
                 "negative":{"type":"string","description":"Blank uses default negative prompt."},
-                "input":{"type":"string","description":"Local path (prefer absolute, not a URL or base64). Image as edit source, first reference (<Picture 1>) or first frame. Supply a video alone for REF2VA (<Video 1> sampled across the full clip, first embedded soundtrack as <Audio 1> when available), FL2VA/LTX (first and last frames), or Wan I2V (first frame). Input required for Wan I2V, omit for Wan T2V."},
-                "refs":{"type":"array","items":{"type":"string"},"description":"Local paths in order. Requires input. REF2VA: up to 8 additional references, refs[0] is <Picture 2>. FL2VA or LTX 2.5: at most one last-frame image. Other reference-image models: Ideogram46, QwenImage21, Flux3Klein, MiniMaxH3Image."},
+                "input":{"type":"string","description":"Local image for edits, first reference (<Picture 1>) or first frame. A video alone supplies REF2VA <Video 1> and optional <Audio 1>, FL2VA/LTX endpoints or Wan I2V first frame. Required for Wan I2V, omit for T2V."},
+                "refs":{"type":"array","items":{"type":"string"},"description":"Extra image paths after input. REF2VA takes up to 8 starting at <Picture 2>. FL2VA/LTX take one last frame."},
                 "mask":{"type":"string","description":"Local mask path. White edits, black preserves, gray blends."},
                 "region":{"type":"array","items":{"type":"integer","minimum":0},"minItems":4,"maxItems":4,
                     "description":"[x,y,w,h] within output pixels, w,h > 0."},
                 "output":output,"output_dir":output_dir,"background":background,
-                "settings":{"type":"object","description":"Overrides saved preset or model defaults. Set both dimensions for exact size.","properties":props,"additionalProperties":false}
+                "settings":{"type":"object","description":"Preset overrides. Set both dimensions for exact size.","properties":props,"additionalProperties":false}
             }
         }}
     ]})
@@ -1096,17 +1108,12 @@ fn rpc(
             let result = (|| -> Result<Option<Value>> {
                 let args = &req["params"]["arguments"];
                 match req["params"]["name"].as_str().unwrap_or("") {
-                    "models" => Ok(Some(Value::Array(
-                        catalog(cat)?.models.iter().map(model_summary).collect(),
-                    ))),
-                    "model_details" => {
-                        let model = catalog(cat)?
-                            .find(args["model"].as_str().context("model is required")?)?;
-                        let mut details = model_summary(model);
-                        details["defaults"] = json!(model.defaults());
-                        details["settings"] = json!(cfg.settings(model));
-                        Ok(Some(details))
-                    }
+                    "models" => Ok(Some(model_list(catalog(cat)?))),
+                    "model_details" => Ok(Some(model_details(
+                        catalog(cat)?,
+                        cfg,
+                        args["model"].as_str().context("model is required")?,
+                    )?)),
                     "loras" => {
                         let cat = catalog(cat)?;
                         Ok(Some(json!(cat.loras.keys().collect::<Vec<_>>())))
@@ -1312,6 +1319,7 @@ mod queue_tests {
             Ok(serde_json::from_str(body.as_str().unwrap())?)
         };
         let list = call("models", json!({}))?;
+        assert!(list[0].get("files").is_none());
         assert_eq!(list[0]["inputs"], json!(["text"]));
         for (model, expected) in list.as_array().unwrap().iter().zip([false, false, true, true, false]) {
             assert_eq!(model["edit"], expected, "{}", model["id"]);
