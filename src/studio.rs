@@ -124,6 +124,8 @@ pub(super) struct Studio {
     animation_loop: bool,
     /// 재생 막대 위치를 재는 데 쓴다.
     seek_track: Rc<Cell<Bounds<Pixels>>>,
+    seek_drag: Option<playback::SeekDrag>,
+    saving_frame: bool,
     /// 동영상 히스토리 썸네일.
     thumbs: HashMap<PathBuf, Arc<RenderImage>>,
     /// AVIF 입력은 gpui가 직접 디코딩하지 못해 FFmpeg로 만든 미리보기를 쓴다.
@@ -373,6 +375,8 @@ impl Studio {
             loop_play: false,
             animation_loop: true,
             seek_track: Default::default(),
+            seek_drag: None,
+            saving_frame: false,
             thumbs: HashMap::new(),
             source_frame: None,
             icon: app_icon(),

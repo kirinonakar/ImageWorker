@@ -937,6 +937,7 @@ pub fn video_info(path: &Path) -> Result<VideoInfo> {
 pub struct VideoStream {
     child: Child,
     stdout: ChildStdout,
+    timestamps: Option<std::sync::mpsc::Receiver<f32>>,
     pub width: u32,
     pub height: u32,
 }
@@ -955,6 +956,21 @@ impl VideoStream {
         start: f32,
         track: Option<u64>,
     ) -> Result<Self> {
+        Self::open_impl(path, info, max_side, start, track, false)
+    }
+
+    pub fn open_timed(path: &Path, info: &VideoInfo, max_side: u32, start: f32) -> Result<Self> {
+        Self::open_impl(path, info, max_side, start, None, true)
+    }
+
+    fn open_impl(
+        path: &Path,
+        info: &VideoInfo,
+        max_side: u32,
+        start: f32,
+        track: Option<u64>,
+        timed: bool,
+    ) -> Result<Self> {
         let longest = info.width.max(info.height).max(1) as f32;
         let scale = (max_side as f32 / longest).min(1.);
         let width = ((info.width as f32 * scale).round() as u32).max(2) & !1;
@@ -970,12 +986,23 @@ impl VideoStream {
         }
         cmd.arg("-i").arg(path);
         if let Some(index) = track {
-            cmd.args(["-map", &format!("0:{index}"), "-fps_mode", "passthrough"]);
+            cmd.args(["-map", &format!("0:{index}")]);
+        } else {
+            cmd.args(["-map", "0:v:0"]);
+        }
+        let mut filter = format!("scale={width}:{height}");
+        if timed {
+            // Raw RGB has no timestamps. Read the PTS from the same decoder,
+            // including the offset to the first frame after an accurate seek.
+            filter.push_str(",showinfo=checksum=0");
+            cmd.args(["-nostats", "-loglevel", "info"]);
         }
         cmd.args([
             "-an",
             "-vf",
-            &format!("scale={width}:{height}"),
+            &filter,
+            "-fps_mode",
+            "passthrough",
             "-f",
             "rawvideo",
             "-pix_fmt",
@@ -984,7 +1011,7 @@ impl VideoStream {
         ]);
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(if timed { Stdio::piped() } else { Stdio::null() });
         let mut child = cmd.spawn().context(crate::tr!(
             "FFmpeg가 PATH에 필요합니다",
             "FFmpeg must be on PATH"
@@ -993,12 +1020,41 @@ impl VideoStream {
             .stdout
             .take()
             .context(crate::tr!("FFmpeg 출력이 없습니다", "No FFmpeg output"))?;
+        let timestamps = child.stderr.take().map(|stderr| {
+            use std::io::{BufRead, BufReader};
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                for line in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
+                    let line = String::from_utf8_lossy(&line);
+                    if line.contains("showinfo")
+                        && let Some((_, rest)) = line.split_once("pts_time:")
+                        && let Some(pts) = rest.split_whitespace().next()
+                    {
+                        // Keep draining stderr even if timing has fallen back to FPS.
+                        let _ = tx.send(pts.parse::<f32>().unwrap_or(f32::NAN));
+                    }
+                }
+            });
+            rx
+        });
         Ok(Self {
             child,
             stdout,
+            timestamps,
             width,
             height,
         })
+    }
+    /// Relative presentation time of the frame just read from a timed stream.
+    pub fn frame_time(&mut self) -> Option<f32> {
+        let rx = self.timestamps.as_ref()?;
+        match rx.recv_timeout(std::time::Duration::from_millis(250)) {
+            Ok(pts) => pts.is_finite().then_some(pts),
+            Err(_) => {
+                self.timestamps = None;
+                None
+            }
+        }
     }
     /// 다음 프레임을 `buf`에 채운다. 스트림이 끝나면 false.
     pub fn read_frame(&mut self, buf: &mut [u8]) -> Result<bool> {
@@ -1035,7 +1091,7 @@ pub fn video_audio(path: &Path) -> Option<tempfile::TempPath> {
         .creation_flags(0x08000000)
         .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i"])
         .arg(path)
-        .args(["-vn", "-c:a", "pcm_s16le", "-ar", "44100", "-ac", "2"])
+        .args(["-vn", "-af", "aresample=async=1:first_pts=0", "-c:a", "pcm_s16le", "-ar", "44100", "-ac", "2"])
         .arg(&*temp)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

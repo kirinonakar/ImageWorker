@@ -44,6 +44,8 @@ pub(super) enum Event {
     Upscaled(Result<Value>, PathBuf, bool),
     Resized(Result<Value>, ResizeJob),
     VideoExported(Result<PathBuf>),
+    FrameSaved(Result<PathBuf>),
+    SeekPreview(u64, f32, image::RgbaImage),
     /// 동영상 디코더 준비 결과. 세션 번호와, Ok면 프레임 수신자가 들어 있다.
     Video(u64, PathBuf, Result<VideoData>),
     Cleared,

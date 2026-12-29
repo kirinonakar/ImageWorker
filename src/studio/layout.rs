@@ -77,6 +77,10 @@ impl Studio {
                 }
             }))
             .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| {
+                if s.seek_drag.is_some() {
+                    s.drag_seek(e.position, e.pressed_button != Some(MouseButton::Left), cx);
+                    return;
+                }
                 if s.active_brush().is_some() && s.overlay_drag.is_none() {
                     let hover = s
                         .bounds
@@ -132,6 +136,10 @@ impl Studio {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|s, e: &MouseUpEvent, _, cx| {
+                    if s.seek_drag.is_some() {
+                        s.drag_seek(e.position, true, cx);
+                        return;
+                    }
                     if s.zoom_drag {
                         s.zoom_drag = false;
                         cx.notify()

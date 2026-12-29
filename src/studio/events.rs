@@ -40,7 +40,7 @@ impl Studio {
         }
         if !matches!(
             event,
-            Event::Diagnostics(..) | Event::VideoInfo(..) | Event::Poster(..) | Event::Source(..) | Event::Cleared | Event::Status(..) | Event::Enhanced(..)
+            Event::Diagnostics(..) | Event::SeekPreview(..) | Event::VideoInfo(..) | Event::Poster(..) | Event::Source(..) | Event::Cleared | Event::Status(..) | Event::Enhanced(..)
         ) {
             self.error = false;
         }
@@ -210,6 +210,23 @@ impl Studio {
                     }
                     _ if self.progress.is_some_and(|(p, ..)| p != phase) => self.progress = None,
                     _ => {}
+                }
+            }
+            Event::SeekPreview(seq, time, pixels) => {
+                if !self.seek_preview(seq, time, pixels) {
+                    return;
+                }
+            }
+            Event::FrameSaved(result) => {
+                self.saving_frame = false;
+                match result {
+                    Ok(path) => {
+                        if !self.busy {
+                            self.status = tr!("현재 프레임 저장 완료   ·   {}", "Frame saved   ·   {}", path.display());
+                        }
+                        self.remember(path, false);
+                    }
+                    Err(e) => self.fail(e),
                 }
             }
             Event::VideoExported(result) => {
