@@ -223,6 +223,14 @@ impl Studio {
         cx.notify()
     }
 
+    pub(super) fn open_picker(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        self.page = page;
+        self.picker_scroll = ListScroll::default();
+        self.search.update(cx, |field, cx| field.clear(cx));
+        self.search.read(cx).focus.clone().focus(window, cx);
+        cx.notify();
+    }
+
     pub(super) fn close_picker(&mut self, cx: &mut Context<Self>) {
         self.deleting_workflow = None;
         self.page = Page::Controls;
@@ -283,7 +291,7 @@ impl Studio {
                 .child(label(t("이름 검색", "Search by name")))
                 .child(self.search.clone());
             if workflows {
-                return col.child(self.workflow_list(&terms, cx));
+                return col.child(self.picker_scroll.wrap(self.workflow_list(&terms, cx)));
             }
             // Keep the search box pinned; only the list scrolls.
             let mut list = column()
@@ -403,6 +411,7 @@ impl Studio {
                     list = list.child(
                         div()
                             .id(("adapter", i))
+                            .flex_none()
                             .cursor_pointer()
                             .p(px(9.))
                             .rounded(px(6.))
@@ -424,7 +433,7 @@ impl Studio {
                     )
                 }
             }
-            return col.child(list);
+            return col.child(self.picker_scroll.wrap(list));
         }
         let mut col = col.overflow_y_scroll();
         let desc = model
@@ -467,10 +476,7 @@ impl Studio {
                             .child("▾"),
                     )
                     .on_click(cx.listener(|s, _, window, cx| {
-                        s.page = Page::Models;
-                        s.search.update(cx, |field, cx| field.clear(cx));
-                        s.search.read(cx).focus.clone().focus(window, cx);
-                        cx.notify()
+                        s.open_picker(Page::Models, window, cx)
                     })),
             )
             .child(self.size_controls(cx))
@@ -581,10 +587,8 @@ impl Studio {
             })
             .child(div().h(px(1.)).bg(rgb(BORDER)))
             .child(row().justify_between().child(label("LoRA")).child(
-                icon_button("lora", "\u{E710}", t("LoRA 추가", "Add LoRA")).on_click(cx.listener(|s, _, _, cx| {
-                    s.page = Page::Loras;
-                    s.search.update(cx, |field, cx| field.clear(cx));
-                    cx.notify()
+                icon_button("lora", "\u{E710}", t("LoRA 추가", "Add LoRA")).on_click(cx.listener(|s, _, window, cx| {
+                    s.open_picker(Page::Loras, window, cx)
                 })),
             ));
         for (i, l) in self.settings.loras.iter().enumerate() {

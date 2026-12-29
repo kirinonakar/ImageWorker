@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 mod editor;
+mod scrollbar;
 mod studio;
 mod window_shortcut;
 use gpui::{prelude::*, *};

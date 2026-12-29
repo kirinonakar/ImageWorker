@@ -91,7 +91,8 @@ impl Studio {
                     .h(px(30.))
                     .on_click(cx.listener(move |s, _, window, cx| {
                         s.prompt_list = Some(list);
-                        s.prompt_list_focus.focus(window, cx);
+                        s.overlay_scroll = ListScroll::default();
+                        s.window_focus.focus(window, cx);
                         cx.notify();
                     }))
             }),
@@ -189,7 +190,6 @@ impl Studio {
             }));
         div()
             .id("prompt-backdrop")
-            .track_focus(&self.prompt_list_focus)
             .absolute()
             .inset_0()
             .size_full()
@@ -261,7 +261,7 @@ impl Studio {
                                 }),
                             )),
                     )
-                    .child(content),
+                    .child(self.overlay_scroll.wrap(content)),
             )
     }
 }

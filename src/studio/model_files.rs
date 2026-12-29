@@ -2,6 +2,8 @@ use super::*;
 use video_install::{Package, Weight};
 
 pub(super) struct Editor {
+    list_scroll: ListScroll,
+    form_scroll: ListScroll,
     search: Field,
     selected: String,
     edits: BTreeMap<String, BTreeMap<String, String>>,
@@ -66,6 +68,8 @@ impl Studio {
         let search = field("", cx);
         cx.observe(&search, |_, _, cx| cx.notify()).detach();
         self.model_editor = Some(Editor {
+            list_scroll: ListScroll::default(),
+            form_scroll: ListScroll::default(),
             search,
             selected: id.cloned().unwrap_or_default(),
             package: id.is_none().then_some(Package::Vsr),
@@ -257,6 +261,7 @@ impl Studio {
                     })
                     .on_click(cx.listener(move |s, _, _, cx| {
                         let editor = s.model_editor.as_mut().unwrap();
+                        editor.form_scroll = ListScroll::default();
                         editor.package = package;
                         if package.is_none() {
                             editor.selected = name.clone();
@@ -274,17 +279,16 @@ impl Studio {
             .h_full()
             .child(label(t("모델 검색", "Search models")))
             .child(editor.search.clone())
-            .child(list);
+            .child(editor.list_scroll.wrap(list));
         if let Some(p) = editor.package {
+            let form = self.video_form(p, &editor.weights[p as usize], cx);
             return column()
                 .flex_1()
                 .min_h_0()
                 .child(label(self.cfg.root.display().to_string()))
-                .child(row().flex_1().min_h_0().child(list).child(self.video_form(
-                    p,
-                    &editor.weights[p as usize],
-                    cx,
-                )));
+                .child(row().flex_1().min_h_0().child(list).child(
+                    editor.form_scroll.wrap(form).h_full(),
+                ));
         }
         let id = &editor.selected;
         let mut form = column()
@@ -362,7 +366,9 @@ impl Studio {
                 "파일명을 눌러 모델 폴더에서 선택하세요. 자동을 누르면 기본 조합으로 돌아갑니다.",
                 "Click a filename to browse the model folder. Auto restores default matching.",
             )))
-            .child(row().flex_1().min_h_0().child(list).child(form))
+            .child(row().flex_1().min_h_0().child(list).child(
+                editor.form_scroll.wrap(form).h_full(),
+            ))
     }
 }
 
@@ -466,3 +472,7 @@ fn video_model_rows_switch_right_form() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(all(test, feature = "render-tests"))]
+#[path = "list_scroll_tests.rs"]
+mod list_scroll_tests;

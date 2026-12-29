@@ -46,6 +46,37 @@ fn prompt_buttons_and_saved_lists() -> Result<()> {
     let tools = buttons(&mut app, 26., 24.)?;
     let lists = buttons(&mut app, 34., 30.)?;
     assert_eq!((tools.len(), lists.len()), (3, 2));
+    // The second toolbar icon opens recent files.
+    let recent = app.update_window(handle.into(), |_, w, _| {
+        let scale = w.scale_factor();
+        let mut icons: Vec<_> = w.painted_quads().iter().filter_map(|q| {
+            let b = q.bounds;
+            let p = b.center();
+            (b.size.width.0 == 34. * scale && b.size.height.0 == 34. * scale
+                && p.x.0 > 322. * scale && (60.0..120.0).contains(&(p.y.0 / scale)))
+                .then(|| point(px(p.x.0 / scale), px(p.y.0 / scale)))
+        }).collect();
+        icons.sort_by_key(|p| p.x);
+        icons.dedup();
+        icons[1]
+    })?;
+    for button in [lists[0], lists[1], recent] {
+        handle.update(&mut app, |s, w, cx| s.open_picker(Page::Models, w, cx))?;
+        app.run_until_parked();
+        click(&mut app, handle, button)?;
+        assert!(handle.update(&mut app, |s, _, _| s.prompt_list.is_some() || s.recent_open)?);
+        click(&mut app, handle, point(px(100.), px(400.)))?;
+        handle.update(&mut app, |s, _, _| {
+            assert!(s.prompt_list.is_none() && !s.recent_open);
+            assert!(s.page == Page::Models);
+        })?;
+        app.update_window(handle.into(), |_, w, cx| {
+            w.draw(cx).clear(cx);
+            w.dispatch_keystroke(Keystroke::parse("escape").unwrap(), cx);
+        })?;
+        assert!(handle.update(&mut app, |s, _, _| s.page == Page::Controls)?,
+            "Esc after dismissing the overlay opened at {button:?}");
+    }
     click(&mut app, handle, tools[0])?;
     handle.update(&mut app, |_, _, cx| {
         assert_eq!(

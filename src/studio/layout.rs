@@ -39,6 +39,8 @@ fn apply_dark_titlebar() -> bool {
 impl Studio {
     fn window_content(&self, cx: &mut Context<Self>) -> Div {
         column()
+            // Keep shortcut focus mounted when a temporary list is dismissed.
+            .track_focus(&self.window_focus)
             .gap_0()
             .size_full()
             .relative()
@@ -68,7 +70,11 @@ impl Studio {
                     return;
                 }
                 if event.keystroke.key == "escape"
-                    && matches!(s.page, Page::Models | Page::Workflows)
+                    && matches!(
+                        s.page,
+                        Page::Models | Page::Workflows | Page::Loras
+                            | Page::Upscalers | Page::VideoUpscalers
+                    )
                     && !s.settings_open
                     && !s.about_open
                 {

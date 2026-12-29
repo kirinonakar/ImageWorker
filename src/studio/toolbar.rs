@@ -26,7 +26,8 @@ impl Studio {
                 icon_button("recent-files", "\u{E81C}", t("최근에 연 파일", "Recent files"))
                     .on_click(cx.listener(|s, _, window, cx| {
                         s.recent_open = true;
-                        s.prompt_list_focus.focus(window, cx);
+                        s.overlay_scroll = ListScroll::default();
+                        s.window_focus.focus(window, cx);
                         cx.notify();
                     })),
             )
@@ -141,10 +142,8 @@ impl Studio {
                 .child(
                     fit_button("video-upscale-model", name, false, 110.)
                         .tooltip(tip(model_hint))
-                        .on_click(cx.listener(|s, _, _, cx| {
-                            s.page = Page::VideoUpscalers;
-                            s.search.update(cx, |f, cx| f.clear(cx));
-                            cx.notify()
+                        .on_click(cx.listener(|s, _, window, cx| {
+                            s.open_picker(Page::VideoUpscalers, window, cx)
                         })),
                 )
                 .when(!vsr, |r| {
@@ -198,10 +197,8 @@ impl Studio {
                 r.child(
                     fit_button("upscale-model", model, false, 100.)
                         .tooltip(tip(full))
-                        .on_click(cx.listener(|s, _, _, cx| {
-                            s.page = Page::Upscalers;
-                            s.search.update(cx, |field, cx| field.clear(cx));
-                            cx.notify()
+                        .on_click(cx.listener(|s, _, window, cx| {
+                            s.open_picker(Page::Upscalers, window, cx)
                         })),
                 )
                 .when_some(scale_field, |r, f| {

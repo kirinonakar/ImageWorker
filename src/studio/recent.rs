@@ -69,7 +69,6 @@ impl Studio {
             }));
         div()
             .id("recent-backdrop")
-            .track_focus(&self.prompt_list_focus)
             .absolute()
             .inset_0()
             .size_full()
@@ -115,7 +114,7 @@ impl Studio {
                                 }),
                             )),
                     )
-                    .child(content),
+                    .child(self.overlay_scroll.wrap(content)),
             )
     }
 }

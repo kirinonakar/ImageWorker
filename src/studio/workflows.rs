@@ -157,6 +157,7 @@ impl Studio {
                     .flex_1()
                     .on_click(cx.listener(move |s, _, _, cx| {
                         s.page = page;
+                        s.picker_scroll = ListScroll::default();
                         s.deleting_workflow = None;
                         s.search.update(cx, |f, cx| f.clear(cx));
                         cx.notify()

@@ -347,18 +347,21 @@ fn layout() -> Result<()> {
         ] { w.dispatch_event(e, cx); }
     })?;
     assert!(handle.update(&mut test, |s, _, _| s.page == Page::Controls)?);
-    for page in [Page::Models, Page::Workflows] {
-        handle.update(&mut test, |s, w, cx| {
-            s.page = page;
-            s.search.read(cx).focus.clone().focus(w, cx);
-            cx.notify();
-        })?;
-        test.run_until_parked();
-        test.update_window(handle.into(), |_, w, cx| {
-            w.draw(cx).clear(cx);
-            w.dispatch_keystroke(Keystroke::parse("escape").unwrap(), cx);
-        })?;
-        assert!(handle.update(&mut test, |s, _, _| s.page == Page::Controls)?);
+    for page in [Page::Models, Page::Workflows, Page::Loras, Page::Upscalers, Page::VideoUpscalers] {
+        for query in ["", "test"] {
+            handle.update(&mut test, |s, w, cx| {
+                s.open_picker(page, w, cx);
+                if !query.is_empty() {
+                    s.search.update(cx, |field, cx| field.set_text(query, cx));
+                }
+            })?;
+            test.run_until_parked();
+            test.update_window(handle.into(), |_, w, cx| {
+                w.draw(cx).clear(cx);
+                w.dispatch_keystroke(Keystroke::parse("escape").unwrap(), cx);
+            })?;
+            assert!(handle.update(&mut test, |s, _, _| s.page == Page::Controls)?);
+        }
     }
     let temp = tempfile::tempdir()?;
     let file = temp.path().join("preview.png");

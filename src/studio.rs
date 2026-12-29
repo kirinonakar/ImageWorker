@@ -11,6 +11,7 @@ mod header;
 mod inputs;
 mod jobs;
 mod layout;
+mod list_scroll;
 mod model_files;
 mod video_install;
 mod playback;
@@ -37,6 +38,7 @@ use gpui::{Context, prelude::*, *};
 use imageworker::{tr, *};
 use inputs::Pick;
 use jobs::{Enhancing, Queued};
+use list_scroll::ListScroll;
 use playback::Player;
 use serde_json::json;
 use settings::{SAMPLERS, SCHEDULERS, display_name};
@@ -84,7 +86,9 @@ pub(super) struct Studio {
     pending_save: persistence::PendingSave,
     recent_open: bool,
     prompt_list: Option<prompts::List>,
-    prompt_list_focus: FocusHandle,
+    window_focus: FocusHandle,
+    overlay_scroll: ListScroll,
+    picker_scroll: ListScroll,
     scan_seq: u64,
     source_seq: u64,
     avif_size: Option<(u32, u32)>,
@@ -336,7 +340,9 @@ impl Studio {
             pending_save: Default::default(),
             recent_open: false,
             prompt_list: None,
-            prompt_list_focus: cx.focus_handle(),
+            window_focus: cx.focus_handle(),
+            overlay_scroll: ListScroll::default(),
+            picker_scroll: ListScroll::default(),
             scan_seq: 0,
             source_seq: 0,
             avif_size: None,
