@@ -49,6 +49,13 @@ impl Queued {
 }
 
 impl Studio {
+    fn generation_input(&mut self) -> Result<Option<PathBuf>> {
+        if self.is_video() && self.source_video.is_some() {
+            return Ok(self.source_video.clone());
+        }
+        self.effective_input()
+    }
+
     pub(super) fn run(&mut self, cx: &mut Context<Self>) -> Result<()> {
         ensure!(!self.busy, t("이미 생성 중입니다", "Already generating"));
         if self.enhance && !self.prompt.read(cx).text().trim().is_empty() {
@@ -65,7 +72,7 @@ impl Studio {
             t("프롬프트를 입력하세요", "Enter a prompt")
         );
         let s = self.read(cx)?;
-        let input = self.effective_input()?;
+        let input = self.generation_input()?;
         let model = self
             .cat
             .models
@@ -112,7 +119,7 @@ impl Studio {
         let mut s = self.read(cx)?;
         // 업스케일은 편집 모드 툴바에서 독립 실행한다.
         s.upscale.clear();
-        let input = self.effective_input()?;
+        let input = self.generation_input()?;
         let model = self
             .cat
             .models

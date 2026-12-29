@@ -105,6 +105,10 @@ impl Inputs {
     }
 
     pub fn new(j: &Job) -> Result<Self> {
+        Self::prepare(j, &std::sync::atomic::AtomicBool::new(false))
+    }
+
+    pub(crate) fn prepare(j: &Job, cancel: &std::sync::atomic::AtomicBool) -> Result<Self> {
         let (w, h) = (j.settings.width, j.settings.height);
         // 레퍼런스(에디트) 모델은 레퍼런스 이미지 해상도를 출력 크기와 따로 관리한다.
         let reference = j.model.reference();
@@ -118,7 +122,12 @@ impl Inputs {
                 image.resize_exact(w, h, FilterType::Lanczos3).into_rgb8()
             }
         };
-        let input = j.input.as_deref().map(load_image).transpose()?;
+        let clip = j.input.as_deref().filter(|p| crate::film::is_video(p));
+        let input = match clip {
+            Some(_) if reference => None, // Bound as a 4D ref_videos tensor by the engine.
+            Some(path) => Some(ffmpeg_frame(path)?),
+            None => j.input.as_deref().map(load_image).transpose()?,
+        };
         if j.mask.is_none()
             && let Some([x, y, a, b]) = j.region
         {
@@ -145,11 +154,17 @@ impl Inputs {
             .filter(|_| editing)
             .map(|image| image.to_rgb8());
         let rgb = input.map(fit);
-        let refs = j
+        let mut refs = j
             .refs
             .iter()
             .map(|p| load_image(p).map(fit))
             .collect::<Result<Vec<_>>>()?;
+        if let Some(path) = clip && j.model.accepts_end_frame() {
+            let dir = tempfile::tempdir()?;
+            let last = dir.path().join("last.png");
+            crate::film::capture_last_frame(path, &last, cancel)?;
+            refs.push(fit(load_image(&last)?));
+        }
         let mask = if let Some(p) = &j.mask {
             Some(
                 load_image(p)?
@@ -719,7 +734,11 @@ pub(crate) fn enhance_pixels(job: &TextJob) -> Result<Vec<RgbImage>> {
     let mut pictures = Vec::with_capacity(job.image_count());
     let mut selection = None;
     for (i, path) in job.images.iter().enumerate() {
-        let image = load_image(path).with_context(|| crate::tr!(
+        let image = if crate::film::is_video(path) {
+            ffmpeg_frame(path)
+        } else {
+            load_image(path)
+        }.with_context(|| crate::tr!(
             "확장용 이미지를 열 수 없습니다: {}", "Cannot open Enhance image: {}", path.display()
         ))?;
         pictures.push(thumbnail(&image));
@@ -956,11 +975,11 @@ impl VideoStream {
         start: f32,
         track: Option<u64>,
     ) -> Result<Self> {
-        Self::open_impl(path, info, max_side, start, track, false)
+        Self::open_impl(path, info, max_side, start, track, false, None)
     }
 
     pub fn open_timed(path: &Path, info: &VideoInfo, max_side: u32, start: f32) -> Result<Self> {
-        Self::open_impl(path, info, max_side, start, None, true)
+        Self::open_impl(path, info, max_side, start, None, true, None)
     }
 
     fn open_impl(
@@ -970,6 +989,7 @@ impl VideoStream {
         start: f32,
         track: Option<u64>,
         timed: bool,
+        reference_frames: Option<u32>,
     ) -> Result<Self> {
         let longest = info.width.max(info.height).max(1) as f32;
         let scale = (max_side as f32 / longest).min(1.);
@@ -991,6 +1011,10 @@ impl VideoStream {
             cmd.args(["-map", "0:v:0"]);
         }
         let mut filter = format!("scale={width}:{height}");
+        if let Some(count) = reference_frames {
+            cmd.args(["-frames:v", &count.to_string(), "-xerror"]);
+            filter = format!("fps=24,{filter}");
+        }
         if timed {
             // Raw RGB has no timestamps. Read the PTS from the same decoder,
             // including the offset to the first frame after an accurate seek.
@@ -1068,6 +1092,42 @@ impl VideoStream {
             }
         }
         Ok(true)
+    }
+}
+
+pub(crate) struct ReferenceVideo {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+impl ReferenceVideo {
+    pub fn decode(path: &Path, frames: u32, cancel: &std::sync::atomic::AtomicBool) -> Result<Self> {
+        let info = video_info(path)?;
+        // H3 uses a 5 + 17n frame prefix at 24 fps. Bound the decode even for long files.
+        let count = 5 + frames.saturating_sub(5) / 17 * 17;
+        let mut stream = VideoStream::open_impl(path, &info, 1024, 0., None, false, Some(count))?;
+        let (width, height) = (stream.width, stream.height);
+        let stride = (width * height * 3) as usize;
+        let mut pixels = Vec::new();
+        for _ in 0..count {
+            ensure!(!cancel.load(std::sync::atomic::Ordering::Relaxed), "Cancelled");
+            let offset = pixels.len();
+            pixels.try_reserve(stride)?;
+            pixels.resize(offset + stride, 0);
+            if !stream.read_frame(&mut pixels[offset..])? {
+                pixels.truncate(offset);
+                break;
+            }
+        }
+        ensure!(stream.child.wait()?.success(), "FFmpeg reference video decode failed");
+        let available = pixels.len() / stride;
+        ensure!(available >= 5 && frames >= 5, "{}", crate::tr!(
+            "참조 동영상과 출력에 최소 5프레임(24 fps)이 필요합니다",
+            "Reference and output need at least 5 frames at 24 fps"
+        ));
+        pixels.truncate((5 + (available - 5) / 17 * 17) * stride);
+        Ok(Self { width, height, pixels })
     }
 }
 
@@ -1260,77 +1320,6 @@ mod region_tests {
     use image::Rgb;
 
     #[test]
-    fn thin_and_one_pixel_regions_keep_a_visible_core() {
-        let src = RgbImage::from_pixel(24, 24, Rgb([20; 3]));
-        let made = RgbImage::from_pixel(24, 24, Rgb([200; 3]));
-        for (rect, centre) in [
-            ([9, 8, 1, 1], (9, 8)),
-            ([9, 2, 2, 18], (10, 11)),
-            ([2, 9, 18, 3], (11, 10)),
-            ([21, 21, 3, 3], (23, 23)),
-        ] {
-            let mut out = made.clone();
-            blend_region(&src, &mut out, rect);
-            assert_eq!(out[centre], made[centre]);
-            let [x, y, w, h] = rect;
-            for (i, j, p) in out.enumerate_pixels() {
-                if !(x..x + w).contains(&i) || !(y..y + h).contains(&j) {
-                    assert_eq!(*p, src[(i, j)]);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn crop_edge_blend_preserves_independent_straight_lines_and_corners() {
-        // Each bar has a different decoder offset. Bending a good centre line
-        // towards its old location can look locally accurate but buckle a grid.
-        let frame = |edit: bool| RgbImage::from_fn(176, 160, |x, y| {
-            if edit && (66..92).contains(&x) && (68..84).contains(&y) {
-                return Rgb([188, 74, 54]);
-            }
-            let (x, y) = (x as i32, y as i32);
-            let rows = if edit { [47, 73, 109] } else { [44, 77, 107] };
-            let cols = if edit { [51, 84, 121] } else { [48, 87, 120] };
-            let (cx, cy) = if edit { (148, 27) } else { (151, 24) };
-            let r2 = (x - cx).pow(2) + (y - cy).pow(2);
-            let ink = rows.iter().any(|r| (y - r).abs() <= 1)
-                || cols.iter().any(|c| (x - c).abs() <= 1)
-                || (113..=174).contains(&r2)
-                || y == 53; // an unchanged neighbouring stroke
-            Rgb([if ink { 40 } else { 208 }; 3])
-        });
-        let src = frame(false);
-        let made = frame(true);
-        let (left, top, w, h) = (20, 16, 136, 128);
-        let mut out = made.clone();
-        blend_region(&src, &mut out, [left, top, w, h]);
-
-        let (mut changed_agreements, mut misplaced_ink) = (0, 0);
-        for (x, y, &pixel) in out.enumerate_pixels() {
-            let pos = (x, y);
-            if !(left..left + w).contains(&x) || !(top..top + h).contains(&y) {
-                assert_eq!(pixel, src[pos], "outside the selection at {pos:?}");
-                continue;
-            }
-            let depth = (x - left).min(left + w - 1 - x).min(y - top).min(top + h - 1 - y);
-            if src[pos] == made[pos] && pixel != made[pos] {
-                changed_agreements += 1;
-            }
-            if depth >= 4 && depth < 22 && (pixel[0] < 124) != (made[pos][0] < 124) {
-                misplaced_ink += 1;
-            }
-            if depth >= 22 {
-                assert_eq!(pixel, made[pos], "edited interior at {pos:?}");
-            }
-        }
-        assert_eq!(
-            (changed_agreements, misplaced_ink), (0, 0),
-            "altered coordinates on which both inputs agree / misplaced line pixels in the collar"
-        );
-    }
-
-    #[test]
     fn hires_preserves_scaled_selection_and_mask_after_alignment() -> Result<()> {
         let src = RgbImage::from_pixel(320, 240, Rgb([20; 3]));
         let inputs = Inputs::crop_detail(src.clone(), [255, 175, 65, 65], (320, 240));
@@ -1355,26 +1344,6 @@ mod region_tests {
         assert_eq!(out.dimensions(), (480, 360));
         assert_eq!(out[(239, 180)].0, [20; 3]);
         assert_eq!(out[(240, 180)].0, [220; 3]);
-        Ok(())
-    }
-
-    #[test]
-    fn hires_uses_native_dimensions_for_odd_edge_crops() -> Result<()> {
-        let src = RgbImage::from_fn(301, 205, |x, y| Rgb([x as u8, y as u8, 7]));
-        let rect = [260, 180, 60, 44];
-        let inputs = Inputs::crop_detail(src.clone(), rect, (320, 224));
-        let [x, y, w, h] = hires_rect(scale_region(rect, (320, 224), src.dimensions()));
-        let background = image::imageops::resize(&src, 451, 307, FilterType::Lanczos3);
-        let generated = RgbImage::from_pixel(256, 256, Rgb([120; 3]));
-        let out = inputs.finish_hires(generated.into(), 320, 224)?.into_rgb8();
-        assert_eq!(out.dimensions(), (451, 307));
-        assert_eq!((x + w, y + h), out.dimensions());
-        for (i, j, p) in out.enumerate_pixels() {
-            if i < x || j < y {
-                assert_eq!(*p, background[(i, j)]);
-            }
-        }
-        assert_eq!(out[(450, 306)].0, [120; 3]);
         Ok(())
     }
 

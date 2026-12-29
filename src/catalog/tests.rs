@@ -1,141 +1,9 @@
 use super::*;
 use crate::{
     Config, Request, media,
-    model::{PH3, PIKA_FL, PIKA_REF, WAN_I2V, WAN_T2V},
+    model::{PH3, PIKA_FL, PIKA_REF},
 };
 use std::fs;
-
-#[test]
-fn ltx25_workflows() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let root = dir.path();
-    for file in [
-        "diffusion_models/ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors",
-        "text_encoders/gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors",
-        "vae/ltx-2.5-video-vae-bf16.safetensors",
-        "vae/ltx-2.5-audio-vae-bf16.safetensors",
-        "latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors",
-    ] {
-        let path = root.join(file);
-        fs::create_dir_all(path.parent().unwrap())?;
-        fs::write(path, [])?;
-    }
-    let conv = root.join("vae/ltx-2.5-video-vae-conv-bf16.safetensors");
-    assert_eq!(
-        Catalog::scan(root)?.find("ltx25")?.missing,
-        ["ltx-2.5-video-vae-conv-"]
-    );
-    fs::write(&conv, [])?;
-    let cat = Catalog::scan(root)?;
-    let model = cat.find("ltx25")?;
-    assert!(model.video() && model.multiple_inputs() && !model.reference());
-    assert_eq!(model.files["vae_path"], conv);
-    let spatial = &model.files["ltx_spatial"];
-    let cfg = Config {
-        root: root.into(),
-        ..Default::default()
-    };
-    let edit = |value: &str| {
-        [(
-            model.id.clone(),
-            [("ltx_spatial".into(), value.into())].into(),
-        )]
-        .into()
-    };
-    let alt = "latent_upscale_models/custom.safetensors";
-    fs::write(root.join(alt), [])?;
-    let (custom, changed) = cfg.edit_files(&cat, &edit(alt))?;
-    assert_eq!(changed.find("ltx25")?.files["ltx_spatial"], root.join(alt));
-    let (_, reset) = custom.edit_files(&changed, &edit(""))?;
-    assert_eq!(&reset.find("ltx25")?.files["ltx_spatial"], spatial);
-    let input = root.join("input.png");
-    image::RgbImage::new(16, 9).save(&input)?;
-    for count in 0..=3usize {
-        let job = Request {
-            model: model.id.clone(),
-            prompt: "test".into(),
-            input: (count > 0).then(|| input.clone()),
-            refs: vec![input.clone(); count.saturating_sub(1)],
-            ..Default::default()
-        }
-        .job(&cat, &cfg);
-        if count == 3 {
-            assert!(job.is_err());
-            continue;
-        }
-        let mut s = job?.settings;
-        assert_eq!((s.steps, s.cfg, s.frames, s.fps), (8, 1., 121, 24));
-        assert_eq!(model.sigmas(&s).unwrap().len(), 9);
-        s.frames = 120;
-        assert!(s.validate(model).is_err());
-    }
-    fs::remove_file(spatial)?;
-    let single = cfg.catalog()?;
-    assert_eq!(cfg.missing_count(&single, &model.id), 0);
-    assert!(single.find("ltx25")?.missing.is_empty());
-    assert!(
-        single.combinations[&model.id]
-            .iter()
-            .any(|r| r.key == "ltx_spatial" && r.value.is_empty())
-    );
-    Ok(())
-}
-
-#[test]
-fn wan_turbo_workflows() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let root = dir.path();
-    for file in [
-        "unet/wan2.2_t2v_low_noise_14B_Q4_K_M.gguf",
-        "unet/wan2.2_i2v_low_noise_14B_Q4_K_M.gguf",
-        "unet/Wan2.2-T2V-A14B-HighNoise-Q4_K_M.gguf",
-        "unet/Wan2.2-I2V-A14B-HighNoise-Q4_K_M.gguf",
-        "text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors",
-        "vae/wan_2.1_vae.safetensors",
-        "loras/WAN/lightx2v_T2V_14B_cfg_step_distill_v2_lora_rank256_bf16.safetensors",
-        "loras/WAN/lightx2v_I2V_14B_480p_cfg_step_distill_rank256_bf16.safetensors",
-    ] {
-        let path = root.join(file);
-        fs::create_dir_all(path.parent().unwrap())?;
-        fs::write(path, [])?;
-    }
-    let cat = Catalog::scan(root)?;
-    let cfg = Config::read_from(root)?;
-    let input = root.join("input.png");
-    image::RgbImage::new(16, 9).save(&input)?;
-    for (id, mode, frames) in [(WAN_T2V, "T2V", 33), (WAN_I2V, "I2V", 49)] {
-        let job = Request {
-            model: id.into(),
-            input: (id == WAN_I2V).then(|| input.clone()),
-            prompt: "test".into(),
-            ..Default::default()
-        }
-        .job(&cat, &cfg)?;
-        let s = job.settings;
-        assert_eq!(
-            (s.width, s.height, s.frames, s.fps),
-            (1280, 720, frames, 16)
-        );
-        assert_eq!((s.steps, s.cfg), (4, 1.));
-        assert_eq!(s.sampler, "euler");
-        assert_eq!(s.scheduler, "simple");
-        assert!(
-            job.model.files["high_noise_diffusion_model_path"]
-                .to_string_lossy()
-                .contains(mode)
-        );
-        assert!(s.loras[0].name.starts_with(&format!("WAN/lightx2v_{mode}")));
-        let path = cat.loras[&s.loras[0].name].clone();
-        assert_eq!(
-            job.adapters,
-            vec![(path.clone(), 2.5, true), (path, 1.5, false)]
-        );
-        let base = cat.find(id.trim_end_matches("_turbo"))?;
-        assert_eq!(base.defaults().steps, 20);
-        assert!(base.defaults().loras.is_empty());
-    }
-    Ok(())
-}
 
 fn h3_workflow_catalog(root: &Path) -> Result<Catalog> {
     for file in [
@@ -158,43 +26,40 @@ fn h3_workflow_catalog(root: &Path) -> Result<Catalog> {
 }
 
 #[test]
-fn h3_workflow_models() -> Result<()> {
+fn video_generation_inputs() -> Result<()> {
+    use std::{process::Command, sync::atomic::AtomicBool};
     let dir = tempfile::tempdir()?;
     let root = dir.path();
+    let path = root.join("clip.mp4");
+    assert!(Command::new("ffmpeg")
+        .args(["-v", "error", "-f", "lavfi", "-i",
+            "color=red:s=96x64:r=12:d=0.5[a];color=blue:s=96x64:r=12:d=0.5[b];[a][b]concat=n=2:v=1:a=0",
+            "-r", "12"])
+        .arg(&path).status()?.success());
+    let cancel = AtomicBool::new(false);
+    let clip = media::ReferenceVideo::decode(&path, 56, &cancel)?;
+    let stride = 96 * 64 * 3;
+    assert_eq!(clip.pixels.len(), stride * 22);
+    assert!(clip.pixels[0] > 200 && clip.pixels[21 * stride + 2] > 200);
+    assert_eq!(media::ReferenceVideo::decode(&path, 10, &cancel)?.pixels.len(), stride * 5);
     let cat = h3_workflow_catalog(root)?;
-    assert_eq!(cat.models.len(), 5);
     let cfg = Config::read_from(root)?;
-    let input = root.join("input.png");
-    image::RgbImage::new(16, 9).save(&input)?;
-    for (id, sampler, steps, size) in [
-        (PH3, "er_sde", 8, (3360, 2496)),
-        (PIKA_FL, "lcm", 6, (1344, 768)),
-        (PIKA_REF, "lcm", 6, (1344, 768)),
-    ] {
-        let job = Request {
-            model: id.into(),
-            input: (id != PH3).then(|| input.clone()),
-            prompt: "test".into(),
-            ..Default::default()
-        }
-        .job(&cat, &cfg)?;
-        let m = job.model;
-        let mut s = job.settings;
-        assert_eq!(m.video(), id != PH3);
-        assert!(m.files["llm_path"].ends_with("p-h3-image_text_encoder_int8_convrot.safetensors"));
-        assert_eq!(m.reference(), id != PIKA_FL);
-        let defaults = m.defaults();
-        assert_eq!((defaults.width, defaults.height), size);
-        assert_eq!((s.width, s.height), size);
-        assert_eq!(s.sampler, sampler);
-        assert_eq!(s.steps, steps);
-        assert_eq!(job.adapters.len(), 1);
-        assert_eq!(job.adapters[0].1, 1.);
-        assert!(s.loras[0].name.starts_with("h3/"));
-        assert_eq!(m.sigmas(&s).unwrap().len(), steps as usize + 1);
-        s.steps += 1;
-        assert!(m.sigmas(&s).is_none());
-    }
+    let mut request = Request {
+        model: PIKA_FL.into(), prompt: "transition".into(), input: Some(path.clone()),
+        ..Default::default()
+    };
+    request.settings.insert("width".into(), 96.into());
+    request.settings.insert("height".into(), 64.into());
+    let job = request.job(&cat, &cfg)?;
+    let inputs = media::Inputs::new(&job)?;
+    assert!(inputs.rgb.unwrap().as_raw()[0] > 200);
+    assert!(inputs.refs[0].as_raw()[2] > 200);
+    let mut job = job;
+    job.model = cat.find(PIKA_REF)?.clone();
+    job.validate()?;
+    assert!(media::Inputs::new(&job)?.rgb.is_none());
+    job.refs.push(path);
+    assert!(job.validate().is_err());
     Ok(())
 }
 

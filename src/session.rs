@@ -451,29 +451,3 @@ fn workers_share_selected_cuda_first() -> Result<()> {
     }
     Ok(())
 }
-
-#[test]
-#[ignore = "requires release GUI, CUDA 13 and RMBG_DIR"]
-fn background_worker_switches_cuda() -> Result<()> {
-    let mut session = Session::default();
-    let dir = PathBuf::from(std::env::var_os("RMBG_DIR").unwrap());
-    let tmp = tempfile::tempdir()?;
-    let stop = AtomicBool::new(false);
-    for (cuda, model, name) in [
-        (PathBuf::new(), "Rmbg", "RMBG2.safetensors"),
-        (PathBuf::from(std::env::var_os("IW_TEST_CUDA").unwrap()), "BiRefNet", "BiRefNet-general-epoch_244.pth"),
-    ] {
-        session.set_cuda(cuda);
-        assert!(!session.active());
-        for i in 0..2 {
-            let output = tmp.path().join(format!("{model}-{i}.png"));
-            let job = json!({"input": std::path::absolute("app.png")?, "output":output,
-                "model":model,"path":dir.join(name),"from_result":false,"replace_input":false});
-            let start = Instant::now();
-            session.remove_background(&job, &stop)?;
-            eprintln!("{model} worker {} {:?}", session.process.as_ref().unwrap().child.id(), start.elapsed());
-            assert!(image::open(output)?.color().has_alpha());
-        }
-    }
-    Ok(())
-}

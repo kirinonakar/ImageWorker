@@ -4,7 +4,7 @@ use super::*;
 use crate::Config;
 
 #[test]
-fn exif_orients_dimensions_and_pixels_in_all_still_formats() -> Result<()> {
+fn exif_orientation_survives_loading_saving_and_reference_processing() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let quadrants = fixture::quadrants();
     for format in ["jpg", "png", "webp"] {
@@ -50,15 +50,9 @@ fn exif_orients_dimensions_and_pixels_in_all_still_formats() -> Result<()> {
             assert_eq!(fs::read(path)?, before);
         }
     }
-    Ok(())
-}
 
-#[test]
-fn oriented_image_flows_into_reference_resize_and_enhance_crop() -> Result<()> {
-    let temp = tempfile::tempdir()?;
     let first = temp.path().join("source.png");
     let mirrored = temp.path().join("reference.webp");
-    let quadrants = fixture::quadrants();
     fixture::write(&first, &quadrants, 6)?;
     fixture::write(&mirrored, &quadrants, 2)?;
     let front = load_image(&first)?.into_rgb8();

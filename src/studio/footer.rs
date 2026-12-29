@@ -141,7 +141,9 @@ impl Studio {
                         )
                     })
                     .on_click(cx.listener(move |s, e: &ClickEvent, _, cx| {
-                        if video_result {
+                        if video_result && s.is_video() && e.modifiers().control && film::is_video(&path) {
+                            s.select_source_video(path.clone(), cx);
+                        } else if video_result {
                             s.show_video(path.clone(), "");
                         } else if video {
                             s.select_source_video(path.clone(), cx);

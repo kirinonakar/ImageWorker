@@ -193,9 +193,6 @@ impl Studio {
     }
 
     fn set_video_input_aspect(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
-        let Some(model) = self.cat.models.get(self.current).filter(|m| m.video()) else {
-            return;
-        };
         if media::is_avif(path) && self.avif_size.is_none() {
             return;
         }
@@ -205,6 +202,13 @@ impl Studio {
                 self.fail(e);
                 return;
             }
+        };
+        self.fit_video_aspect((iw, ih), cx);
+    }
+
+    fn fit_video_aspect(&mut self, (iw, ih): (u32, u32), cx: &mut Context<Self>) {
+        let Some(model) = self.cat.models.get(self.current).filter(|m| m.video()) else {
+            return;
         };
         let Some(mp) = parse_mp(&self.mp.read(cx).text()) else {
             return;
@@ -230,6 +234,12 @@ impl Studio {
     }
     /// 입력 이미지에 맞춰 출력 크기를 조정한다. 모델 전용 크기가 있으면 그 값을 쓴다.
     pub(super) fn match_input_size(&mut self, cx: &mut Context<Self>) {
+        if self.is_video() && self.source && self.source_video.is_some() {
+            if let Some(info) = self.video_info {
+                self.fit_video_aspect((info.width, info.height), cx);
+            }
+            return;
+        }
         let Some(path) = self.input.clone() else {
             return;
         };

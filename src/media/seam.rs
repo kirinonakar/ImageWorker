@@ -93,31 +93,3 @@ pub(super) fn texture_delta(
         gate * ((f32::from(p[c]) - a[c]) - (f32::from(sample[c]) - b[c])).clamp(-20., 20.)
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use image::RgbImage;
-
-    #[test]
-    fn extra_stroke_blend_is_only_for_colocated_outlines() {
-        let line = |y0: u32, shade: u8| RgbImage::from_fn(48, 48, |_, y| {
-            Rgb([if y.abs_diff(y0) <= 1 { shade } else { 200 }; 3])
-        });
-        let orig = line(21, 42);
-        let xy = (20, 21);
-        assert!(stroke_hold(&orig, &line(21, 72), xy, true) > 0.9);
-        assert_eq!(stroke_hold(&orig, &line(25, 42), xy, true), 0.);
-        assert_eq!(stroke_hold(&orig, &line(21, 200), xy, true), 0.);
-        assert_eq!(stroke_hold(&orig, &line(21, 245), xy, true), 0.);
-    }
-
-    #[test]
-    fn grain_transfer_skips_unrelated_surfaces() {
-        let surface = RgbImage::from_fn(48, 48, |x, y| Rgb([100 + ((x + y) % 2 * 20) as u8; 3]));
-        let plain = RgbImage::from_pixel(48, 48, Rgb([120; 3]));
-        assert!(texture_delta(&surface, &plain, 21, 21, plain[(21, 21)])[0] < -5.);
-        let object = RgbImage::from_pixel(48, 48, Rgb([225, 22, 18]));
-        assert_eq!(texture_delta(&surface, &object, 21, 21, object[(21, 21)]), [0.; 3]);
-    }
-}

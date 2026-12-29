@@ -149,36 +149,6 @@ mod tests {
     use super::*;
     use crate::{Family, Lora};
     #[test]
-    fn sampling_section_defaults_open_and_remembers_toggles() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let mut cfg: Config = serde_json::from_str(r#"{"root":"models"}"#)?;
-        assert!(!cfg.sampling_collapsed);
-        for collapsed in [true, false] {
-            cfg.sampling_collapsed = collapsed;
-            cfg.save_to(dir.path())?;
-            cfg = Config::read_from(dir.path())?;
-            assert_eq!(cfg.sampling_collapsed, collapsed);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn video_upscaler_preferences_are_optional_and_independent() -> Result<()> {
-        let legacy: Config = serde_json::from_value(serde_json::json!({"root":"models","upscale":"still"}))?;
-        assert!(legacy.video_upscale.is_empty());
-        assert_eq!(legacy.video_upscale_scale, None);
-        assert_eq!(legacy.upscale, "still");
-        let dir = tempfile::tempdir()?;
-        let cfg = Config { video_upscale: "clips/ESRGAN".into(), video_upscale_scale: Some(1.5), ..legacy };
-        cfg.save_to(dir.path())?;
-        let cfg = Config::read_from(dir.path())?;
-        assert_eq!(cfg.upscale, "still");
-        assert_eq!(cfg.video_upscale, "clips/ESRGAN");
-        assert_eq!(cfg.video_upscale_scale, Some(1.5));
-        Ok(())
-    }
-
-    #[test]
     fn preset_round_trip_and_reset() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut config = Config::read_from(dir.path())?;

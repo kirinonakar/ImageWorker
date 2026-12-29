@@ -2,6 +2,7 @@
 #include "check.cuh"
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
+#include <math_constants.h>
 #include <nlohmann/json.hpp>
 #include <memory>
 #include <cstdio>
@@ -153,7 +154,7 @@ __global__ void softmax(F scores, F bias, int heads, int nw, bool shift) {
     int row = blockIdx.x * 8 + threadIdx.x / 32, t = threadIdx.x % 32;
     int q = row % 144, h = row / 144 % heads, w = row / 144 / heads;
     F a = scores + row * 144;
-    float v[5], mx = -INFINITY;
+    float v[5], mx = -CUDART_INF_F;
     for (int k = t; k < 144; k += 32) {
         int idx = (q / 12 - k / 12 + 11) * 23 + q % 12 - k % 12 + 11;
         bool masked = shift && ((w / nw == nw - 1 && (q / 72 != k / 72)) ||

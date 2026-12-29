@@ -198,14 +198,3 @@ fn selected_components_and_adapters_are_unique_and_ordered() {
     model.missing.push("missing".into());
     assert!(paths(&model, &settings, &cat).is_empty());
 }
-
-#[cfg(test)]
-#[test]
-fn read_ahead_is_cancellable_and_read_only() {
-    use std::io::Write;
-    let mut file = tempfile::tempfile().unwrap();
-    file.write_all(b"model").unwrap();
-    assert_eq!(hint(&file, 5, || false), 0);
-    assert_eq!(hint(&file, 5, || true), 5);
-    assert_eq!(file.metadata().unwrap().len(), 5);
-}

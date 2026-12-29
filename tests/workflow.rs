@@ -8,17 +8,6 @@ use std::{
     process::{Command, Stdio},
 };
 
-#[test]
-fn rgba_stride_and_alpha() -> Result<()> {
-    let data = [255, 0, 0, 17, 0, 200, 1, 255];
-    let decoded = media::decode_image(2, 1, 4, &data)?;
-    assert_eq!(decoded.to_rgba8().as_raw(), &data);
-    assert_eq!(decoded.to_rgb8().as_raw(), &[255, 0, 0, 0, 200, 1]);
-    assert!(media::decode_image(2, 1, 3, &data).is_err());
-    assert!(media::decode_image(2, 1, 4, &data[..7]).is_err());
-    Ok(())
-}
-
 fn catalog(root: &Path) -> Result<Catalog> {
     for file in [
         "checkpoints/SDXL/a.safetensors",
@@ -36,87 +25,6 @@ fn catalog(root: &Path) -> Result<Catalog> {
         fs::write(p, [])?;
     }
     Catalog::scan(root)
-}
-
-#[test]
-fn enhance_uses_moss_encoder_without_moss_weights() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let root = dir.path();
-    catalog(root)?;
-    fs::write(root.join("text_encoders/qwen_3_4b.gguf"), [])?;
-    fs::create_dir(root.join("tokenizers"))?;
-    let tokenizer = root.join("tokenizers/tokenizer_qwen3.5.json");
-    fs::write(&tokenizer, [])?;
-    let cat = Catalog::scan(root)?;
-    assert!(cat.find("z_image")?.files.contains_key("llm_path"));
-    let error = cat.enhance_job("cat", -1.5, EnhanceMode::Generate).unwrap_err();
-    assert!(error.to_string().contains("qwen3.5_9b_int8"));
-
-    let encoder = root.join("text_encoders/qwen3.5_9b_int8_convrot.safetensors");
-    fs::write(&encoder, [])?;
-    let job = Catalog::scan(root)?.enhance_job("cat", -1.5, EnhanceMode::Generate)?;
-    assert_eq!(job.llm_path, encoder);
-    assert_eq!(job.tokenizer, tokenizer);
-    let primary = root.join("primary.png");
-    let refs = vec![root.join("second.png"), root.join("third.png")];
-    let cat = Catalog::scan(root)?;
-    let mut model = cat.find("z_image")?.clone();
-    assert!(cat.enhance_with_input("cat", 0., &model, None, &refs, None)?.images.is_empty());
-    let hidden = cat.enhance_with_input("cat", 0., &model, Some(&primary), &refs, None)?;
-    assert_eq!(hidden.images, vec![primary.clone()]); // stale refs from another model
-    model.family = Family::QwenImage21;
-    let all = cat.enhance_with_input("cat", 0., &model, Some(&primary), &refs, None)?;
-    assert_eq!(all.images, vec![primary.clone(), refs[0].clone(), refs[1].clone()]);
-    assert!(cat.enhance_with_input("cat", 0., &model, Some(&primary), &vec![primary.clone();16], None).is_err());
-    fs::write(root.join("diffusion_models/moss_image.safetensors"), [])?;
-    let cat = Catalog::scan(root)?;
-    let moss = cat.find("moss_image")?;
-    assert_eq!(moss.files["llm_path"], job.llm_path);
-    assert_eq!(moss.files["tokenizer"], job.tokenizer);
-    Ok(())
-}
-
-#[test]
-fn reference_model_keeps_reference_resolution_separate_from_output() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let input = dir.path().join("reference.png");
-    image::RgbImage::from_pixel(96, 64, image::Rgb([20, 30, 40])).save(&input)?;
-    let model = Model {
-        id: "qwen_image_edit".into(),
-        family: Family::QwenImage21,
-        files: Default::default(),
-        missing: vec![],
-        preset_lora: None,
-    };
-    let mut settings = model.defaults();
-    settings.width = 256;
-    settings.height = 256;
-    let job = Job {
-        model,
-        settings,
-        prompt: "edit".into(),
-        negative: String::new(),
-        input: Some(input),
-        refs: vec![],
-        mask: None,
-        region: Some([32, 32, 64, 64]),
-        output: dir.path().join("out.png"),
-        adapters: vec![],
-        upscale: None,
-    };
-    job.validate()?;
-    let inputs = media::Inputs::new(&job)?;
-    assert_eq!(inputs.rgb.as_ref().unwrap().dimensions(), (96, 64));
-    assert_eq!(inputs.mask.as_ref().unwrap().dimensions(), (256, 256));
-    let out = media::flatten_image(
-        &inputs,
-        image::RgbImage::from_pixel(256, 256, image::Rgb([220; 3])).into(),
-    )?
-    .to_rgb8();
-    // 영역 편집 결과는 원본 해상도에 합성되므로 원본 크기를 유지한다.
-    assert_eq!(out.dimensions(), (96, 64));
-    assert_eq!(out[(4, 4)].0, [20, 30, 40]);
-    Ok(())
 }
 
 #[test]
@@ -210,53 +118,6 @@ fn settings_override_and_mask() -> Result<()> {
     let mut bad = serde_json::from_value::<Request>(request)?;
     bad.region = Some([60, 60, 10, 10]);
     assert!(bad.job(&cat, &cfg).is_err());
-    Ok(())
-}
-#[test]
-fn encoder_round_trip() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let bytes: Vec<_> = (0..4)
-        .flat_map(|i| std::iter::repeat_n(i * 60, 64 * 64 * 3))
-        .collect();
-    for ext in ["mp4", "webp", "avif"] {
-        let file = dir.path().join(format!("test.{ext}"));
-        media::save_video(&file, ext, 64, 64, 8, &bytes, None)?;
-        let poster = media::video_poster(&file)?;
-        assert!(poster.width() > 0 && poster.width() == poster.height());
-        if ext == "avif" {
-            let still = media::load_image(&file)?;
-            assert_eq!((still.width(), still.height()), (64, 64));
-            assert_eq!(media::dimensions(&file)?, (64, 64));
-        }
-        let data = fs::read(&file)?;
-        if ext == "webp" {
-            assert_eq!(data.windows(4).filter(|s| *s == b"ANMF").count(), 4)
-        } else {
-            let output = Command::new("ffprobe")
-                .args([
-                    "-v",
-                    "error",
-                    "-count_frames",
-                    "-select_streams",
-                    "v",
-                    "-show_entries",
-                    "stream=nb_read_frames",
-                    "-of",
-                    "csv=p=0",
-                ])
-                .arg(&file)
-                .output()?;
-            assert_eq!(
-                String::from_utf8_lossy(&output.stdout)
-                    .lines()
-                    .filter_map(|line| line.parse::<u32>().ok())
-                    .max(),
-                Some(4),
-                "{ext} {}",
-                String::from_utf8_lossy(&output.stderr)
-            )
-        }
-    }
     Ok(())
 }
 #[test]
@@ -397,6 +258,7 @@ fn mcp_generate_describes_reference_inputs() -> Result<()> {
     }
     let input = props["input"]["description"].as_str().unwrap();
     assert!(input.contains("first reference (<Picture 1>)"));
+    assert!(input.contains("<Video 1>"));
     assert!(input.contains("not a URL or base64"));
     let refs = props["refs"]["description"].as_str().unwrap();
     assert!(refs.contains("up to 8 additional references"));

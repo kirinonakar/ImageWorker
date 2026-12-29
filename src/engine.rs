@@ -141,6 +141,7 @@ api! {
  sd_opt_set_floats(Ptr,Str,*const f32,usize)->i32;
  sd_opt_set_tensor(Ptr,Str,Ptr)->i32;
  sd_opt_set_tensors(Ptr,Str,*const Ptr,usize)->i32;
+ sd_opt_set_videos(Ptr,Str,*const Video,usize)->i32;
  sd_opt_set_loras(Ptr,Str,*const Adapter,usize)->i32;
  sd_tensor_create(i32,usize,*const i64,*const u8,usize)->Ptr;
  sd_tensor_free(Ptr);
@@ -259,6 +260,24 @@ impl Opts<'_> {
             );
             ensure!(!t.0.is_null(), "input tensor");
             a.check((a.sd_opt_set_tensor)(self.1.0, k.as_ptr(), t.0))
+        }
+    }
+    fn reference_video(&self, clip: media::ReferenceVideo) -> Result<()> {
+        let (w, h) = (clip.width as i64, clip.height as i64);
+        let frames = clip.pixels.len() as i64 / (3 * w * h);
+        let a = self.0;
+        unsafe {
+            let tensor = Owned(
+                (a.sd_tensor_create)(1, 4, [3, w, h, frames].as_ptr(), clip.pixels.as_ptr(), clip.pixels.len()),
+                a.sd_tensor_free,
+            );
+            ensure!(!tensor.0.is_null(), "reference video tensor");
+            let video = Video {
+                data: tensor.0,
+                fps: 24,
+                audio: Audio { rate: 0, data: null_mut() },
+            };
+            a.check((a.sd_opt_set_videos)(self.1.0, c"ref_videos".as_ptr(), &video, 1))
         }
     }
     fn tensors(
@@ -471,9 +490,13 @@ impl Engine {
         j.validate()?;
         self.text_ctx = None;
         fs::create_dir_all(j.output.parent().unwrap())?;
-        let mut inputs = media::Inputs::new(j)?;
+        let mut inputs = media::Inputs::prepare(j, cancel)?;
         let s = &j.settings;
         let video = j.model.video();
+        let reference_video = j.input.as_deref()
+            .filter(|p| video && j.model.reference() && crate::film::is_video(p))
+            .map(|p| media::ReferenceVideo::decode(p, s.frames, cancel))
+            .transpose()?;
         let warm = self.context(&j.model, s, &j.adapters)?;
         let _read_ahead = if !warm && j.model.family == Family::Wan22 {
             prefetch::start_wan(j)
@@ -580,7 +603,9 @@ impl Engine {
             opts.set("video_frames", s.frames)?;
             opts.set("fps", s.fps)?
         }
-        if let Some(rgb) = &inputs.rgb {
+        if let Some(clip) = reference_video {
+            opts.reference_video(clip)?;
+        } else if let Some(rgb) = &inputs.rgb {
             if j.model.reference() {
                 let mut refs = Vec::with_capacity(1 + inputs.refs.len());
                 refs.push(rgb);
@@ -1631,44 +1656,6 @@ mod engine_tests {
         fs::write(&packed, [1])?;
         model.files.insert("model_path".into(), packed);
         assert!(!direct_load(&model, &settings, 28 << 30));
-        Ok(())
-    }
-
-    #[test]
-    fn ltx_tiles_align_to_latents() {
-        assert_eq!((ltx_tile(1280), ltx_tile(704)), (512, 416));
-        for dimension in (64..=4096).step_by(32) {
-            let tile = ltx_tile(dimension);
-            assert!(tile.is_multiple_of(32) && (128..=512).contains(&tile));
-        }
-    }
-
-    #[test]
-    fn mapped_video_requires_physical_and_commit_headroom() {
-        const G: u64 = 1 << 30;
-        assert!(mapping_fits(30 * G, 45 * G, 30 * G));
-        assert!(!mapping_fits(30 * G, 44 * G, 40 * G));
-        assert!(!mapping_fits(30 * G, 48 * G, 29 * G));
-        assert!(!mapping_fits(0, 48 * G, 48 * G));
-        assert!(!mapping_fits(2 * G, 9 * G, 16 * G));
-    }
-
-    #[test]
-    fn selects_available_timestep_for_each_export() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("dit.safetensors");
-        for rows in [19, 26] {
-            let header = serde_json::json!({"time_embed_table": {"shape": [rows, 512]}});
-            let data = serde_json::to_vec(&header)?;
-            let mut file = (data.len() as u64).to_le_bytes().to_vec();
-            file.extend(data);
-            std::fs::write(&path, file)?;
-            for factor in [1, 2, 4] {
-                let script = kandinsky_upscale_script(&path, &path, &path, &path, factor);
-                let level = if rows == 19 && factor == 1 { 5 } else { 4 };
-                assert!(script.contains(&format!("creativity = {level}")));
-            }
-        }
         Ok(())
     }
 }

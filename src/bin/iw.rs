@@ -46,6 +46,7 @@ enum Cmd {
         prompt: String,
         #[arg(long, default_value = "")]
         negative: String,
+        /// Image or video file. REF2VA uses a clip, FL2VA/LTX both endpoints, Wan I2V the first frame.
         #[arg(short, long)]
         input: Option<PathBuf>,
         /// Last frame for Pika/MiniMax-H3 FL2VA or LTX 2.5 (use --input for the first frame)
@@ -949,16 +950,18 @@ fn reply_text(id: &Value, result: Result<Value>) -> Value {
 fn model_summary(m: &Model) -> Value {
     let inputs: &[&str] = if m.family == Family::Wan22 {
         if m.auto_aspect() {
-            &["first_frame"]
+            &["first_frame", "video_first_frame"]
         } else {
             &["text"]
         }
     } else if m.accepts_end_frame() {
-        &["text", "first_frame", "first_last_frames"]
+        &["text", "first_frame", "first_last_frames", "video_endpoints"]
+    } else if m.video() && m.reference() {
+        &["text", "references", "reference_video"]
     } else if m.reference() {
         &["text", "references"]
     } else if m.video() {
-        &["text", "first_frame"]
+        &["text", "first_frame", "video_first_frame"]
     } else if m.id.contains("inpaint") {
         &["image_mask", "image_region"]
     } else {
@@ -1046,7 +1049,7 @@ fn tools() -> Value {
             "type":"object","required":["model","prompt"],"additionalProperties":false,"properties":{
                 "model":{"type":"string"},"prompt":{"type":"string","minLength":1},
                 "negative":{"type":"string","description":"Blank uses default negative prompt."},
-                "input":{"type":"string","description":"Local path (prefer absolute, not a URL or base64). Edit source, first reference (<Picture 1>) or first frame. Wan 2.2: required for I2V, omit for T2V."},
+                "input":{"type":"string","description":"Local path (prefer absolute, not a URL or base64). Image as edit source, first reference (<Picture 1>) or first frame. Supply a video alone for REF2VA (<Video 1>, opening clip at 24 fps, no audio), FL2VA/LTX (first and last frames), or Wan I2V (first frame). Input required for Wan I2V, omit for Wan T2V."},
                 "refs":{"type":"array","items":{"type":"string"},"description":"Local paths in order. Requires input. REF2VA: up to 8 additional references, refs[0] is <Picture 2>. FL2VA or LTX 2.5: at most one last-frame image. Other reference-image models: Ideogram46, QwenImage21, Flux3Klein, MiniMaxH3Image."},
                 "mask":{"type":"string","description":"Local mask path. White edits, black preserves, gray blends."},
                 "region":{"type":"array","items":{"type":"integer","minimum":0},"minItems":4,"maxItems":4,

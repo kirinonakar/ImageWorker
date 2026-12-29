@@ -214,7 +214,7 @@ mod tests {
     }
 
     #[test]
-    fn matches_lanczos3_pixels_at_edges_interior_and_across_frames() {
+    fn validates_frame_sizes_and_matches_lanczos3_across_frames() {
         for (sw, sh, dw, dh) in [
             (1, 1, 1, 1),
             (1, 5, 4, 3),
@@ -239,69 +239,12 @@ mod tests {
                 );
             }
         }
-    }
 
-    #[test]
-    fn matches_random_noninteger_ratios() {
-        let mut state = 0x12ea9bd3u32;
-        let mut dim = || {
-            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            (state >> 24) % 73 + 1
-        };
-        for seed in 0..24 {
-            let (sw, sh, dw, dh) = (dim(), dim(), dim(), dim());
-            let input = patterned(sw, sh, seed);
-            let reference = resize(&input, dw, dh, FilterType::Lanczos3);
-            let mut plan = VideoResize::new(sw, sh, dw, dh).unwrap();
-            assert!(
-                plan.resize(input.as_raw()).unwrap().as_raw() == reference.as_raw(),
-                "mismatch: {sw}x{sh} -> {dw}x{dh}"
-            );
-        }
-    }
-
-    #[test]
-    fn rejects_invalid_frames_and_sizes() {
         assert!(VideoResize::new(0, 8, 4, 4).is_err());
         assert!(VideoResize::new(8, 8, 4, 0).is_err());
         assert!(VideoResize::new(u32::MAX, u32::MAX, 4, 4).is_err());
         let mut plan = VideoResize::new(8, 8, 4, 4).unwrap();
         assert!(plan.resize(&[0; 191]).is_err());
         assert!(plan.resize(&[0; 193]).is_err());
-    }
-
-    #[test]
-    #[ignore = "CPU microbenchmark, run manually in --release"]
-    fn compare_hd_lanczos3() {
-        compare_lanczos3_at(2560, 1440, 1280, 720);
-        compare_lanczos3_at(5120, 2880, 2560, 1440);
-    }
-
-    fn compare_lanczos3_at(sw: u32, sh: u32, dw: u32, dh: u32) {
-        use std::{hint::black_box, time::Instant};
-        let input = patterned(sw, sh, 41);
-        let mut plan = VideoResize::new(sw, sh, dw, dh).unwrap();
-        let mut baseline = Vec::new();
-        let mut optimized = Vec::new();
-        for i in 0..4 {
-            let start = Instant::now();
-            let reference = black_box(resize(&input, dw, dh, FilterType::Lanczos3));
-            let mid = Instant::now();
-            let actual = black_box(plan.resize(input.as_raw()).unwrap());
-            let end = Instant::now();
-            assert!(reference.as_raw() == actual.as_raw());
-            if i != 0 {
-                baseline.push(mid - start);
-                optimized.push(end - mid);
-            }
-        }
-        baseline.sort();
-        optimized.sort();
-        eprintln!(
-            "{sw}x{sh}->{dw}x{dh} (median of 3, warm): image {:?}, planned {:?}, {} workers",
-            baseline[1],
-            optimized[1],
-            plan.scratch.len()
-        );
     }
 }

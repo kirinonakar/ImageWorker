@@ -185,6 +185,15 @@ impl Job {
             tr!("프롬프트를 입력하세요", "Enter a prompt")
         );
         s.validate(m)?;
+        if self.input.as_deref().is_some_and(crate::film::is_video) {
+            ensure!(m.video() && self.refs.is_empty(), "{}", tr!(
+                "동영상 입력은 동영상 모델에서 단독으로 사용하세요",
+                "Use a video input alone with a video model"
+            ));
+        }
+        ensure!(!self.refs.iter().any(|p| crate::film::is_video(p)), "{}", tr!(
+            "동영상은 기본 입력으로 지정하세요", "Specify the video as the primary input"
+        ));
         ensure!(
             self.refs.is_empty() || m.multiple_inputs(),
             "{}",

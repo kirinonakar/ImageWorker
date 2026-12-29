@@ -383,65 +383,7 @@ fn read_batch(input: &mut impl Read, raw: &mut [u8], stride: usize) -> Result<us
 mod tests {
     use super::*;
     #[test]
-    #[ignore = "requires release iw-sr.dll, cuDNN and IW_SR_MODEL"]
-    fn image_tiles_match_one_pass_at_seams() -> Result<()> {
-        let path = std::env::var_os("IW_SR_MODEL").context("Set IW_SR_MODEL")?;
-        let input = image::RgbImage::from_fn(539, 359, |x, y| {
-            image::Rgb([
-                (x + y) as u8,
-                ((x * 29 + y * 17) % 251) as u8,
-                (x ^ y) as u8,
-            ])
-        });
-        let full = upscale_image(path.as_ref(), &input, 1.5, 12 << 30)?;
-        let budget = (2 << 30) + 5120 * 100000;
-        let (nx, ny, ..) = tile_grid(539, 359, pixel_budget(budget))?;
-        assert!(nx > 1 && ny > 1);
-        let tiled = upscale_image(path.as_ref(), &input, 1.5, budget)?;
-        assert_eq!(full.dimensions(), (809, 539));
-        assert_eq!(tiled.dimensions(), full.dimensions());
-        let mut diff = 0u64;
-        let mut count = 0;
-        for (x, y, p) in tiled.enumerate_pixels() {
-            if (1..nx).any(|i| x.abs_diff(i * full.width() / nx) <= 8)
-                || (1..ny).any(|i| y.abs_diff(i * full.height() / ny) <= 8)
-            {
-                for (a, b) in p.0.into_iter().zip(full.get_pixel(x, y).0) {
-                    diff += u64::from(a.abs_diff(b));
-                    count += 1;
-                }
-            }
-        }
-        assert!(
-            diff < count,
-            "Mean RGB difference at seams: {}",
-            diff as f64 / count as f64
-        );
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "requires release iw-sr.dll and matching IW_SR_MODEL and IW_SR_PTH weights"]
-    fn transformer_pth_matches_safetensors() -> Result<()> {
-        let original = std::env::var_os("IW_SR_MODEL").context("Set IW_SR_MODEL")?;
-        let pth = std::env::var_os("IW_SR_PTH").context("Set IW_SR_PTH")?;
-        let arch = crate::upscaler_architecture(original.as_ref());
-        assert!(matches!(arch, Some(("dat" | "hat", false))));
-        assert_eq!(crate::upscaler_architecture(pth.as_ref()), arch);
-        let input = image::RgbImage::from_fn(73, 51, |x, y| {
-            image::Rgb([(x * 3) as u8, (y * 5) as u8, (x ^ y) as u8])
-        });
-        let render = |path: &Path| -> Result<_> {
-            TiledModel::new(path, 73, 51, 4., 8 << 30, true)?.frame(&input, false)
-        };
-        let reference = render(original.as_ref())?;
-        assert_eq!(reference.dimensions(), (292, 204));
-        assert_eq!(render(pth.as_ref())?, reference);
-        Ok(())
-    }
-
-    #[test]
-    fn transformer_tile_blending_covers_edges_and_corners() {
+    fn tile_grid_and_blending_cover_edges_within_budget() -> Result<()> {
         use image::{Rgb, RgbImage};
         let mut dst = RgbImage::new(512, 512);
         let tile = RgbImage::from_pixel(384, 384, Rgb([32, 128, 224]));
@@ -455,10 +397,7 @@ mod tests {
                 assert!(value.abs_diff(expected) <= 2);
             }
         }
-    }
 
-    #[test]
-    fn image_tiles_cover_edges_and_respect_budget() -> Result<()> {
         for (w, h) in [
             (1, 1),
             (1280, 720),

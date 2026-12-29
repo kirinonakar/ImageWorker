@@ -296,6 +296,17 @@ impl Studio {
                 "Editing the selected region only",
             )
             .into()
+        } else if video && self.source_video.is_some() {
+            let model = &self.cat.models[self.current];
+            if model.reference() {
+                t("<Video 1> · 앞부분을 24 fps로 참조 (오디오 제외)", "<Video 1> · opening segment at 24 fps, no audio")
+            } else if model.accepts_end_frame() {
+                t("동영상 입력 · 첫 프레임과 마지막 프레임 사용", "Video input · first and last frames")
+            } else if model.family == Family::Wan22 && !model.auto_aspect() {
+                t("동영상을 입력하려면 Wan I2V를 선택하세요", "Select Wan I2V for video input")
+            } else {
+                t("동영상 입력 · 첫 프레임 사용", "Video input · first frame")
+            }.into()
         } else if self.accepts_end_frame() {
             match (&self.input, self.refs.first()) {
                 (Some(first), Some(last)) => format!(

@@ -124,15 +124,7 @@ mod tests {
         // The request fits the budget but rounding the canvas up does not.
         assert!(plan(&model, (1344, 1120), 337)?.is_none());
         assert!(plan(&model, (1346, 1120), 337).is_err());
-        model.files.clear();
-        assert!(plan(&model, (544, 352), 9)?.is_none());
-        assert!(plan(&model, (1920, 1080), 9).is_err());
-        Ok(())
-    }
 
-    #[test]
-    fn both_keyframes_keep_exact_pixels_after_removing_padding() -> Result<()> {
-        let model = model();
         let (w, h) = (178, 142);
         let pass = plan(&model, (w, h), 9)?.unwrap();
         let (cw, ch) = pass.canvas;
@@ -149,6 +141,10 @@ mod tests {
                 input
             );
         }
+
+        model.files.clear();
+        assert!(plan(&model, (544, 352), 9)?.is_none());
+        assert!(plan(&model, (1920, 1080), 9).is_err());
         Ok(())
     }
 }

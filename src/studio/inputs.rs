@@ -380,7 +380,8 @@ impl Studio {
             }
             Pick::Cuda => {
                 updated.cuda = path.clone();
-                tr!("CUDA 경로  ·  {}", "CUDA path  ·  {}", path.display())
+                let resolved = imageworker::cuda::runtime_dir(&path);
+                tr!("CUDA 경로  ·  {}", "CUDA path  ·  {}", resolved.display())
             }
             _ => unreachable!(),
         };

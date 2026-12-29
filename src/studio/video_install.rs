@@ -488,7 +488,7 @@ impl Studio {
 
 #[cfg(test)]
 mod tests {
-    use super::{AtomicBool, BASE, Install, Package, PathBuf, Result, download, fs, run, transfer};
+    use super::{AtomicBool, Package, Result, run, transfer};
 
     #[test]
     fn missing_files_and_corruption() -> Result<()> {
@@ -532,68 +532,6 @@ mod tests {
             )
             .is_err()
         );
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "needs installed VSR files under IW_TEST_MODEL_ROOT"]
-    fn installed_weights() -> Result<()> {
-        let root = PathBuf::from(std::env::var("IW_TEST_MODEL_ROOT")?);
-        let mut job = Install {
-            root: root.clone(),
-            ..Default::default()
-        };
-        for package in Package::ALL {
-            let files = package.files(&root);
-            job.bad.clear();
-            assert_eq!(job.missing(&root, &files), 0);
-            run(&root, &files, false, &AtomicBool::new(false), |_, flags| {
-                job.bad = flags.to_vec()
-            })?;
-            assert_eq!(job.bad, vec![false; files.len()]);
-            job.bad[0] = true;
-            assert_eq!(job.missing(&root, &files), 1);
-        }
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "downloads the FILM release from GitHub"]
-    fn film_install() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let files = Package::Film.files(dir.path());
-        let job = Install::default();
-        assert_eq!(job.missing(dir.path(), &files), 1);
-        run(dir.path(), &files, true, &AtomicBool::new(false), |_, _| {})?;
-        assert_eq!(job.missing(dir.path(), &files), 0);
-        let alt = dir.path().join("custom");
-        fs::create_dir(&alt)?;
-        let dest = alt.join("film_net_fp32.pt");
-        fs::rename(&files[0].path, &dest)?;
-        assert_eq!(Package::Film.files(dir.path())[0].path, dest);
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "needs Hugging Face"]
-    fn verified_download() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("sample");
-        fs::write(&path, b"original")?;
-        let fetch = |hash: &str| {
-            download(
-                &path,
-                &format!("{BASE}/README.md"),
-                7830,
-                hash,
-                &AtomicBool::new(false),
-                |_| {},
-            )
-        };
-        assert!(fetch("wrong").is_err());
-        assert_eq!(fs::read(&path)?, b"original");
-        fetch("1dc4a61d218d53736a4a5eb23936292eb46e82f82441595d380e343d15c59252")?;
-        assert_eq!(path.metadata()?.len(), 7830);
         Ok(())
     }
 }

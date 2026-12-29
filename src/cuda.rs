@@ -4,17 +4,34 @@ use std::{
     process::Command,
 };
 
-pub const DEFAULT_CUDA: &str = r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5\bin\x64";
+pub const DEFAULT_CUDA: &str = r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0\bin\x64";
 
 fn version(dir: &Path, prefix: &str) -> Option<Vec<u32>> {
     let suffix = dir.file_name()?.to_str()?.strip_prefix(prefix)?;
     suffix.split('.').map(|part| part.parse().ok()).collect()
 }
 
+fn has_blas(bin: &Path) -> bool {
+    bin.join("cublas64_13.dll").is_file() && bin.join("cublasLt64_13.dll").is_file()
+}
+
 fn toolkit_bin(root: &Path) -> Option<PathBuf> {
-    let bin = root.join("bin").join("x64");
-    (bin.join("cublas64_13.dll").is_file() && bin.join("cublasLt64_13.dll").is_file())
-        .then_some(bin)
+    let bin = root.join("bin/x64");
+    has_blas(&bin).then_some(bin)
+}
+
+// ComfyUI portable intentionally spells its Python directory "python_embeded".
+fn portable_bin(root: &Path) -> Option<PathBuf> {
+    ["python_embeded", "python_embedded"]
+        .into_iter()
+        .map(|dir| {
+            root.join(dir)
+                .join("Lib")
+                .join("site-packages")
+                .join("torch")
+                .join("lib")
+        })
+        .find(|bin| has_blas(bin) && bin.join("cudnn64_9.dll").is_file())
 }
 
 fn installed_cuda(root: &Path) -> Option<PathBuf> {
@@ -29,10 +46,11 @@ fn installed_cuda(root: &Path) -> Option<PathBuf> {
         .map(|(_, bin)| bin)
 }
 
-pub(crate) fn runtime_dir(configured: &Path) -> PathBuf {
+pub fn runtime_dir(configured: &Path) -> PathBuf {
     if !configured.as_os_str().is_empty() {
-        // Accept the toolkit root as well as a directory of runtime DLLs.
-        return toolkit_bin(configured).unwrap_or_else(|| configured.to_owned());
+        return portable_bin(configured)
+            .or_else(|| toolkit_bin(configured))
+            .unwrap_or_else(|| configured.to_owned());
     }
     std::env::var_os("CUDA_PATH")
         .and_then(|root| toolkit_bin(Path::new(&root)))
@@ -70,7 +88,9 @@ fn installed_cudnn(root: &Path) -> Option<PathBuf> {
 
 pub(crate) fn runtime_dirs(configured: &Path) -> Vec<PathBuf> {
     let mut paths = vec![runtime_dir(configured)];
-    if let Some(programs) = std::env::var_os("ProgramFiles") {
+    if !paths[0].join("cudnn64_9.dll").is_file()
+        && let Some(programs) = std::env::var_os("ProgramFiles")
+    {
         paths.extend(installed_cudnn(
             &PathBuf::from(programs).join("NVIDIA").join("CUDNN"),
         ));
@@ -101,6 +121,23 @@ pub fn cudnn() -> Result<libloading::Library> {
         "cuDNN 9 for CUDA 13 required (found {version})"
     );
     Ok(lib)
+}
+
+#[test]
+fn portable_root_selects_its_own_cuda_and_cudnn() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("ComfyUI portable");
+    let lib = root.join("python_embeded/Lib/site-packages/torch/lib");
+    std::fs::create_dir_all(&lib)?;
+    for name in ["cublas64_13.dll", "cublasLt64_13.dll", "cudnn64_9.dll"] {
+        std::fs::write(lib.join(name), [])?;
+    }
+    assert_eq!(runtime_dir(&root), lib);
+    assert_eq!(runtime_dir(&lib), lib);
+    assert_eq!(runtime_dirs(&root)[0], lib);
+    std::fs::remove_file(lib.join("cublasLt64_13.dll"))?;
+    assert_eq!(runtime_dir(&root), root);
+    Ok(())
 }
 
 #[test]

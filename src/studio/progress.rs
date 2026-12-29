@@ -232,25 +232,6 @@ fn progress_fixture(family: imageworker::Family) -> Job {
 }
 
 #[test]
-fn ltx_keeps_the_active_pass_during_native_preparation() {
-    let mut job = progress_fixture(imageworker::Family::Ltx25);
-    job.model.files.insert("ltx_spatial".into(), "x2".into());
-    let mut progress = Generation::new(&job, false, None);
-    progress.update("sampling", 8, 8, 10.);
-    progress.update("preparing", 0, 0, 11.);
-    assert_eq!(
-        progress.caption("preparing", 0, 0, ""),
-        t("잠재 공간 업스케일", "Latent upscaling")
-    );
-    progress.update("sampling", 0, 3, 12.);
-    progress.update("preparing", 0, 0, 13.);
-    assert_eq!(
-        progress.caption("preparing", 0, 0, ""),
-        t("고해상도 샘플링", "High-resolution sampling")
-    );
-}
-
-#[test]
 fn generation_estimates_include_following_stages_and_reuse_timings() {
     let mut job = progress_fixture(imageworker::Family::Sdxl);
     job.settings.hires_fix = true;

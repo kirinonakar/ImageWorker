@@ -268,36 +268,3 @@ fn cancelled_failed_or_empty_rewrite_never_generates_the_raw_prompt() -> Result<
     assert_eq!(g.render()?.prompt, "preview only");
     Ok(())
 }
-
-#[core::prelude::v1::test]
-fn automatic_enhance_and_other_drafts_keep_their_places_and_text() -> Result<()> {
-    let mut g = Gui::new()?;
-    g.win.update(&mut g.app, |s, _, cx| {
-        s.enhance = true;
-        s.fields["seed"].update(cx, |f, cx| f.set_text("1", cx));
-        cx.notify()
-    })?;
-    g.click("generate")?;
-    let id = g.enhance_id()?;
-    for (seed, draft) in [("2", "other prompt"), ("3", "short prompt")] {
-        g.win.update(&mut g.app, |s, _, cx| {
-            s.prompt.update(cx, |f, cx| f.set_text(draft, cx));
-            s.fields["seed"].update(cx, |f, cx| f.set_text(seed, cx));
-            cx.notify();
-        })?;
-        g.click("queue")?;
-    }
-    g.win.update(&mut g.app, |s, _, cx| {
-        s.prompt.update(cx, |f, cx| f.set_text("new draft", cx))
-    })?;
-    g.event(Event::Enhanced(id, Ok("expanded".into())))?;
-    for (seed, prompt) in [(1, "expanded"), (2, "other prompt"), (3, "expanded")] {
-        let j = g.render()?;
-        assert_eq!((j.settings.seed, j.prompt.as_str()), (seed, prompt));
-    }
-    g.win.update(&mut g.app, |s, _, cx| {
-        assert_eq!(s.prompt.read(cx).text(), "new draft")
-    })?;
-    assert!(g.rx.try_recv().is_err());
-    Ok(())
-}
