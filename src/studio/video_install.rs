@@ -71,11 +71,19 @@ impl Package {
             Self::Background => background::ModelKind::ALL.into_iter().map(|(kind, title)| {
                 use background::ModelKind;
                 let (size, hash) = match kind {
+                    ModelKind::Fp8 => (8_131_690_763, "f0e2fbe70aa0438683d2d8ac02a49d482de53a90bea1df6cbc2102db08eb55fd"),
+                    ModelKind::Nvfp4 => (5_832_788_658, "1af852b7f96f3bbe19b3a2e5655275a4fdadf837352e734b0662bec168115094"),
+                    ModelKind::Int8 => (8_408_562_474, "bc29b9a87ed378596c5ca5bc0c5bdfaa8aabc8415d33f3c767f9a3cbd9fd566d"),
                     ModelKind::Rmbg => (884_878_856, "566ed80c3d95f87ada6864d4cbe2290a1c5eb1c7bb0b123e984f60f76b02c3a7"),
                     ModelKind::BiRefNet => (885_082_437, "11341a6a1c12646627e8d28da025bfec8aad027929d377cbe8fd4759636cc77c"),
                 };
                 Weight { title, path: root.join("RMBG").join(kind.file()), size, hash, url: None }
-            }).collect(),
+            }).chain([
+                Weight { title: "RMBG 3.0 · Qwen3-VL 4B", path: root.join(background::ENCODER),
+                    size: 4_858_559_240, hash: "32de113cbf8282b02cbff0794b637b9d6676da09314a1db5a30bcea9bf4ee01c", url: None },
+                Weight { title: "RMBG 3.0 · FLUX.2 VAE", path: root.join(background::VAE),
+                    size: 336_213_556, hash: "d64f3a68e1cc4f9f4e29b6e0da38a0204fe9a49f2d4053f0ec1fa1ca02f9c4b5", url: None },
+            ]).collect(),
             Self::Film => vec![Weight {
                 title: t("프레임 보간", "Frame interpolation"),
                 path: film::find_weights(root)
@@ -378,7 +386,7 @@ impl Studio {
             let selected = ModelKind::selected(&self.cfg);
             let mut choices = row().flex_none().flex_wrap();
             for (kind, name) in ModelKind::ALL {
-                let choice = button(kind.file(), name, selected == Some(kind)).w(px(124.));
+                let choice = button(kind.file(), name, selected == Some(kind)).w(px(if kind == ModelKind::Int8 { 195. } else { 150. }));
                 choices = if root.join("RMBG").join(kind.file()).is_file() {
                     choices.child(choice.on_click(cx.listener(move |s, _, _, cx| {
                         s.cfg.background_model = kind.file().into();
@@ -443,8 +451,8 @@ impl Studio {
         let can_download = needed > 0 && files.iter().all(|file| file.url.is_some());
         panel
             .when(package == Package::Background, |p| {
-                p.child(label(t("각 모델은 개별 사용 가능합니다. safetensors 또는 PTH 파일을 RMBG 폴더에 넣어 주세요.",
-                    "Each model works independently. Place the safetensors or PTH files in the RMBG folder.")))
+                p.child(label(t("RMBG 3.0은 한 가지 버전과 Qwen3-VL 4B, FLUX.2 VAE가 필요합니다.",
+                    "RMBG 3.0 requires one variant, Qwen3-VL 4B and FLUX.2 VAE.")))
             })
             .child(
                 row()

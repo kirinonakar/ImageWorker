@@ -1,0 +1,189 @@
+--- a/src/model_io/tensor_storage.h
++++ b/src/model_io/tensor_storage.h
+@@ -28,6 +28,9 @@
+     std::string name;
+     ggml_type type              = GGML_TYPE_F32;
+     ggml_type expected_type     = GGML_TYPE_COUNT;
++    // Packed E2M1 on disk, repacked into ggml blocks at load time.
++    uint64_t nvfp4_blocks = 0;
++    uint64_t nvfp4_first_row = 0;
+     bool is_f8_e4m3             = false;
+     bool is_f8_e5m2             = false;
+     bool is_f64                 = false;
+@@ -68,6 +71,8 @@
+     }
+ 
+     int64_t nbytes_to_read() const {
++        if (nvfp4_blocks)
++            return nelements() / 2;
+         if (is_f64 || is_i64) {
+             return nbytes() * 2;
+ #ifdef SD_USE_UPSTREAM_GGML
+@@ -98,6 +103,8 @@
+             TensorStorage chunk_i = *this;
+             chunk_i.ne[0]         = ne[0] / n;
+             chunk_i.offset        = offset + i * chunk_size;
++            if (nvfp4_blocks)
++                chunk_i.nvfp4_first_row += i * chunk_i.ne[0];
+             chunk_i.reverse_ne();
+             chunks.push_back(chunk_i);
+         }
+--- a/src/model_io/safetensors_io.cpp
++++ b/src/model_io/safetensors_io.cpp
+@@ -337,6 +337,36 @@
+             tensor_names->insert(name);
+ 
+         const auto& dtype = entry.dtype;
++        auto dot = name.rfind('.');
++        auto quant = comfy_quant_configs.find(name.substr(0, dot));
++        if (quant != comfy_quant_configs.end() && quant->second.format == "nvfp4") {
++            if (ends_with(name, ".weight_scale") || ends_with(name, ".weight_scale_2"))
++                continue;
++            if (ends_with(name, ".weight")) {
++                SafetensorsEntry blocks, scale;
++                auto b = tensors.find(name + "_scale");
++                auto s = tensors.find(name + "_scale_2");
++                if (dtype != "U8" || entry.shape.size() != 2 || entry.bytes != entry.elements ||
++                    entry.elements > INT64_MAX / 4 || entry.shape[0] <= 0 || entry.shape[1] <= 0 ||
++                    entry.shape[1] % 32 || b == tensors.end() || s == tensors.end() ||
++                    !header.parse_entry(b.key(), b.value(), blocks, error) ||
++                    !header.parse_entry(s.key(), s.value(), scale, error) ||
++                    blocks.dtype != "F8_E4M3" || blocks.bytes != blocks.elements ||
++                    scale.dtype != "F32" || scale.bytes != sizeof(float) || scale.elements != 1 ||
++                    blocks.shape.size() != 2 || blocks.shape[0] != (entry.shape[0] + 127) / 128 * 128 ||
++                    blocks.shape[1] != (entry.shape[1] + 31) / 32 * 4) {
++                    set_error(error, "invalid NVFP4 weight or scales for '" + name + "'");
++                    return false;
++                }
++                int64_t dims[] = {entry.shape[1] * 2, entry.shape[0]};
++                TensorStorage weight(name, GGML_TYPE_NVFP4, dims, 2, 0, entry.offset);
++                weight.nvfp4_blocks = blocks.offset;
++                int64_t one = 1;
++                tensor_storages.emplace_back(name + "_scale", GGML_TYPE_F32, &one, 1, 0, scale.offset);
++                tensor_storages.push_back(weight);
++                continue;
++            }
++        }
+         if (dtype == "U8")
+             continue;
+ 
+--- a/src/model_loader.cpp
++++ b/src/model_loader.cpp
+@@ -37,6 +37,31 @@
+ #include "name_conversion.h"
+ 
+ /*================================================= Preprocess ==================================================*/
++
++// Convert tiled E4M3 scales and high-nibble-first E2M1 pairs into ggml's
++// 64-value blocks. Process backwards so packed and output may share storage.
++static void repack_nvfp4(const TensorStorage& storage, const uint8_t* packed,
++                         const uint8_t* blocks, uint8_t* output) {
++    const int64_t tiles = storage.ne[0] / 64;
++    for (int64_t r = storage.ne[1] - 1; r >= 0; --r) {
++        int64_t row = r + storage.nvfp4_first_row % 128;
++        int64_t base = row / 128 * tiles * 512 + row % 32 * 16 + row % 128 / 32 * 4;
++        for (int64_t c = tiles - 1; c >= 0; --c) {
++            int64_t idx = r * tiles + c;
++            uint8_t block[36];
++            memcpy(block, blocks + base + c * 512, 4);
++            for (int group = 0; group < 4; ++group) {
++                const auto* src = packed + idx * 32 + group * 8;
++                auto* dst = block + 4 + group * 8;
++                for (int j = 0; j < 4; ++j) {
++                    dst[2*j] = (src[j] >> 4) | (src[j+4] & 0xf0);
++                    dst[2*j+1] = (src[j] & 15) | (src[j+4] << 4);
++                }
++            }
++            memcpy(output + idx * 36, block, 36);
++        }
++    }
++}
+ 
+ #ifdef SD_USE_UPSTREAM_GGML
+ uint16_t f8_e4m3_to_f16(uint8_t f8) {
+@@ -1150,7 +1175,7 @@
+             if (dst_tensor == nullptr)
+                 continue;
+ 
+-            if (tensor_storage.is_f64 ||
++            if (tensor_storage.nvfp4_blocks || tensor_storage.is_f64 ||
+                 tensor_storage.is_i64 ||
+ #ifdef SD_USE_UPSTREAM_GGML
+                 tensor_storage.is_f8_e4m3 ||
+@@ -1431,7 +1456,7 @@
+ 
+                     size_t nbytes_to_read = tensor_storage.nbytes_to_read();
+ 
+-                    auto read_data = [&](char* buf, size_t n) -> bool {
++                    auto read_data = [&](char* buf, size_t n, uint64_t file_offset) -> bool {
+                         if (zip != nullptr) {
+                             if (zip_entry_openbyindex(zip, tensor_storage.index_in_zip) != 0) {
+                                 LOG_ERROR("failed to open zip entry for tensor '%s'", tensor_storage.name.c_str());
+@@ -1472,12 +1497,12 @@
+                             }
+                             zip_entry_close(zip);
+                         } else if (mmapped) {
+-                            if (!mmapped->copy_data(buf, n, tensor_storage.offset)) {
++                            if (!mmapped->copy_data(buf, n, file_offset)) {
+                                 LOG_ERROR("read tensor data failed: '%s'", file_path.c_str());
+                                 return false;
+                             }
+                         } else {
+-                            file.seekg(tensor_storage.offset);
++                            file.seekg(file_offset);
+                             file.read(buf, n);
+                             if (!file) {
+                                 LOG_ERROR("read tensor data failed: '%s'", file_path.c_str());
+@@ -1514,7 +1539,7 @@
+                     }
+ 
+                     t0 = ggml_time_ms();
+-                    if (!read_data(read_buf, nbytes_to_read)) {
++                    if (!read_data(read_buf, nbytes_to_read, tensor_storage.offset)) {
+                         failed = true;
+                         break;
+                     }
+@@ -1522,7 +1547,18 @@
+                     read_time_ms.fetch_add(t1 - t0);
+ 
+                     t0 = ggml_time_ms();
+-                    if (tensor_storage.is_f64) {
++                    if (tensor_storage.nvfp4_blocks) {
++                        const auto row = tensor_storage.nvfp4_first_row;
++                        const auto stride = (tensor_storage.ne[0] + 63) / 64 * 512;
++                        std::vector<uint8_t> blocks((row % 128 + tensor_storage.ne[1] + 127) / 128 * stride);
++                        if (!read_data(reinterpret_cast<char*>(blocks.data()), blocks.size(),
++                                       tensor_storage.nvfp4_blocks + row / 128 * stride)) {
++                            failed = true;
++                            break;
++                        }
++                        repack_nvfp4(tensor_storage, reinterpret_cast<uint8_t*>(read_buf), blocks.data(),
++                                     reinterpret_cast<uint8_t*>(target_buf));
++                    } else if (tensor_storage.is_f64) {
+                         f64_to_f32_vec((double*)read_buf, (float*)target_buf, tensor_storage.nelements());
+                     } else if (tensor_storage.is_i64) {
+                         i64_to_i32_vec((int64_t*)read_buf, (int32_t*)target_buf, tensor_storage.nelements());
+--- a/src/model/common/ggml_block.hpp
++++ b/src/model/common/ggml_block.hpp
+@@ -219,8 +219,19 @@
+             return out;
+         }
+         if (has_weight_scale) {
+-            out = ggml_ext_linear(ctx, x, w, nullptr, force_prec_f32, scale);
+-            out = ggml_mul(ctx->ggml_ctx, out, weight_scale);
++            if (w->type == GGML_TYPE_NVFP4) {
++                // Supply the tensor scale to the quantized GEMM itself. Blackwell
++                // dispatches W4A4 MMQ, with the per-block scales stored in w.
++                auto* input = scale == 1.f ? x : ggml_ext_scale(ctx, x, scale);
++                out = ggml_mul_mat_ext(ctx->ggml_ctx, w, input, weight_scale, nullptr);
++                if (force_prec_f32)
++                    ggml_prec_set_acc(out, GGML_PREC_F32);
++                if (scale != 1.f)
++                    out = ggml_ext_scale(ctx, out, 1.f / scale);
++            } else {
++                out = ggml_ext_linear(ctx, x, w, nullptr, force_prec_f32, scale);
++                out = ggml_mul(ctx->ggml_ctx, out, weight_scale);
++            }
+             if (ctx->weight_adapter) {
+                 WeightAdapter::ForwardParams forward_params;
+                 forward_params.op_type               = WeightAdapter::ForwardParams::op_type_t::OP_LINEAR;

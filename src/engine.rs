@@ -492,6 +492,7 @@ pub struct Engine {
     api: Api,
     cancel: Arc<Cancel>,
 }
+mod rmbg;
 impl Engine {
     pub fn new() -> Result<Self> {
         let api = Api::load()?;

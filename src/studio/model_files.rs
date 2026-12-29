@@ -220,7 +220,7 @@ impl Studio {
                     &terms,
                 ),
                 Some(Package::Background) => sidebar::matches_search(
-                    [id, "배경 제거 배경제거 RMBG 2.0 RMBG2.safetensors BiRefNet-general-epoch_244.pth"],
+                    [id, "배경 제거 배경제거 RMBG 2.0 RMBG2.safetensors RMBG 3.0 RMBG-3.0-fp8.safetensors RMBG-3.0-nvfp4.safetensors rmbg3_int8_convrot.safetensors Qwen3-VL 4B FLUX.2 VAE BiRefNet-general-epoch_244.pth"],
                     &terms,
                 ),
                 None => match models.get(id) {

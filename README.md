@@ -24,7 +24,11 @@ Open **Settings → Diagnostics** or run `iw doctor` to check the local files, G
 
 ## Image Edit
 
-Choose **RMBG 2.0** or **BiRefNet** under **Model Settings → Background Removal**. The choice is saved automatically. With no saved choice, ImageWorker prefers RMBG 2.0 when available. Open an image and click **Remove BG** next to **Resize** to save a new transparent PNG at its original resolution. Place either or both files in the model folder under `RMBG/RMBG2.safetensors` and `RMBG/BiRefNet-general-epoch_244.pth`. Check both files under **Model Settings** below **FILM 2×**. Background removal runs the Swin-L encoder and deformable decoder in iw-sr.dll and requires cuDNN 9 for CUDA 13.
+Choose a model under **Model Settings → Background Removal**. The selection is saved automatically and defaults to RMBG 2.0 when available. Open an image and click **Remove BG** next to **Resize** to save a transparent PNG at the original resolution. Existing transparency is preserved.
+
+- **RMBG 2.0** and **BiRefNet** use the native CUDA backend in iw-sr.dll with cuDNN 9 for CUDA 13. Install either `RMBG/RMBG2.safetensors` or `RMBG/BiRefNet-general-epoch_244.pth`.
+- **RMBG 3.0** uses the native Fibo2 CUDA engine in stable-diffusion.dll. NVFP4 weights stay packed in ggml blocks for native Blackwell W4A4 matrix multiplication. The first image loads the models, and subsequent images reuse them until the worker exits or switches models.
+- Install one of `RMBG/RMBG-3.0-fp8.safetensors`, `RMBG/RMBG-3.0-nvfp4.safetensors`, or `RMBG/rmbg3_int8_convrot.safetensors` together with both `text_encoders/qwen3vl_4b_int8_convrot.safetensors` and `vae/flux2-vae.safetensors` under the model folder.
 
 Editing works on the whole image, a rectangle, or a painted mask. For edit models, a prompt rewritten by **Enhance** works better than a short, simple prompt.
 
@@ -195,6 +199,16 @@ Filters with a job ID run in the background by default. If a prior stage fails o
 To use another model folder, set `"args": ["--root", "D:/ComfyUI/models", "mcp"]`. Reconnect the MCP server after changing models or presets.
 
 ## Memory and Speed
+
+### RMBG 3.0 benchmark
+
+Use the [Alpha Matting low-resolution training set](https://static.alphamatting.com/datasets.html) with the matching ground-truth archive. After building, put CUDA and cuDNN on PATH. The benchmark uses Python, Pillow and NumPy for evaluation. ImageWorker performs inference in the native background worker.
+
+```powershell
+python tests/benchmark-rmbg.py D:/models input_training_lowres.zip gt_training_lowres.zip > rmbg.csv
+```
+
+Each model runs the first image once to measure startup, then processes all 27 images with the same worker. Times include input decoding and PNG saving. The CSV records mean absolute alpha error on a 0–1 scale across the whole image and across pixels with fractional ground-truth alpha. Foreground IoU uses a 0.5 threshold.
 
 ### VAE acceleration
 
