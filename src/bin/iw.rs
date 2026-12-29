@@ -128,7 +128,7 @@ enum Cmd {
     },
     /// List video upscaler model IDs
     VideoUpscalers,
-    /// Upscale a video with Kandinsky VSR or an ESRGAN/SRVGG/MoSR model (MP4)
+    /// Upscale a video with Kandinsky VSR or an ESRGAN/SRVGG/MoSR/DAT/HAT model (MP4)
     VideoUpscale(VideoArgs),
     /// Double the frame rate of an existing video with FILM (MP4)
     VideoInterpolate(VideoArgs),
@@ -1016,11 +1016,11 @@ fn tools() -> Value {
         }
     });
     let mut video_upscale_schema = video_schema.clone();
-    video_upscale_schema["properties"]["model"] = json!({"type":"string","description":"ID from video_upscalers. Omit for kandinsky-vsr (temporal 2x); ESRGAN/SRVGG/MoSR upscales each frame with its image model."});
-    video_upscale_schema["properties"]["scale"] = json!({"type":"number","minimum":0,"maximum":8,"description":"ESRGAN/SRVGG/MoSR total scale; 0 or omitted uses native scale. Kandinsky VSR accepts only 2x (or omitted/0)."});
+    video_upscale_schema["properties"]["model"] = json!({"type":"string","description":"ID from video_upscalers. Omit for kandinsky-vsr (temporal 2x); ESRGAN/SRVGG/MoSR/DAT/HAT upscales each frame with its image model."});
+    video_upscale_schema["properties"]["scale"] = json!({"type":"number","minimum":0,"maximum":8,"description":"ESRGAN/SRVGG/MoSR/DAT/HAT total scale; 0 or omitted uses native scale. Kandinsky VSR accepts only 2x (or omitted/0)."});
     json!({"tools":[
-        {"name":"video_upscale","description":"Upscale an existing video with Kandinsky VSR (default 2x) or an ESRGAN/SRVGG/MoSR model from video_upscalers. Same frame count and average fps; H.264 MP4 with optional AAC audio. Requires FFmpeg and ffprobe and the chosen local model. Use background:true and job_status for long clips. Returns path, width, height and frame_rate.","inputSchema":video_upscale_schema},
-        {"name":"video_upscalers","description":"List video upscaler IDs: kandinsky-vsr and installed ESRGAN/SRVGG/MoSR models.","inputSchema":empty},
+        {"name":"video_upscale","description":"Upscale an existing video with Kandinsky VSR (default 2x) or an ESRGAN/SRVGG/MoSR/DAT/HAT model from video_upscalers. Same frame count and average fps; H.264 MP4 with optional AAC audio. Requires FFmpeg and ffprobe and the chosen local model. Use background:true and job_status for long clips. Returns path, width, height and frame_rate.","inputSchema":video_upscale_schema},
+        {"name":"video_upscalers","description":"List video upscaler IDs: kandinsky-vsr and installed ESRGAN/SRVGG/MoSR/DAT/HAT models.","inputSchema":empty},
         {"name":"video_interpolate","description":"Interpolate an existing video with local FILM: 2x frame count and average fps, unchanged dimensions. Requires film_net_fp32.pt in the model folder, FFmpeg and ffprobe. H.264 MP4 with optional AAC audio. Use background:true and job_status for long clips. Returns path, width, height and frame_rate.","inputSchema":video_schema},
         {"name":"models","description":"List model IDs, families, output type and input modes. edit matches the studio edit badge (reference-image or inpaint models). Choose missing: []. Use model_details for settings.","inputSchema":empty},
         {"name":"model_details","description":"Get one model's capabilities, defaults and saved settings.","inputSchema":{

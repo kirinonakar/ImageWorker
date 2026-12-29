@@ -784,6 +784,13 @@ impl Engine {
             let pixels = self.upscale_diffusion(&ups.path, vae, image, factor, vram)?;
             return Ok((pixels, factor as f32));
         }
+        if matches!(crate::upscaler_architecture(&ups.path), Some(("dat" | "hat", _))) {
+            let scale = if ups.scale == 0. { 4. } else { ups.scale };
+            let mut model = video_cudnn::TiledModel::new(
+                &ups.path, image.width(), image.height(), scale, sysmon::available_vram().unwrap_or_default(), true,
+            )?;
+            return Ok((model.frame(&image, true)?, scale));
+        }
         if (0.0..=4.0).contains(&ups.scale)
             && std::env::var("IW_ESRGAN_CUDNN").as_deref() != Ok("0")
             && std::env::var("IW_ESRGAN_LEGACY").as_deref() != Ok("1")
@@ -1329,12 +1336,34 @@ pub fn video_esrgan_worker(path: &Path, scale: f32, w: u32, h: u32) -> Result<()
     ensure!((1..=8192).contains(&w) && (1..=8192).contains(&h), "Unsupported video dimensions");
     eprintln!("phase loading");
     ensure!((0.0..=8.0).contains(&scale), "Invalid upscale scale");
-    let esrgan = crate::upscaler_architecture(path).is_some_and(|(arch, _)| matches!(arch, "esrgan" | "srvgg"));
+    let architecture = crate::upscaler_architecture(path);
+    let esrgan = matches!(architecture, Some(("esrgan" | "srvgg", _)));
     let legacy = std::env::var("IW_ESRGAN_LEGACY").as_deref() == Ok("1");
     let free = sysmon::available_vram();
     let mut stdin = std::io::stdin().lock();
     let mut count = 0;
     let mut replay = Vec::new();
+    if matches!(architecture, Some(("dat" | "hat", _))) {
+        let scale = if scale == 0. { 4. } else { scale };
+        let (tw, th) = scaled_dimensions(w, h, scale)?;
+        ensure!(tw <= 8192 && th <= 8192, "Video output too large: {tw}x{th}");
+        let mut model = video_cudnn::TiledModel::new(path, w, h, scale, free.unwrap_or_default(), true)?;
+        eprintln!("size {tw} {th}");
+        eprintln!("phase first_window");
+        let mut output = std::io::stdout().lock();
+        let mut frame = image::RgbImage::new(w, h);
+        loop {
+            let raw = frame.as_mut();
+            if stdin.read(&mut raw[..1])? == 0 { break; }
+            stdin.read_exact(&mut raw[1..]).context("Incomplete RGB video frame")?;
+            output.write_all(model.frame(&frame, false)?.as_raw())?;
+            output.flush()?;
+            count += 1;
+            eprintln!("frame {count}");
+        }
+        ensure!(count > 0, "No video frames");
+        return Ok(());
+    }
     if esrgan && !legacy && scale <= 4.
         && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("safetensors") || e.eq_ignore_ascii_case("pth"))
         && std::env::var("IW_ESRGAN_CUDNN").as_deref() != Ok("0")

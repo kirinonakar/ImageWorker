@@ -55,27 +55,41 @@ impl Model {
             .and_then(|s| s.parse().ok());
         let batch = batch_size(pixels, free, requested);
         ensure!(batch > 0, "Insufficient cuDNN workspace");
-        let model = Self::create(path, w, h, batch)?;
+        let model = Self::create(path, w, h, batch, false)?;
         eprintln!("video cuDNN FP16 batch {batch}");
         Ok(model)
     }
 
-    fn create(path: &Path, w: u32, h: u32, batch: usize) -> Result<Self> {
+    fn create(path: &Path, w: u32, h: u32, batch: usize, transformer: bool) -> Result<Self> {
         let pixels = w as usize * h as usize;
         ensure!(
-            path.metadata()?.len() <= 80 << 20,
+            path.metadata()?.len() <= (if transformer { 192 } else { 80 }) << 20,
             "Unsupported weight size"
         );
         #[cfg(not(test))]
         let dll = std::env::current_exe()?.with_file_name("iw-sr.dll");
         #[cfg(test)]
         let dll = std::path::absolute("target/release/iw-sr.dll")?;
-        let lib = unsafe { Library::new(dll)? };
+        let lib = unsafe {
+            Library::new(dll).context("Cannot load iw-sr.dll (requires CUDA and cuDNN)")?
+        };
         let bytes = std::fs::read(path)?;
         unsafe {
-            let create = *lib.get::<Create>(b"sr_create\0")?;
-            let run = *lib.get::<Run>(b"sr_run\0")?;
-            let free = *lib.get::<Free>(b"sr_free\0")?;
+            let create = *lib.get::<Create>(if transformer {
+                b"transformer_create\0".as_slice()
+            } else {
+                b"sr_create\0"
+            })?;
+            let run = *lib.get::<Run>(if transformer {
+                b"transformer_run\0".as_slice()
+            } else {
+                b"sr_run\0"
+            })?;
+            let free = *lib.get::<Free>(if transformer {
+                b"transformer_free\0".as_slice()
+            } else {
+                b"sr_free\0"
+            })?;
             let handle = create(
                 bytes.as_ptr(),
                 bytes.len(),
@@ -173,53 +187,175 @@ pub(super) fn upscale_image(
     scale: f32,
     free: u64,
 ) -> Result<image::RgbImage> {
-    use image::{GenericImage, GenericImageView, RgbImage};
     let (w, h) = image.dimensions();
-    let (nw, nh) = super::scaled_dimensions(w, h, 4.)?;
-    let (dw, dh) = super::scaled_dimensions(w, h, scale)?;
-    let (nx, ny, tw, th) = tile_grid(w, h, pixel_budget(free))?;
-    let model = Model::create(path, tw, th, 1)?;
-    eprintln!("image cuDNN FP16 {nx}x{ny} tiles");
-    let mut tile = RgbImage::new(tw * 4, th * 4);
-    let mut merged = (nx * ny > 1).then(|| RgbImage::new(nw, nh));
-    let mut input = merged.as_ref().map(|_| RgbImage::new(tw, th));
-    super::report("tiling", 0, (nx * ny).into());
-    for iy in 0..ny {
-        let y = iy * h / ny;
-        let sy = y.saturating_sub(64).min(h - th);
-        for ix in 0..nx {
-            let x = ix * w / nx;
-            let sx = x.saturating_sub(64).min(w - tw);
-            let src = if let Some(buf) = &mut input {
-                buf.copy_from(&*image.view(sx, sy, tw, th), 0, 0)?;
-                &*buf
+    TiledModel::new(path, w, h, scale, free, false)?.frame(image, true)
+}
+
+pub(super) struct TiledModel {
+    model: Model,
+    input: (u32, u32),
+    grid: (u32, u32, u32, u32),
+    transformer: bool,
+    resize: Option<VideoResize>,
+}
+
+impl TiledModel {
+    pub(super) fn new(
+        path: &Path,
+        w: u32,
+        h: u32,
+        scale: f32,
+        free: u64,
+        transformer: bool,
+    ) -> Result<Self> {
+        let native = super::scaled_dimensions(w, h, 4.)?;
+        let target = super::scaled_dimensions(w, h, scale)?;
+        // FP32 window attention needs a larger workspace than the FP16 CNNs.
+        let budget = if transformer {
+            (free.saturating_sub(2 << 30) / 36000).clamp(65536, 262144) as usize
+        } else {
+            pixel_budget(free)
+        };
+        let mut grid = tile_grid(w, h, budget)?;
+        if transformer {
+            // Keep window origins aligned even on the last row and column.
+            grid.2 -= (32 - (w - grid.2) % 32) % 32;
+            grid.3 -= (32 - (h - grid.3) % 32) % 32;
+        }
+        let (nx, ny, tw, th) = grid;
+        let model = Model::create(path, tw, th, 1, transformer)?;
+        let resize = if native == target {
+            None
+        } else {
+            Some(VideoResize::new(native.0, native.1, target.0, target.1)?)
+        };
+        eprintln!(
+            "{} {nx}x{ny} tiles",
+            if transformer {
+                "Transformer FP32"
             } else {
-                image
-            };
-            // Model dimensions are fixed at construction, with packed RGB24
-            // input and exactly 16 output pixels per input pixel.
-            ensure!(
-                unsafe { (model.run)(model.handle, src.as_ptr(), tile.as_mut_ptr(), 1) } != 0,
-                "Image inference failed"
-            );
-            if let Some(dst) = &mut merged {
-                let cw = (ix + 1) * w / nx - x;
-                let ch = (iy + 1) * h / ny - y;
-                dst.copy_from(
-                    &*tile.view((x - sx) * 4, (y - sy) * 4, cw * 4, ch * 4),
-                    x * 4,
-                    y * 4,
-                )?;
+                "image cuDNN FP16"
             }
-            super::report("tiling", (iy * nx + ix + 1).into(), (nx * ny).into());
+        );
+        Ok(Self {
+            model,
+            input: (w, h),
+            grid,
+            transformer,
+            resize,
+        })
+    }
+
+    pub(super) fn frame(
+        &mut self,
+        image: &image::RgbImage,
+        progress: bool,
+    ) -> Result<image::RgbImage> {
+        use image::{GenericImage, GenericImageView, RgbImage};
+        let (w, h) = self.input;
+        ensure!(
+            image.dimensions() == self.input,
+            "Unexpected input dimensions"
+        );
+        let (nw, nh) = (w * 4, h * 4);
+        let (nx, ny, tw, th) = self.grid;
+        let model = &self.model;
+        let origin = |start: u32, limit: u32| {
+            if self.transformer {
+                // Rounding the tile size down costs up to 31 context pixels.
+                // Center the remaining margin on a multiple of 32.
+                (start.saturating_sub(32) / 32 * 32).min(limit)
+            } else {
+                start.saturating_sub(64).min(limit)
+            }
+        };
+        let mut tile = RgbImage::new(tw * 4, th * 4);
+        let mut merged = (nx * ny > 1).then(|| RgbImage::new(nw, nh));
+        let mut input = merged.as_ref().map(|_| RgbImage::new(tw, th));
+        if progress {
+            super::report("tiling", 0, (nx * ny).into());
+        }
+        for iy in 0..ny {
+            let y = iy * h / ny;
+            let sy = origin(y, h - th);
+            for ix in 0..nx {
+                let x = ix * w / nx;
+                let sx = origin(x, w - tw);
+                let src = if let Some(buf) = &mut input {
+                    buf.copy_from(&*image.view(sx, sy, tw, th), 0, 0)?;
+                    &*buf
+                } else {
+                    image
+                };
+                // Model dimensions are fixed at construction, with packed RGB24
+                // input and exactly 16 output pixels per input pixel.
+                ensure!(
+                    unsafe { (model.run)(model.handle, src.as_ptr(), tile.as_mut_ptr(), 1) } != 0,
+                    "Image inference failed"
+                );
+                if let Some(dst) = &mut merged {
+                    let cw = (ix + 1) * w / nx - x;
+                    let ch = (iy + 1) * h / ny - y;
+                    if self.transformer {
+                        blend_tile(dst, &tile, (sx, sy), (x, y), (cw, ch));
+                    } else {
+                        dst.copy_from(
+                            &*tile.view((x - sx) * 4, (y - sy) * 4, cw * 4, ch * 4),
+                            x * 4,
+                            y * 4,
+                        )?;
+                    }
+                }
+                if progress {
+                    super::report("tiling", (iy * nx + ix + 1).into(), (nx * ny).into());
+                }
+            }
+        }
+
+        let pixels = merged.unwrap_or(tile);
+        if let Some(resize) = &mut self.resize {
+            resize.resize(&pixels)
+        } else {
+            Ok(pixels)
         }
     }
-    drop(model);
-    let pixels = merged.unwrap_or(tile);
-    if (nw, nh) == (dw, dh) {
-        Ok(pixels)
-    } else {
-        VideoResize::new(nw, nh, dw, dh)?.resize(&pixels)
+}
+// Global pooling and channel attention see different context in adjacent tiles.
+// Crossfade over 32 input pixels. The separable weights sum to one even at
+// four-tile corners, so the zero-initialized RGB output doubles as accumulator.
+fn blend_tile(
+    dst: &mut image::RgbImage,
+    tile: &image::RgbImage,
+    (sx, sy): (u32, u32),
+    (x, y): (u32, u32),
+    (cw, ch): (u32, u32),
+) {
+    let (left, top, right, bottom) = (x * 4, y * 4, (x + cw) * 4, (y + ch) * 4);
+    const M: u32 = 64;
+    let weight = |i: u32, lo: u32, hi: u32, limit: u32| {
+        if lo > 0 && i < lo + M {
+            i + M - lo
+        } else if hi < limit && i + M >= hi {
+            hi + M - i
+        } else {
+            2 * M
+        }
+    };
+    for j in top.saturating_sub(M)..(bottom + M).min(dst.height()) {
+        let wy = weight(j, top, bottom, dst.height());
+        for i in left.saturating_sub(M)..(right + M).min(dst.width()) {
+            let a = wy * weight(i, left, right, dst.width());
+            let src = tile.get_pixel(i - sx * 4, j - sy * 4);
+            let out = dst.get_pixel_mut(i, j);
+            if a == 4 * M * M {
+                *out = *src;
+                continue;
+            }
+            for k in 0..3 {
+                out[k] =
+                    out[k].saturating_add(((src[k] as u32 * a + 2 * M * M) / (4 * M * M)) as u8);
+            }
+        }
     }
 }
 
@@ -276,6 +412,23 @@ mod tests {
             diff as f64 / count as f64
         );
         Ok(())
+    }
+
+    #[test]
+    fn transformer_tile_blending_covers_edges_and_corners() {
+        use image::{Rgb, RgbImage};
+        let mut dst = RgbImage::new(512, 512);
+        let tile = RgbImage::from_pixel(384, 384, Rgb([32, 128, 224]));
+        for y in [0, 64] {
+            for x in [0, 64] {
+                blend_tile(&mut dst, &tile, (x / 2, y / 2), (x, y), (64, 64));
+            }
+        }
+        for pixel in dst.pixels() {
+            for (value, expected) in pixel.0.into_iter().zip([32, 128, 224]) {
+                assert!(value.abs_diff(expected) <= 2);
+            }
+        }
     }
 
     #[test]

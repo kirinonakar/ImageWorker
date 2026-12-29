@@ -22,7 +22,7 @@ pub(super) struct VideoArgs {
     /// Video upscaler ID (default kandinsky-vsr); video-upscale only
     #[arg(short, long)]
     model: Option<String>,
-    /// ESRGAN scale (0 = native); Kandinsky VSR is fixed at 2x
+    /// Per-frame upscale factor (0 = native); Kandinsky VSR is fixed at 2x
     #[arg(long)]
     scale: Option<f32>,
     // CLI uses the global --output-dir; MCP supplies this per call.
@@ -112,7 +112,7 @@ impl VideoArgs {
                 } else {
                     let cat = cfg.catalog()?;
                     let model = cat.upscaler(id)?;
-                    ensure!(model.video(), "Video upscaling requires an ESRGAN/SRVGG/MoSR model or kandinsky-vsr");
+                    ensure!(model.video(), "Video upscaling requires an ESRGAN/SRVGG/MoSR/DAT/HAT model or kandinsky-vsr");
                     VideoFilter::Esrgan { path: model.path.clone(), scale }
                 }
             }

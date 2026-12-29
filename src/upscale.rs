@@ -4,11 +4,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// An upscaler weight file that stable-diffusion.cpp can load.
+/// An upscaler weight file supported by ImageWorker.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Upscaler {
     pub path: PathBuf,
-    /// Architecture name detected from the weights: esrgan, srvgg, mosr or kandinsky.
+    /// Architecture name detected from the weights: esrgan, srvgg, mosr, dat, hat or kandinsky.
     pub arch: String,
     /// FLUX VAE used by diffusion upscalers (Kandinsky ImageSR).
     #[serde(default)]
@@ -21,7 +21,7 @@ impl Upscaler {
     }
     /// Frame-local native upscalers suitable for a streamed video.
     pub fn video(&self) -> bool {
-        matches!(self.arch.as_str(), "esrgan" | "srvgg" | "mosr")
+        matches!(self.arch.as_str(), "esrgan" | "srvgg" | "mosr" | "dat" | "hat")
     }
 }
 /// Upscale pass resolved for one job.
@@ -92,7 +92,48 @@ pub(crate) fn kandinsky_short_schedule(path: &Path) -> bool {
     safetensors_header(path).and_then(|h| h["time_embed_table"]["shape"][0].as_u64()) == Some(19)
 }
 
-/// Mirrors the image upscalers bundled stable-diffusion.cpp can load.
+/// Restrict the native transformer path to the x4 layouts implemented in sr/transformer.cu.
+fn transformer_header(h: &serde_json::Value) -> Option<&'static str> {
+    let shape = |key: &str, dims: &[u32]| {
+        h[key]["dtype"] == "F32" && h[key]["shape"] == serde_json::json!(dims)
+    };
+    if !shape("conv_first.weight", &[180, 3, 3, 3])
+        || !shape("conv_last.weight", &[3, 64, 3, 3])
+        || !shape("upsample.0.weight", &[256, 64, 3, 3])
+        || !shape("upsample.2.weight", &[256, 64, 3, 3])
+        || !h["upsample.4.weight"].is_null()
+        || !h["layers.6.conv.weight"].is_null()
+    {
+        return None;
+    }
+    let (arch, group) = if shape("before_RG.1.weight", &[180])
+        && shape("layers.0.blocks.0.attn.attns.0.rpe_biases", &[945, 2])
+        && shape("layers.0.blocks.1.attn.temperature", &[6, 1, 1])
+        && shape("layers.0.blocks.0.ffn.fc1.weight", &[720, 180])
+    {
+        ("dat", "")
+    } else if shape("patch_embed.norm.weight", &[180])
+        && shape("layers.0.residual_group.overlap_attn.relative_position_bias_table", &[1521, 6])
+        && shape("layers.0.residual_group.blocks.0.attn.relative_position_bias_table", &[961, 6])
+        && shape("layers.0.residual_group.blocks.0.conv_block.cab.0.weight", &[60, 180, 3, 3])
+    {
+        ("hat", "residual_group.")
+    } else {
+        return None;
+    };
+    for i in 0..6 {
+        let prefix = format!("layers.{i}.{group}blocks.");
+        if !shape(&format!("layers.{i}.conv.weight"), &[180, 180, 3, 3])
+            || !h[format!("{prefix}6.norm1.weight")].is_null()
+            || !(0..6).all(|j| shape(&format!("{prefix}{j}.attn.qkv.weight"), &[540, 180]))
+        {
+            return None;
+        }
+    }
+    Some(arch)
+}
+
+/// Detect an image upscaler supported by the bundled backends.
 /// Returns the architecture name and whether it is a diffusion upscaler.
 pub fn upscaler_architecture(path: &Path) -> Option<(&'static str, bool)> {
     if let Some(header) = safetensors_header(path) {
@@ -104,6 +145,9 @@ pub fn upscaler_architecture(path: &Path) -> Option<(&'static str, bool)> {
                 .any(|key| key.starts_with("visual_transformer_blocks.0."))
         {
             return Some(("kandinsky", true));
+        }
+        if let Some(arch) = transformer_header(&header) {
+            return Some((arch, false));
         }
         if srvgg_header(&header) {
             return Some(("srvgg", false));
@@ -133,6 +177,44 @@ pub fn upscaler_architecture(path: &Path) -> Option<(&'static str, bool)> {
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+
+    #[test]
+    fn transformer_detection_requires_supported_x4_layout() {
+        for (arch, group) in [("dat", ""), ("hat", "residual_group.")] {
+            let mut h = json!({});
+            let mut add = |key: &str, dims: &[u32]| {
+                h[key] = json!({"dtype":"F32", "shape":dims});
+            };
+            add("conv_first.weight", &[180, 3, 3, 3]);
+            add("conv_last.weight", &[3, 64, 3, 3]);
+            for i in [0, 2] {
+                add(&format!("upsample.{i}.weight"), &[256, 64, 3, 3]);
+            }
+            for i in 0..6 {
+                add(&format!("layers.{i}.conv.weight"), &[180, 180, 3, 3]);
+                for j in 0..6 {
+                    add(&format!("layers.{i}.{group}blocks.{j}.attn.qkv.weight"), &[540, 180]);
+                }
+            }
+            if arch == "dat" {
+                add("before_RG.1.weight", &[180]);
+                add("layers.0.blocks.0.attn.attns.0.rpe_biases", &[945, 2]);
+                add("layers.0.blocks.1.attn.temperature", &[6, 1, 1]);
+                add("layers.0.blocks.0.ffn.fc1.weight", &[720, 180]);
+            } else {
+                add("patch_embed.norm.weight", &[180]);
+                add("layers.0.residual_group.overlap_attn.relative_position_bias_table", &[1521, 6]);
+                add("layers.0.residual_group.blocks.0.attn.relative_position_bias_table", &[961, 6]);
+                add("layers.0.residual_group.blocks.0.conv_block.cab.0.weight", &[60, 180, 3, 3]);
+            }
+            assert_eq!(transformer_header(&h), Some(arch));
+            h["layers.6.conv.weight"] = json!({});
+            assert_eq!(transformer_header(&h), None);
+            h.as_object_mut().unwrap().remove("layers.6.conv.weight");
+            h["upsample.2.weight"]["dtype"] = json!("F16");
+            assert_eq!(transformer_header(&h), None);
+        }
+    }
 
     fn fixture(last: usize) -> Value {
         let mut weights = serde_json::Map::new();
