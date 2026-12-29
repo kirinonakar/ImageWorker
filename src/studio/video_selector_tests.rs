@@ -149,7 +149,7 @@ fn video_upscaler_selector_dispatches_only_on_run_and_keeps_image_preset() -> Re
     assert_eq!(image_model.size.height, open.size.height);
     let folder = tmp.path().join("RMBG");
     std::fs::create_dir(&folder)?;
-    std::fs::write(folder.join("BiRefNet_model.onnx"), [])?;
+    std::fs::write(folder.join("BiRefNet-general-epoch_244.pth"), [])?;
     let remove = rects(&mut app, &[0x293240, 0x3b475a])?.into_iter()
         .find(|b| b.origin.y >= image_model.origin.y && b.origin.x > px(322.) && b.size == size(px(84.), px(34.)))
         .context("background removal button")?;

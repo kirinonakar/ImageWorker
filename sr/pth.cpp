@@ -7,7 +7,25 @@
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
+#define NOMINMAX
+#include <windows.h>
+#include <bcrypt.h>
+#pragma comment(lib, "bcrypt.lib")
 using namespace std;
+
+// The epoch_244 archive has a stale CRC for data.pkl only. Accept exactly
+// this metadata, still requiring normal ZIP checks on every weight.
+static bool epoch244_metadata(const vector<uint8_t> &data) {
+    if (data.size() != 146885)
+        return false;
+    const uint8_t expected[] = {0x80, 0xae, 0x16, 0x63, 0x3d, 0xc1, 0xb7, 0xce, 0xad, 0x2b, 0xea,
+                                0x0e, 0x9d, 0x95, 0x1b, 0x53, 0x47, 0x3e, 0xb3, 0x87, 0x75, 0x91,
+                                0xac, 0x1b, 0x8b, 0x95, 0xb8, 0xb5, 0xec, 0x33, 0x20, 0xb4};
+    uint8_t digest[32];
+    return BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0, const_cast<PUCHAR>(data.data()),
+                      ULONG(data.size()), digest, sizeof(digest)) == 0 &&
+           memcmp(digest, expected, sizeof(digest)) == 0;
+}
 
 // Only used by the native pickle reader's opcode diagnostic.
 string sd_format(const char *fmt, ...) {
@@ -21,7 +39,8 @@ string sd_format(const char *fmt, ...) {
 
 // A catalog probe opens the ZIP directory and data.pkl only. Inference reads
 // just the selected state dict, even when the archive contains both EMA and raw weights.
-static nlohmann::json read_weights(zip_t *z, vector<uint8_t> *data, bool transformer) {
+static nlohmann::json read_weights(zip_t *z, vector<uint8_t> *data, bool transformer,
+                                   bool background = false) {
     if (!z || zip_entries_total(z) > (transformer ? 8192 : 4096))
         throw runtime_error("unsupported PyTorch archive");
     string prefix;
@@ -47,7 +66,8 @@ static nlohmann::json read_weights(zip_t *z, vector<uint8_t> *data, bool transfo
         if (!size || size > limit)
             throw runtime_error("unsupported entry size");
         vector<uint8_t> bytes(size);
-        if (zip_entry_noallocread(z, bytes.data(), size) != size)
+        if (zip_entry_noallocread(z, bytes.data(), size) != size &&
+            !(background && name == "data.pkl" && epoch244_metadata(bytes)))
             throw runtime_error("invalid " + name);
         zip_entry_close(z);
         return bytes;
@@ -68,10 +88,10 @@ static nlohmann::json read_weights(zip_t *z, vector<uint8_t> *data, bool transfo
         throw runtime_error("unsupported model");
     nlohmann::json header = nlohmann::json::object();
     size_t offset = 0;
-    const size_t limit = (transformer ? 192u : 80u) << 20;
+    const size_t limit = background ? (1024u << 20) : (transformer ? 192u : 80u) << 20;
     const bool module = transformer && all_of(tensors.begin(), tensors.end(), [](const TensorStorage &t) {
-        return t.name.rfind("module.", 0) == 0;
-    });
+                            return t.name.rfind("module.", 0) == 0;
+                        });
     for (auto &t : tensors) {
         if (module)
             t.name.erase(0, 7);
@@ -80,14 +100,14 @@ static nlohmann::json read_weights(zip_t *z, vector<uint8_t> *data, bool transfo
                             t.name.find(".attn_mask") != string::npos))
             continue;
         const bool index = transformer && t.is_i64 && t.name.find("relative_position_index") != string::npos;
-        if ((!index && t.type != GGML_TYPE_F32) || t.is_f64 || t.n_dims < 1 || t.n_dims > 4 || t.storage_key.empty() ||
-            header.contains(t.name))
+        if ((!index && t.type != GGML_TYPE_F32) || t.is_f64 || t.n_dims < 1 || t.n_dims > 4 ||
+            t.storage_key.empty() || header.contains(t.name))
             throw runtime_error("unsupported PTH tensor");
         t.reverse_ne();
         vector<int64_t> shape(t.ne, t.ne + t.n_dims);
         size_t bytes = index ? 8 : 4;
         for (auto d : shape) {
-            if (d <= 0 || d > 4096 || bytes > (8 << 20) / d)
+            if (d <= 0 || d > (background ? 8192 : 4096) || bytes > ((background ? 64 : 8) << 20) / d)
                 throw runtime_error("invalid PTH shape");
             bytes *= d;
         }
@@ -102,8 +122,8 @@ static nlohmann::json read_weights(zip_t *z, vector<uint8_t> *data, bool transfo
             data->resize(offset);
             data->insert(data->end(), raw.begin(), raw.end());
         }
-        header[t.name] = {{"dtype", index ? "I64" : "F32"}, {"shape", shape},
-                          {"data_offsets", {offset, offset + bytes}}};
+        header[t.name] = {
+            {"dtype", index ? "I64" : "F32"}, {"shape", shape}, {"data_offsets", {offset, offset + bytes}}};
         offset += bytes;
     }
     return header;
@@ -127,6 +147,15 @@ vector<uint8_t> read_pth(const uint8_t *file, size_t len) {
     vector<uint8_t> data;
     data.reserve(len);
     auto header = read_weights(z, &data, false);
+    return serialize_weights(header, data);
+}
+
+vector<uint8_t> read_background_pth(const uint8_t *file, size_t len) {
+    unique_ptr<zip_t, decltype(&zip_stream_close)> archive(
+        zip_stream_open(reinterpret_cast<const char *>(file), len, 0, 'r'), zip_stream_close);
+    vector<uint8_t> data;
+    data.reserve(len);
+    auto header = read_weights(archive.get(), &data, true, true);
     return serialize_weights(header, data);
 }
 

@@ -72,7 +72,7 @@ pub struct Config {
     /// Last megapixel size entered in the editor toolbar resize field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resize_mp: Option<f32>,
-    /// ONNX file name under RMBG. Empty selects the first installed model.
+    /// Background model file name under RMBG. Empty selects the first installed model.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub background_model: String,
 }

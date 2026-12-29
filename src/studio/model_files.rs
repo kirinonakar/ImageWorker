@@ -220,7 +220,7 @@ impl Studio {
                     &terms,
                 ),
                 Some(Package::Background) => sidebar::matches_search(
-                    [id, "배경 제거 배경제거 RMBG 2.0 1RMBG2_model.onnx BiRefNet_model.onnx"],
+                    [id, "배경 제거 배경제거 RMBG 2.0 RMBG2.safetensors BiRefNet-general-epoch_244.pth"],
                     &terms,
                 ),
                 None => match models.get(id) {
@@ -486,7 +486,7 @@ fn video_model_rows_switch_right_form() -> Result<()> {
             click(&mut app, choice.center())?;
             handle.update(&mut app, |s, _, _| {
                 let cfg: Config = serde_json::from_value(serde_json::to_value(&s.cfg).unwrap()).unwrap();
-                assert_eq!(cfg.background_model, "BiRefNet_model.onnx");
+                assert_eq!(cfg.background_model, "BiRefNet-general-epoch_244.pth");
                 assert!(background::ModelKind::selected(&cfg) == Some(background::ModelKind::BiRefNet));
             })?;
         }

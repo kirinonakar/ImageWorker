@@ -24,7 +24,7 @@ Open **Settings → Diagnostics** or run `iw doctor` to check the local files, G
 
 ## Image Edit
 
-Choose **RMBG 2.0** or **BiRefNet** under **Model Settings → Background Removal**. The choice is saved automatically. With no saved choice, ImageWorker prefers RMBG 2.0 when available. Open an image and click **Remove BG** next to **Resize** to save a new transparent PNG at its original resolution. Place either or both files in the model folder under `RMBG/1RMBG2_model.onnx` and `RMBG/BiRefNet_model.onnx`. Check both files under **Model Settings** below **FILM 2×**. Background removal uses the bundled ONNX Runtime CUDA provider and requires cuDNN 9 for CUDA 13.
+Choose **RMBG 2.0** or **BiRefNet** under **Model Settings → Background Removal**. The choice is saved automatically. With no saved choice, ImageWorker prefers RMBG 2.0 when available. Open an image and click **Remove BG** next to **Resize** to save a new transparent PNG at its original resolution. Place either or both files in the model folder under `RMBG/RMBG2.safetensors` and `RMBG/BiRefNet-general-epoch_244.pth`. Check both files under **Model Settings** below **FILM 2×**. Background removal runs the Swin-L encoder and deformable decoder in iw-sr.dll and requires cuDNN 9 for CUDA 13.
 
 Editing works on the whole image, a rectangle, or a painted mask. For edit models, a prompt rewritten by **Enhance** works better than a short, simple prompt.
 

@@ -71,8 +71,8 @@ impl Package {
             Self::Background => background::ModelKind::ALL.into_iter().map(|(kind, title)| {
                 use background::ModelKind;
                 let (size, hash) = match kind {
-                    ModelKind::Rmbg => (1_024_331_469, "5b486f08200f513f460da46dd701db5fbb47d79b4be4b708a19444bcd4e79958"),
-                    ModelKind::BiRefNet => (972_666_916, "58f621f00f5d756097615970a88a791584600dcf7c45b18a0a6267535a1ebd3c"),
+                    ModelKind::Rmbg => (884_878_856, "566ed80c3d95f87ada6864d4cbe2290a1c5eb1c7bb0b123e984f60f76b02c3a7"),
+                    ModelKind::BiRefNet => (885_082_437, "11341a6a1c12646627e8d28da025bfec8aad027929d377cbe8fd4759636cc77c"),
                 };
                 Weight { title, path: root.join("RMBG").join(kind.file()), size, hash, url: None }
             }).collect(),
@@ -443,8 +443,8 @@ impl Studio {
         let can_download = needed > 0 && files.iter().all(|file| file.url.is_some());
         panel
             .when(package == Package::Background, |p| {
-                p.child(label(t("각 모델은 개별 사용 가능합니다. ONNX 파일을 RMBG 폴더에 넣어 주세요.",
-                    "Each model works independently. Place the ONNX files in the RMBG folder.")))
+                p.child(label(t("각 모델은 개별 사용 가능합니다. safetensors 또는 PTH 파일을 RMBG 폴더에 넣어 주세요.",
+                    "Each model works independently. Place the safetensors or PTH files in the RMBG folder.")))
             })
             .child(
                 row()

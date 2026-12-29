@@ -36,4 +36,4 @@ pub use model_files::ModelFile;
 pub use paths::{file_stamp, home, unique_path, unique_path_avoiding};
 pub use request::Request;
 pub use settings::{DEFAULT_NEGATIVE, Lora, Settings, VIDEO_PIXEL_BUDGET};
-pub use upscale::{Upscale, Upscaler, upscaler_architecture};
+pub use upscale::{sr_library, Upscale, Upscaler, upscaler_architecture};

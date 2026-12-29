@@ -239,7 +239,7 @@ impl Session {
         self.image_request(&json!({ "upscale_job": job }), true, cancel, update)
     }
 
-    /// The GUI executable also hosts a dedicated ONNX worker. Its DLL search
+    /// The GUI executable also hosts a dedicated background removal worker. Its DLL search
     /// path and lifetime follow the same CUDA setting as generation.
     pub fn remove_background(&mut self, job: &impl serde::Serialize, cancel: &AtomicBool) -> Result<()> {
         if !self.background {
@@ -460,8 +460,8 @@ fn background_worker_switches_cuda() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let stop = AtomicBool::new(false);
     for (cuda, model, name) in [
-        (PathBuf::new(), "Rmbg", "1RMBG2_model.onnx"),
-        (PathBuf::from(std::env::var_os("IW_TEST_CUDA").unwrap()), "BiRefNet", "BiRefNet_model.onnx"),
+        (PathBuf::new(), "Rmbg", "RMBG2.safetensors"),
+        (PathBuf::from(std::env::var_os("IW_TEST_CUDA").unwrap()), "BiRefNet", "BiRefNet-general-epoch_244.pth"),
     ] {
         session.set_cuda(cuda);
         assert!(!session.active());

@@ -20,5 +20,5 @@ if (!(Test-Path "$include/cudnn.h") -or !(Test-Path "$lib/cudnn.lib")) {
 }
 Write-Host "Building iw-sr.dll with $cuda and $include"
 & "$PSScriptRoot/build.cmd" $cuda $include $lib | Out-Host
-if ($LASTEXITCODE) { throw 'CUDA 13 / cuDNN upscale and FILM build failed' }
+if ($LASTEXITCODE) { throw 'CUDA 13 / cuDNN upscale, FILM and background removal build failed' }
 return $true

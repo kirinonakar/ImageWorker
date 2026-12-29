@@ -133,7 +133,7 @@ fn transformer_header(h: &serde_json::Value) -> Option<&'static str> {
     Some(arch)
 }
 
-pub(crate) fn sr_library() -> anyhow::Result<libloading::Library> {
+pub fn sr_library() -> anyhow::Result<libloading::Library> {
     let _cudnn = crate::cuda::cudnn()?;
     load_sr_dll()
 }

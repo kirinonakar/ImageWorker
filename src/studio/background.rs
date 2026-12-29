@@ -3,8 +3,7 @@ use image::{
     GrayImage,
     imageops::{self, FilterType},
 };
-use ort::{environment::Environment, session::Session, value::Tensor};
-use std::{path::Path, sync::OnceLock};
+use std::{ffi::c_void, path::Path};
 
 #[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) enum ModelKind {
@@ -18,8 +17,8 @@ impl ModelKind {
 
     pub(super) fn file(self) -> &'static str {
         match self {
-            Self::Rmbg => "1RMBG2_model.onnx",
-            Self::BiRefNet => "BiRefNet_model.onnx",
+            Self::Rmbg => "RMBG2.safetensors",
+            Self::BiRefNet => "BiRefNet-general-epoch_244.pth",
         }
     }
 
@@ -29,16 +28,17 @@ impl ModelKind {
                 cfg.root.join("RMBG").join(kind.file()).is_file()
             } else {
                 cfg.background_model == kind.file()
+                    || cfg.background_model
+                        == match kind {
+                            Self::Rmbg => "1RMBG2_model.onnx",
+                            Self::BiRefNet => "BiRefNet_model.onnx",
+                        }
             }
         })
     }
 
     fn alpha(self, x: f32) -> u8 {
-        // RMBG exports Sigmoid as part of its graph. BiRefNet ends with Conv.
-        let probability = match self {
-            Self::Rmbg => x,
-            Self::BiRefNet => 1. / (1. + (-x).exp()),
-        };
+        let probability = 1. / (1. + (-x).exp());
         (probability * 255.).round() as u8
     }
 }
@@ -92,20 +92,14 @@ impl Job {
         }
         let session = &mut cache.as_mut().unwrap().session;
         check()?;
-        let input = Tensor::from_array(([1, 3, SIDE, SIDE], data))?;
-        let outputs = session.run(ort::inputs![input])?;
+        let mut values = vec![0f32; SIDE * SIDE];
+        session.run(&data, &mut values)?;
         check()?;
-        let (shape, values) = outputs[0].try_extract_tensor::<f32>()?;
-        ensure!(
-            &shape[..] == [1, 1, SIDE as i64, SIDE as i64],
-            "Unexpected mask shape: {shape:?}"
-        );
         let mut mask = GrayImage::new(SIDE as u32, SIDE as u32);
-        for (a, &v) in mask.as_mut().iter_mut().zip(values) {
+        for (a, &v) in mask.as_mut().iter_mut().zip(&values) {
             ensure!(v.is_finite(), "Invalid mask");
             *a = self.model.alpha(v);
         }
-        drop(outputs);
         let mut pixels = source.into_rgba8();
         let mask = imageops::resize(
             &mask,
@@ -137,38 +131,63 @@ pub(crate) fn worker() -> Result<()> {
     Ok(())
 }
 
+type Run = unsafe extern "C" fn(*mut c_void, *const f32, *mut f32, *mut u8) -> i32;
+type Free = unsafe extern "C" fn(*mut c_void);
+struct Session {
+    handle: *mut c_void,
+    run: Run,
+    free: Free,
+    _library: libloading::Library,
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        unsafe { (self.free)(self.handle) }
+    }
+}
+fn native_error(buffer: &[u8]) -> String {
+    String::from_utf8_lossy(buffer.split(|&b| b == 0).next().unwrap()).into_owned()
+}
+impl Session {
+    fn run(&mut self, input: &[f32], mask: &mut [f32]) -> Result<()> {
+        ensure!(
+            input.len() == 3 * 1024 * 1024 && mask.len() == 1024 * 1024,
+            "Invalid mask buffers"
+        );
+        let mut error = [0u8; 512];
+        let ok = unsafe {
+            (self.run)(
+                self.handle,
+                input.as_ptr(),
+                mask.as_mut_ptr(),
+                error.as_mut_ptr(),
+            )
+        };
+        ensure!(ok != 0, "{}", native_error(&error));
+        Ok(())
+    }
+}
 fn session(path: &Path) -> Result<Session> {
-    let _cudnn = imageworker::cuda::cudnn()?;
-    static ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
-    #[cfg(test)]
-    let dll = std::path::absolute("target/release/onnxruntime.dll")?;
-    #[cfg(not(test))]
-    let dll = std::env::current_exe()?.with_file_name("onnxruntime.dll");
-    let env = ENV
-        .get_or_init(|| {
-            ort::init_from(&dll)
-                .map_err(|e| e.to_string())?
-                .with_telemetry(false)
-                .build()
-                .map_err(|e| e.to_string())
+    type Create = unsafe extern "C" fn(*const u8, usize, *mut u8) -> *mut c_void;
+    let library = imageworker::sr_library()?;
+    ensure!(
+        path.metadata()?.len() <= 1 << 30,
+        "Background checkpoint exceeds 1 GiB"
+    );
+    let bytes = std::fs::read(path)?;
+    let mut error = [0u8; 512];
+    unsafe {
+        let create = library.get::<Create>(b"bg_create")?;
+        let run = *library.get::<Run>(b"bg_run")?;
+        let free = *library.get::<Free>(b"bg_free")?;
+        let handle = create(bytes.as_ptr(), bytes.len(), error.as_mut_ptr());
+        ensure!(!handle.is_null(), "{}", native_error(&error));
+        Ok(Session {
+            handle,
+            run,
+            free,
+            _library: library,
         })
-        .as_ref()
-        .map_err(|e| anyhow::anyhow!("{}: {e}", dll.display()))?;
-    let cuda = ort::ep::CUDA::default()
-        .with_conv_algorithm_search(ort::ep::cuda::ConvAlgorithmSearch::Heuristic)
-        .build()
-        .error_on_failure();
-    let builder = Session::builder(env)?
-        .with_execution_providers([cuda])
-        .map_err(|e| anyhow::anyhow!("CUDA 13 / cuDNN 9: {e}"))?
-        .with_intra_threads(1)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-    #[cfg(test)]
-    let builder = builder
-        .with_profiling("target/rmbg-profile")
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-    let mut builder = builder;
-    Ok(builder.commit_from_file(path)?)
+    }
 }
 
 impl Studio {
@@ -217,15 +236,15 @@ impl Studio {
 
 #[core::prelude::v1::test]
 fn model_outputs() {
-    assert_eq!(ModelKind::Rmbg.alpha(0.), 0);
-    assert_eq!(ModelKind::Rmbg.alpha(1.), 255);
+    assert_eq!(ModelKind::Rmbg.alpha(0.), 128);
+    assert_eq!(ModelKind::Rmbg.alpha(10.), 255);
     assert_eq!(ModelKind::BiRefNet.alpha(0.), 128);
     assert_eq!(ModelKind::BiRefNet.alpha(-10.), 0);
     assert_eq!(ModelKind::BiRefNet.alpha(10.), 255);
 }
 
 #[core::prelude::v1::test]
-#[ignore = "requires RMBG_DIR and ONNX Runtime in target/release"]
+#[ignore = "requires RMBG_DIR and iw-sr.dll in target/release"]
 fn local_models() -> Result<()> {
     let dir = PathBuf::from(std::env::var_os("RMBG_DIR").unwrap());
     let tmp = tempfile::tempdir()?;
@@ -247,21 +266,6 @@ fn local_models() -> Result<()> {
         job.output.set_extension("warm.png");
         job.run(&AtomicBool::new(false), &mut cache)?;
         eprintln!("{}: {:?}", model.file(), started.elapsed());
-        {
-            let file = cache.as_mut().unwrap().session.end_profiling()?;
-            let events: Vec<serde_json::Value> =
-                serde_json::from_reader(std::fs::File::open(&file)?)?;
-            let count = events
-                .iter()
-                .filter(|e| {
-                    e["args"]["provider"] == "CUDAExecutionProvider"
-                        && e["args"]["op_name"] == "Conv"
-                })
-                .count();
-            eprintln!("CUDA Conv nodes: {count}");
-            assert!(count > 0);
-            std::fs::remove_file(file)?;
-        }
         let result = image::open(job.output)?.into_rgba8();
         let source = image::open(job.input)?.into_rgba8();
         assert_eq!(result.dimensions(), source.dimensions());

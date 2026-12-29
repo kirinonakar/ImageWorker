@@ -88,20 +88,6 @@ if (!(Test-Path $tok)) {
     if ($LASTEXITCODE) {throw "Missing MOSS tokenizer"}
 }
 if ((Get-FileHash $tok).Hash -ne '06B9509352D2AF50381AB2247E083B80D32D5C0ABA91C272CA9FF729B6A0E523') { throw 'Unexpected MOSS tokenizer content' }
-# CUDA ONNX Runtime for background removal. Keep the archive in the build tree.
-$ort='onnxruntime-win-x64-gpu_cuda13-1.31.0'
-$archive="target/$ort.zip"
-if (!(Test-Path $archive)) {
-    curl.exe -fsSL --retry 2 -o "$archive.part" "https://github.com/microsoft/onnxruntime/releases/download/v1.31.0/$ort.zip"
-    if ($LASTEXITCODE) { throw "ONNX Runtime download failed" }
-    Move-Item -LiteralPath "$archive.part" -Destination $archive -Force
-}
-if ((Get-FileHash $archive).Hash -ne 'D332CCF84ACB769A11364CDDD4E8D2992A168D16BE472D5BA70B279B644552F5') {
-    throw "Unexpected ONNX Runtime archive. Remove $archive and retry."
-}
-Expand-Archive -LiteralPath $archive -DestinationPath target/ort -Force
-$ortDlls = 'onnxruntime.dll','onnxruntime_providers_shared.dll','onnxruntime_providers_cuda.dll'
-foreach ($dll in $ortDlls) { Copy-Item "target/ort/$ort/lib/$dll" target/release/ }
 if ($Test) {
     cargo test --release --locked --features render-tests
     if ($LASTEXITCODE) {throw 'Test failure'}
@@ -111,9 +97,10 @@ cargo build --release --locked
 if ($LASTEXITCODE) { throw "Rust build failed" }
 New-Item -ItemType Directory -Force dist | Out-Null
 Copy-Item target/release/ImageWorker.exe,target/release/iw.exe,target/release/stable-diffusion.dll,$tok,LICENSE,README.md dist/
-foreach ($dll in $ortDlls) { Copy-Item "target/release/$dll" dist/ }
-Copy-Item "target/ort/$ort/LICENSE" dist/LICENSE-onnxruntime.txt
-Copy-Item "target/ort/$ort/ThirdPartyNotices.txt" dist/ThirdPartyNotices-onnxruntime.txt
+# Clean up legacy background removal libraries on upgrades.
+foreach ($file in 'onnxruntime.dll','onnxruntime_providers_shared.dll','onnxruntime_providers_cuda.dll','LICENSE-onnxruntime.txt','ThirdPartyNotices-onnxruntime.txt') {
+    if (Test-Path -LiteralPath "dist/$file") { Remove-Item -LiteralPath "dist/$file" }
+}
 Copy-Item target/release/iw-vsr.exe dist/
 if ($withSr) { Copy-Item target/release/iw-sr.dll dist/ }
 Copy-Item native/vsr/third_party/nlohmann/LICENSE.MIT dist/LICENSE-json.txt
