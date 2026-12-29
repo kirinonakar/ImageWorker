@@ -40,8 +40,11 @@ fn video_generation_inputs() -> Result<()> {
     let clip = media::ReferenceVideo::decode(&path, 56, &cancel)?;
     let stride = 96 * 64 * 3;
     assert_eq!(clip.pixels.len(), stride * 22);
+    assert!(clip.audio.is_none());
     assert!(clip.pixels[0] > 200 && clip.pixels[21 * stride + 2] > 200);
-    assert_eq!(media::ReferenceVideo::decode(&path, 10, &cancel)?.pixels.len(), stride * 5);
+    let short = media::ReferenceVideo::decode(&path, 10, &cancel)?;
+    assert_eq!(short.pixels.len(), stride * 5);
+    assert!(short.pixels[0] > 200 && short.pixels[4 * stride + 2] > 200);
     let cat = h3_workflow_catalog(root)?;
     let cfg = Config::read_from(root)?;
     let mut request = Request {

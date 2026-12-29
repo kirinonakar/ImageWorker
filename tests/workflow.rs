@@ -259,6 +259,7 @@ fn mcp_generate_describes_reference_inputs() -> Result<()> {
     let input = props["input"]["description"].as_str().unwrap();
     assert!(input.contains("first reference (<Picture 1>)"));
     assert!(input.contains("<Video 1>"));
+    assert!(input.contains("<Audio 1>"));
     assert!(input.contains("not a URL or base64"));
     let refs = props["refs"]["description"].as_str().unwrap();
     assert!(refs.contains("up to 8 additional references"));

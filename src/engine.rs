@@ -272,10 +272,25 @@ impl Opts<'_> {
                 a.sd_tensor_free,
             );
             ensure!(!tensor.0.is_null(), "reference video tensor");
+            // SD_TENSOR_F32, contiguous stereo samples [channels, samples].
+            let sound = if let Some(bytes) = &clip.audio {
+                let shape = [2, (bytes.len() / 8) as i64];
+                let data = Owned(
+                    (a.sd_tensor_create)(4, 2, shape.as_ptr(), bytes.as_ptr(), bytes.len()),
+                    a.sd_tensor_free,
+                );
+                ensure!(!data.0.is_null(), "reference audio tensor");
+                Some(data)
+            } else {
+                None
+            };
             let video = Video {
                 data: tensor.0,
                 fps: 24,
-                audio: Audio { rate: 0, data: null_mut() },
+                audio: match &sound {
+                    Some(data) => Audio { rate: media::ReferenceVideo::RATE, data: data.0 },
+                    None => Audio { rate: 0, data: null_mut() },
+                },
             };
             a.check((a.sd_opt_set_videos)(self.1.0, c"ref_videos".as_ptr(), &video, 1))
         }

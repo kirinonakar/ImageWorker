@@ -31,7 +31,8 @@ Editing works on the whole image, a rectangle, or a painted mask. For edit model
 ### Input
 
 - **Open image or video** loads PNG, JPEG, WebP, or AVIF, or drag a file onto the window.
-- Open a single video such as MP4, MOV, MKV or WebM, or Ctrl-click an MP4 result thumbnail to use it as input. Pika/MiniMax-H3 REF2VA takes the opening segment at 24 fps, up to the output frame count rounded down to 5 + 17n frames. Refer to it as `<Video 1>` in the prompt. FL2VA and LTX 2.5 take the first and last frames. Wan I2V takes the first frame. Source audio is excluded. The same rules apply to CLI `--input` and MCP `input`. Requires FFmpeg.
+- Open a single video such as MP4, MOV, MKV or WebM, or Ctrl-click an MP4 result thumbnail to use it as input. FL2VA and LTX 2.5 take the first and last frames. Wan I2V takes the first frame. The same rules apply to CLI `--input` and MCP `input`.
+- Pika/MiniMax-H3 REF2VA samples `<Video 1>` evenly across the full clip, including both endpoints. The smaller of the output frame count and the clip length at 24 fps is rounded down to 5 + 17n frames. The first embedded audio track, if present, is automatically supplied as `<Audio 1>` at 32 kHz stereo, with tempo adjusted to the sampled reference duration. The model generates new audio. Requires FFmpeg and ffprobe.
 - For image models, **Match Input Size** applies the closest supported resolution to the source image. For video models, **Match Input Aspect Ratio** keeps the selected MP and fits the primary input's aspect ratio, subject to model alignment and video size limits.
 - **Source** and **Result** keep the same zoom level and pan position when you switch. **☑ Frame** hides or shows the selection rectangle.
 - Right-click drag pans the image, and the mouse wheel zooms around the cursor.

@@ -1049,7 +1049,7 @@ fn tools() -> Value {
             "type":"object","required":["model","prompt"],"additionalProperties":false,"properties":{
                 "model":{"type":"string"},"prompt":{"type":"string","minLength":1},
                 "negative":{"type":"string","description":"Blank uses default negative prompt."},
-                "input":{"type":"string","description":"Local path (prefer absolute, not a URL or base64). Image as edit source, first reference (<Picture 1>) or first frame. Supply a video alone for REF2VA (<Video 1>, opening clip at 24 fps, no audio), FL2VA/LTX (first and last frames), or Wan I2V (first frame). Input required for Wan I2V, omit for Wan T2V."},
+                "input":{"type":"string","description":"Local path (prefer absolute, not a URL or base64). Image as edit source, first reference (<Picture 1>) or first frame. Supply a video alone for REF2VA (<Video 1> sampled across the full clip, first embedded soundtrack as <Audio 1> when available), FL2VA/LTX (first and last frames), or Wan I2V (first frame). Input required for Wan I2V, omit for Wan T2V."},
                 "refs":{"type":"array","items":{"type":"string"},"description":"Local paths in order. Requires input. REF2VA: up to 8 additional references, refs[0] is <Picture 2>. FL2VA or LTX 2.5: at most one last-frame image. Other reference-image models: Ideogram46, QwenImage21, Flux3Klein, MiniMaxH3Image."},
                 "mask":{"type":"string","description":"Local mask path. White edits, black preserves, gray blends."},
                 "region":{"type":"array","items":{"type":"integer","minimum":0},"minItems":4,"maxItems":4,

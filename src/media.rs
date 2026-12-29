@@ -5,6 +5,8 @@ use anyhow::{Context, Result, bail, ensure};
 use std::{fs, path::{Path, PathBuf}, time::SystemTime};
 use image::{GrayImage, ImageDecoder, RgbImage, imageops::FilterType, metadata::Orientation};
 mod seam;
+mod reference_video;
+pub(crate) use reference_video::ReferenceVideo;
 pub(crate) mod video_color;
 #[cfg(test)]
 mod orientation_tests;
@@ -989,7 +991,7 @@ impl VideoStream {
         start: f32,
         track: Option<u64>,
         timed: bool,
-        reference_frames: Option<u32>,
+        reference_selection: Option<&str>,
     ) -> Result<Self> {
         let longest = info.width.max(info.height).max(1) as f32;
         let scale = (max_side as f32 / longest).min(1.);
@@ -1007,13 +1009,15 @@ impl VideoStream {
         cmd.arg("-i").arg(path);
         if let Some(index) = track {
             cmd.args(["-map", &format!("0:{index}")]);
+        } else if reference_selection.is_some() {
+            cmd.args(["-map", "0:V:0"]);
         } else {
             cmd.args(["-map", "0:v:0"]);
         }
         let mut filter = format!("scale={width}:{height}");
-        if let Some(count) = reference_frames {
-            cmd.args(["-frames:v", &count.to_string(), "-xerror"]);
-            filter = format!("fps=24,{filter}");
+        if let Some(selection) = reference_selection {
+            cmd.arg("-xerror");
+            filter = format!("select='{selection}',{filter}");
         }
         if timed {
             // Raw RGB has no timestamps. Read the PTS from the same decoder,
@@ -1092,42 +1096,6 @@ impl VideoStream {
             }
         }
         Ok(true)
-    }
-}
-
-pub(crate) struct ReferenceVideo {
-    pub width: u32,
-    pub height: u32,
-    pub pixels: Vec<u8>,
-}
-
-impl ReferenceVideo {
-    pub fn decode(path: &Path, frames: u32, cancel: &std::sync::atomic::AtomicBool) -> Result<Self> {
-        let info = video_info(path)?;
-        // H3 uses a 5 + 17n frame prefix at 24 fps. Bound the decode even for long files.
-        let count = 5 + frames.saturating_sub(5) / 17 * 17;
-        let mut stream = VideoStream::open_impl(path, &info, 1024, 0., None, false, Some(count))?;
-        let (width, height) = (stream.width, stream.height);
-        let stride = (width * height * 3) as usize;
-        let mut pixels = Vec::new();
-        for _ in 0..count {
-            ensure!(!cancel.load(std::sync::atomic::Ordering::Relaxed), "Cancelled");
-            let offset = pixels.len();
-            pixels.try_reserve(stride)?;
-            pixels.resize(offset + stride, 0);
-            if !stream.read_frame(&mut pixels[offset..])? {
-                pixels.truncate(offset);
-                break;
-            }
-        }
-        ensure!(stream.child.wait()?.success(), "FFmpeg reference video decode failed");
-        let available = pixels.len() / stride;
-        ensure!(available >= 5 && frames >= 5, "{}", crate::tr!(
-            "참조 동영상과 출력에 최소 5프레임(24 fps)이 필요합니다",
-            "Reference and output need at least 5 frames at 24 fps"
-        ));
-        pixels.truncate((5 + (available - 5) / 17 * 17) * stride);
-        Ok(Self { width, height, pixels })
     }
 }
 
