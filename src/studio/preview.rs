@@ -241,6 +241,8 @@ impl Studio {
         let cell_h = (grid_h / rows as f32).max(1.);
         let caption = 18_f32.min((cell_h - 5.).max(0.));
         let image_h = (cell_h - caption - 4.).max(1.);
+        let radius = 8_f32;
+        let border = 1_f32;
         let mut grid = column().w_full().gap(px(gap));
         let endpoints = self.accepts_end_frame();
         for (row_index, chunk) in paths.chunks(cols).enumerate() {
@@ -275,9 +277,14 @@ impl Studio {
                 } else {
                     format!("{name}  ·  {size}")
                 };
-                let scale = ((cell_w - 2.) / iw as f32).min((image_h - 2.) / ih as f32);
+                let inner_w = cell_w - 2. * border;
+                let inner_h = image_h - 2. * border;
+                let scale = (inner_w / iw as f32).min(inner_h / ih as f32);
                 let draw_w = (iw as f32 * scale.max(0.)).max(1.);
                 let draw_h = (ih as f32 * scale.max(0.)).max(1.);
+                // GPUI clips children to a rectangle. Keep inset images square when clear of the corners.
+                let inset = (inner_w - draw_w).max(inner_h - draw_h).max(0.) / 2.;
+                let image_radius = (radius - border - inset).max(0.);
                 let image = match frame {
                     Some(frame) => img(frame),
                     None => img(path.clone()),
@@ -296,14 +303,15 @@ impl Studio {
                                 .items_center()
                                 .justify_center()
                                 .overflow_hidden()
-                                .rounded(px(8.))
-                                .border_1()
+                                .rounded(px(radius))
+                                .border(px(border))
                                 .border_color(rgb(BORDER))
                                 .bg(rgb(PANEL))
                                 .child(
                                     image
                                         .w(px(draw_w))
                                         .h(px(draw_h))
+                                        .rounded(px(image_radius))
                                         .object_fit(ObjectFit::Contain),
                                 ),
                         )
@@ -319,4 +327,49 @@ impl Studio {
         }
         grid
     }
+}
+
+#[cfg(all(test, feature = "render-tests"))]
+#[core::prelude::v1::test]
+fn reference_gallery_corners() -> Result<()> {
+    use gpui_renderer_wgpu::WgpuHeadlessRenderer;
+
+    struct Gallery(Entity<Studio>);
+    impl Render for Gallery {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            // Two 100px square panels with a 10px gap and 22px for captions.
+            let paths = ["square.png".into(), "square.png".into()];
+            self.0.read(cx).reference_gallery(&paths, 210., 122.)
+        }
+    }
+
+    let mut app = HeadlessAppContext::with_platform(
+        gpui_platform::current_platform(true).text_system(),
+        Arc::new(()),
+        || Ok(Some(Box::new(WgpuHeadlessRenderer::new()?))),
+    );
+    let handle = app.open_window(size(px(210.), px(122.)), |_, cx| {
+        let studio = cx.new(|cx| {
+            let mut s = Studio::new(cx);
+            s.events.close();
+            let pixels = image::RgbaImage::from_pixel(98, 98, image::Rgba([255; 4]));
+            let frame = Arc::new(RenderImage::new(vec![image::Frame::new(pixels)]));
+            s.source_frame = Some(("square.png".into(), frame));
+            s
+        });
+        cx.new(|_| Gallery(studio))
+    })?;
+    app.run_until_parked();
+    let image = app.capture_screenshot(handle.into())?;
+    let scale = image.width() as f32 / 210.;
+    let at = |x: f32, y: f32| image.get_pixel((x * scale) as u32, (y * scale) as u32);
+    for left in [0., 110.] {
+        assert!(at(left + 50., 50.)[0] > 240);
+        for x in [1.5, 98.5] {
+            for y in [1.5, 98.5] {
+                assert!(at(left + x, y)[0] < 180, "image leaked at {left}+{x},{y}");
+            }
+        }
+    }
+    Ok(())
 }
