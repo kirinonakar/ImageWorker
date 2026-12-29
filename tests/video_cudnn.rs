@@ -2,7 +2,7 @@
 use anyhow::Result;
 use std::{
     fs,
-    process::{Command, Stdio},
+    process::Stdio,
 };
 
 #[test]
@@ -17,7 +17,7 @@ fn cudnn_batch_and_tail_match_tiled_frames() -> Result<()> {
         .collect();
     fs::write(&raw, input)?;
     let run = |enabled: &str| -> Result<Vec<u8>> {
-        let out = Command::new(env!("CARGO_BIN_EXE_iw"))
+        let out = imageworker::cuda::command(std::path::Path::new(env!("CARGO_BIN_EXE_iw")), &imageworker::Config::read()?.cuda)?
             .arg("esrgan-worker")
             .arg(&model)
             .args(["2", "160", "90"])

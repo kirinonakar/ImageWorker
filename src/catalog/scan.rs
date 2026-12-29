@@ -92,7 +92,7 @@ impl Catalog {
             .map(|(_, path)| path.clone());
         let sr = std::cell::OnceCell::new();
         for (id, p) in upscale_files {
-            if let Some((arch, diffusion)) = crate::upscale::probe_upscaler(&p, &sr) {
+            if let Some((arch, diffusion)) = crate::upscale::probe_upscaler(&p, &sr, Some(&cfg.cuda)) {
                 cat.upscalers.insert(
                     id,
                     Upscaler {

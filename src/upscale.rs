@@ -134,12 +134,34 @@ fn transformer_header(h: &serde_json::Value) -> Option<&'static str> {
 }
 
 pub(crate) fn sr_library() -> anyhow::Result<libloading::Library> {
+    let _cudnn = crate::cuda::cudnn()?;
+    load_sr_dll()
+}
+
+// PTH metadata reads do not run GPU kernels.
+fn load_sr_dll() -> anyhow::Result<libloading::Library> {
     use anyhow::Context;
     #[cfg(not(test))]
     let dll = std::env::current_exe()?.with_file_name("iw-sr.dll");
     #[cfg(test)]
     let dll = std::path::absolute("target/release/iw-sr.dll")?;
     unsafe { libloading::Library::new(dll).context("Cannot load iw-sr.dll (requires CUDA and cuDNN)") }
+}
+
+// Catalog scans run in the parent, outside the worker PATH. Resolve the DLL's
+// imports explicitly for the CPU-only PTH reader without changing process PATH.
+fn probe_library(cuda: Option<&Path>) -> Option<libloading::Library> {
+    let Some(cuda) = cuda else { return load_sr_dll().ok() };
+    let dirs = crate::cuda::runtime_dirs(cuda);
+    let load = |name: &str| {
+        let file = dirs.iter().filter(|d| d.is_absolute())
+            .map(|d| d.join(name)).find(|p| p.is_file())?;
+        unsafe { libloading::Library::new(file).ok() }
+    };
+    let _lt = load("cublasLt64_13.dll")?;
+    let _blas = load("cublas64_13.dll")?;
+    let _dnn = load("cudnn64_9.dll")?;
+    load_sr_dll().ok()
 }
 
 // The native reader only parses tensor metadata from the ZIP's data.pkl.
@@ -159,13 +181,14 @@ fn pth_transformer(path: &Path, lib: &libloading::Library) -> Option<&'static st
 /// Detect an image upscaler supported by the bundled backends.
 /// Returns the architecture name and whether it is a diffusion upscaler.
 pub fn upscaler_architecture(path: &Path) -> Option<(&'static str, bool)> {
-    probe_upscaler(path, &Default::default())
+    probe_upscaler(path, &Default::default(), None)
 }
 
 // Load the optional DLL once per scan, then release it with the catalog probe.
 pub(crate) fn probe_upscaler(
     path: &Path,
     sr: &std::cell::OnceCell<Option<libloading::Library>>,
+    cuda: Option<&Path>,
 ) -> Option<(&'static str, bool)> {
     if let Some(header) = safetensors_header(path) {
         let keys = header.as_object()?;
@@ -193,7 +216,7 @@ pub(crate) fn probe_upscaler(
     }
     let name = path.file_name()?.to_string_lossy().to_lowercase();
     if name.ends_with(".pth")
-        && let Some(lib) = sr.get_or_init(|| sr_library().ok()).as_ref()
+        && let Some(lib) = sr.get_or_init(|| probe_library(cuda)).as_ref()
         && let Some(arch) = pth_transformer(path, lib)
     {
         return Some((arch, false));

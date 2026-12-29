@@ -66,8 +66,7 @@ fn accelerated_worker(weights: &Path, width: i32, height: i32) -> Result<i32> {
     let pixels = (width as u64).next_multiple_of(64) * (height as u64).next_multiple_of(64);
     let free = crate::sysmon::available_vram().unwrap_or_default();
     ensure!(pixels <= 4_194_304 && free >= (2 << 30) + pixels * 3072, "Insufficient FILM workspace");
-    let dll = std::env::current_exe()?.with_file_name("iw-sr.dll");
-    let lib = unsafe { libloading::Library::new(dll)? };
+    let lib = crate::upscale::sr_library()?;
     type Filter = unsafe extern "C" fn(*const u8, usize, i32, i32) -> i32;
     let filter = unsafe { lib.get::<Filter>(b"film_filter")? };
     ensure!(weights.metadata()?.len() == FILM_BYTES, "Invalid FILM size");
@@ -311,7 +310,7 @@ impl VideoFilter {
             Self::Esrgan { path, scale } => {
                 ensure!((0.0..=8.0).contains(&scale), "Upscale scale must be between 0 and 8");
                 ensure!(path.is_file(), "Upscale model not found: {}", path.display());
-                let mut cmd = cuda_command(&exe.with_file_name("iw.exe"), cuda)?;
+                let mut cmd = crate::cuda::command(&exe.with_file_name("iw.exe"), cuda)?;
                 cmd.arg("esrgan-worker").arg(path).arg(scale.to_string());
                 run_filter(cmd, input, output, "esrgan", stop, progress)
             }
@@ -338,7 +337,7 @@ pub fn interpolate(
     progress: impl FnMut(String) -> bool + Send,
 ) -> Result<FilterOutput> {
     let weights = find_weights(root)?;
-    let mut cmd = cuda_command(exe, cuda)?;
+    let mut cmd = crate::cuda::command(exe, cuda)?;
     cmd.arg("film-worker").arg(weights);
     run_filter(cmd, input, output, "film", stop, progress)
 }
@@ -363,7 +362,7 @@ pub fn upscale(
     stop: &AtomicBool,
     progress: impl FnMut(String) -> bool + Send,
 ) -> Result<FilterOutput> {
-    let mut cmd = cuda_command(exe, cuda)?;
+    let mut cmd = crate::cuda::command(exe, cuda)?;
     // The native kernels expect the exact tensor layouts in the pinned release.
     // Reject partial downloads before mapping the weights in the worker.
     for (folder, name, size) in VSR_FILES {
@@ -387,21 +386,6 @@ pub fn upscale(
         cmd.arg(path);
     }
     run_filter(cmd, input, output, "vsr", stop, progress)
-}
-
-fn cuda_command(exe: &Path, cuda: &Path) -> Result<Command> {
-    let cuda = if cuda.as_os_str().is_empty() {
-        Path::new(crate::session::DEFAULT_CUDA)
-    } else {
-        cuda
-    };
-    let mut paths = vec![cuda.to_owned()];
-    paths.extend(std::env::split_paths(
-        &std::env::var_os("PATH").unwrap_or_default(),
-    ));
-    let mut cmd = Command::new(exe);
-    cmd.env("PATH", std::env::join_paths(paths)?);
-    Ok(cmd)
 }
 
 fn run_filter(

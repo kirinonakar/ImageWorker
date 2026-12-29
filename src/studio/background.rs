@@ -138,17 +138,7 @@ pub(crate) fn worker() -> Result<()> {
 }
 
 fn session(path: &Path) -> Result<Session> {
-    // cuDNN 9 has the same file name for CUDA 12 and 13.
-    let cudnn = unsafe { libloading::Library::new("cudnn64_9.dll") }
-        .context("CUDA 13 / cuDNN 9: cudnn64_9.dll")?;
-    let version =
-        unsafe { cudnn.get::<unsafe extern "C" fn() -> usize>(b"cudnnGetCudartVersion\0")?() };
-    ensure!(
-        version / 1000 == 13,
-        "cuDNN 9 for CUDA 13 required (found {version})"
-    );
-    #[cfg(test)]
-    eprintln!("cuDNN CUDA {version}");
+    let _cudnn = imageworker::cuda::cudnn()?;
     static ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
     #[cfg(test)]
     let dll = std::path::absolute("target/release/onnxruntime.dll")?;

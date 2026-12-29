@@ -182,13 +182,11 @@ fn esrgan_worker_writes_exact_rgb_on_tiled_video() -> Result<()> {
         pixel.copy_from_slice(&[(x % 251) as u8, (y % 247) as u8, (frame * 180 + 15) as u8]);
     }
     std::fs::write(&raw, data)?;
-    let mut paths = vec![std::path::PathBuf::from(imageworker::session::DEFAULT_CUDA)];
-    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
-    let env = std::env::join_paths(paths)?;
+    let cuda = imageworker::Config::read()?.cuda;
     for legacy in ["0", "1"] {
-        let out = std::process::Command::new("target/release/iw.exe")
+        let out = imageworker::cuda::command(std::path::Path::new("target/release/iw.exe"), &cuda)?
             .arg("esrgan-worker").arg(&model).args(["2", "480", "288"])
-            .env("PATH", &env).env("IW_ESRGAN_LEGACY", legacy)
+            .env("IW_ESRGAN_LEGACY", legacy)
             .stdin(std::process::Stdio::from(std::fs::File::open(&raw)?))
             .output()?;
         let log = String::from_utf8_lossy(&out.stderr);
@@ -223,7 +221,7 @@ fn film_cudnn_reuses_features_and_preserves_originals() -> Result<()> {
     }
     std::fs::write(&path, &raw)?;
     let run = |enabled: &str| -> Result<Vec<u8>> {
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_iw"))
+        let out = imageworker::cuda::command(std::path::Path::new(env!("CARGO_BIN_EXE_iw")), &imageworker::Config::read()?.cuda)?
             .arg("film-worker").arg(&weights)
             .arg(w.to_string()).arg(h.to_string())
             .env("IW_FILM_CUDNN", enabled)

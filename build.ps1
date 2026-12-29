@@ -79,12 +79,7 @@ if ($RebuildNative -or $patched -or !(Test-Path native/cuda/bin/stable-diffusion
 New-Item -ItemType Directory -Force target/release | Out-Null
 Copy-Item native/cuda/bin/stable-diffusion.dll target/release/
 & .\vsr\build.ps1 -RebuildNative:$RebuildNative
-# Optional video CNN backend. Uses the cuDNN installation paired with CUDA_PATH.
-$withSr = $env:CUDA_PATH -and (Test-Path "$env:CUDA_PATH/include/cudnn.h") -and (Test-Path "$env:CUDA_PATH/lib/x64/cudnn.lib")
-if ($withSr) {
-    & .\sr\build.cmd
-    if ($LASTEXITCODE) { throw "cuDNN video backend build failed" }
-}
+$withSr = & .\sr\build.ps1
 $tok='target/release/tokenizer_qwen3.5.json'
 if (!(Test-Path $tok)) {
     curl.exe -fsSL --retry 2 -o $tok https://huggingface.co/OpenMOSS-Team/MOSS-Image-Base/resolve/main/tokenizer/tokenizer.json

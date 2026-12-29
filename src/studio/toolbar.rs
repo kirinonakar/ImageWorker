@@ -204,7 +204,7 @@ impl Studio {
                 )
                 .when_some(scale_field, |r, f| {
                     r.child(toolbar_label(t("배율", "Scale")))
-                        .child(div().w(px(56.)).child(f))
+                        .child(div().w(px(40.)).child(f))
                 })
                 .child(
                     button(
@@ -224,7 +224,7 @@ impl Studio {
                 !video_open && self.input.is_some() && (self.source || !self.video_result),
                 |r| {
                     r.child(row().items_start().flex_none().child(toolbar_label("MP"))
-                        .child(div().w(px(56.)).child(self.resize_mp.clone()))
+                        .child(div().w(px(44.)).child(self.resize_mp.clone()))
                         .child(
                             button("resize-run", t("리사이즈", "Resize"), false).on_click(
                                 cx.listener(|s, _, _, cx| {

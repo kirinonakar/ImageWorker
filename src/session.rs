@@ -15,8 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 pub const IDLE: Duration = Duration::from_secs(600);
-pub const DEFAULT_CUDA: &str =
-    r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0\bin\x64";
+pub use crate::cuda::DEFAULT_CUDA;
 /// Read requests independently so cancellation can interrupt an active job.
 pub fn worker_input() -> (Arc<AtomicBool>, mpsc::Receiver<String>) {
     let cancel = Arc::new(AtomicBool::new(false));
@@ -175,43 +174,18 @@ impl Session {
     }
     pub(crate) fn worker_command(&self) -> Result<Command> {
         let exe = std::env::current_exe()?;
-        let cuda = if self.cuda.as_os_str().is_empty() {
-            PathBuf::from(DEFAULT_CUDA)
-        } else {
-            self.cuda.clone()
-        };
-        let mut paths = vec![cuda];
-        if self.background {
-            // NVIDIA installs cuDNN for multiple CUDA majors under identical DLL names.
-            // Keep the user's CUDA folder first, ahead of the system PATH.
-            if let Some(programs) = std::env::var_os("ProgramFiles") {
-                let root = PathBuf::from(programs).join("NVIDIA/CUDNN");
-                let installed = walkdir::WalkDir::new(root).max_depth(5)
-                    .into_iter().filter_map(Result::ok)
-                    .filter(|e| e.file_name() == "cudnn64_9.dll")
-                    .filter_map(|e| e.path().parent().map(|d| d.to_owned()))
-                    .filter(|d| d.parent().and_then(|v| v.file_name())
-                        .is_some_and(|v| v.to_string_lossy().starts_with("13.")))
-                    .max_by_key(|d| d.join("cudnn64_9.dll").metadata().and_then(|m| m.modified()).ok());
-                paths.extend(installed);
-            }
-        }
-        paths.extend(std::env::split_paths(
-            &std::env::var_os("PATH").unwrap_or_default(),
-        ));
         let mut command = if self.background {
             #[cfg(test)]
             let exe = std::path::absolute("target/release/ImageWorker.exe")?;
-            let mut cmd = Command::new(exe);
+            let mut cmd = crate::cuda::command(&exe, &self.cuda)?;
             cmd.arg("--background-worker");
             cmd
         } else {
-            let mut cmd = Command::new(exe.with_file_name("iw.exe"));
+            let mut cmd = crate::cuda::command(&exe.with_file_name("iw.exe"), &self.cuda)?;
             cmd.arg("worker");
             cmd
         };
         command
-            .env("PATH", std::env::join_paths(paths)?)
             .env(
                 "IMAGEWORKER_LANG",
                 if crate::english() { "en" } else { "ko" },
@@ -459,14 +433,21 @@ fn cancel_upscale_without_progress() -> Result<()> {
 }
 
 #[test]
-fn background_worker_uses_selected_cuda_first() -> Result<()> {
+fn workers_share_selected_cuda_first() -> Result<()> {
     let mut session = Session { background: true, ..Default::default() };
     for cuda in [PathBuf::new(), PathBuf::from(r"D:\Custom CUDA\bin")] {
         session.set_cuda(cuda.clone());
         let command = session.worker_command()?;
-        let paths = command.get_envs().find(|(k, _)| *k == "PATH").unwrap().1.unwrap();
+        session.background = false;
+        let generation = session.worker_command()?;
+        session.background = true;
+        let video = crate::cuda::command(std::path::Path::new("iw.exe"), &cuda)?;
+        let path = |cmd: &Command| cmd.get_envs().find(|(k, _)| *k == "PATH").unwrap().1.unwrap().to_owned();
+        assert_eq!(path(&generation), path(&command));
+        assert_eq!(path(&video), path(&command));
+        let paths = path(&command);
         let expected = if cuda.as_os_str().is_empty() { PathBuf::from(DEFAULT_CUDA) } else { cuda };
-        assert_eq!(std::env::split_paths(paths).next(), Some(expected));
+        assert_eq!(std::env::split_paths(&paths).next(), Some(expected));
     }
     Ok(())
 }

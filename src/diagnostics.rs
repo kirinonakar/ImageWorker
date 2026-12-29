@@ -46,11 +46,7 @@ pub fn report(cfg: &Config) -> String {
             check(path.is_file(), path.display().to_string());
         }
     }
-    let cuda = if cfg.cuda.as_os_str().is_empty() {
-        std::path::Path::new(session::DEFAULT_CUDA)
-    } else {
-        &cfg.cuda
-    };
+    let cuda = crate::cuda::runtime_dir(&cfg.cuda);
     match crate::sysmon::available_vram() {
         Some(bytes) => check(
             true,
