@@ -144,7 +144,7 @@ impl Model {
             Sdxl => (30, 7.),
             Sd15 => (25, 7.),
             Ideogram46 => (12, 1.),
-            MossImage => (25, 2.5),
+            MossImage => (20, 2.5),
             QwenImage21 => (25, 1.),
             ZImageTurbo | Krea2 => (8, 1.),
             Flux1 => (20, 1.),
@@ -182,7 +182,7 @@ impl Model {
             scheduler: match self.family {
                 Sdxl => "normal",
                 Sd15 => "karras",
-                Anima | QwenImage21 => "simple",
+                Anima | MossImage | QwenImage21 => "simple",
                 _ => "auto",
             }
             .into(),
