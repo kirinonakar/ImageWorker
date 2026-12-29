@@ -76,7 +76,7 @@ fn prompt_buttons_and_saved_lists() -> Result<()> {
     click(&mut app, handle, lists[0])?;
     assert!(handle.update(&mut app, |s, _, _| s.prompt_list
         == Some(prompts::List::History))?);
-    let actions = |app: &mut HeadlessAppContext| {
+    let actions = |app: &mut HeadlessAppContext, range: std::ops::Range<f32>| {
         app.run_until_parked();
         app.update_window(handle.into(), |_, w, cx| {
             w.draw(cx).clear(cx);
@@ -87,7 +87,7 @@ fn prompt_buttons_and_saved_lists() -> Result<()> {
                 .filter_map(|q| {
                     let p = q.bounds.center();
                     let y = p.y.0 / scale;
-                    ((260.0..350.0).contains(&y)
+                    (range.contains(&y)
                         && p.x.0 / scale > 600.
                         && (q.bounds.size.height.0 / scale - 34.).abs() < 1.)
                         .then(|| point(px(p.x.0 / scale), px(y)))
@@ -120,13 +120,20 @@ fn prompt_buttons_and_saved_lists() -> Result<()> {
         Ok(())
     };
     click(&mut app, handle, lists[0])?;
-    let controls = actions(&mut app)?;
+    let controls = actions(&mut app, 260.0..350.0)?;
     assert_eq!(controls.len(), 4);
     copy_row(&mut app, controls[1])?;
     assert_eq!(
         handle.update(&mut app, |s, _, cx| s.prompt.read(cx).text())?,
         "draft"
     );
+    click(&mut app, handle, controls[0])?;
+    assert_eq!(Config::read()?.favorite_prompts, [text]);
+    assert_eq!(actions(&mut app, 260.0..350.0)?, controls);
+    click(&mut app, handle, controls[0])?;
+    let cfg = Config::read()?;
+    assert!(cfg.favorite_prompts.is_empty());
+    assert_eq!(cfg.prompt_history, [text]);
     click(&mut app, handle, controls[0])?;
     assert_eq!(Config::read()?.favorite_prompts, [text]);
     click(&mut app, handle, controls[2])?;
@@ -137,12 +144,26 @@ fn prompt_buttons_and_saved_lists() -> Result<()> {
     click(&mut app, handle, lists[1])?;
     assert!(handle.update(&mut app, |s, _, _| s.prompt_list
         == Some(prompts::List::Favorites))?);
-    let controls = actions(&mut app)?;
+    let controls = actions(&mut app, 260.0..350.0)?;
     assert_eq!(controls.len(), 3);
     copy_row(&mut app, controls[0])?;
     click(&mut app, handle, controls[2])?;
     let cfg = Config::read()?;
     assert!(cfg.favorite_prompts.is_empty());
     assert_eq!(cfg.prompt_history, [text]);
+
+    escape(&mut app)?;
+    click(&mut app, handle, lists[0])?;
+    let controls = actions(&mut app, 260.0..350.0)?;
+    click(&mut app, handle, controls[0])?;
+    handle.update(&mut app, |s, _, cx| s.remember_prompt("second", cx))?;
+    let header = actions(&mut app, 200.0..260.0)?;
+    assert_eq!(header.len(), 2);
+    click(&mut app, handle, header[0])?;
+    let cfg = Config::read()?;
+    assert!(cfg.prompt_history.is_empty());
+    assert_eq!(cfg.favorite_prompts, [text]);
+    assert_eq!(handle.update(&mut app, |s, _, cx| s.prompt.read(cx).text())?, text);
+    assert_eq!(actions(&mut app, 200.0..260.0)?.len(), 1);
     Ok(())
 }

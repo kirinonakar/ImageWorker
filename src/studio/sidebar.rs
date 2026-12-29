@@ -361,7 +361,7 @@ impl Studio {
                             .when(video_upscalers, |item| {
                                 item.child(
                                     row()
-                                        .child(label("VSR").text_color(rgb(ACCENT)))
+                                        .child(label("kandinsky").text_color(rgb(ACCENT)))
                                         .when(!self.vsr_ready(), |r| r.child(label(t("· 누락", "· missing")))),
                                 )
                             })

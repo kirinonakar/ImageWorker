@@ -231,7 +231,8 @@ impl Studio {
                             .on_click(cx.listener(|_, _, _, cx| cx.open_url(REPO))),
                     )
                     .child(
-                        close_button("about-close")
+                        button("about-close", t("닫기", "Close"), false)
+                            .w_full()
                             .on_click(cx.listener(|s, _, _, cx| {
                                 s.about_open = false;
                                 cx.notify()

@@ -46,8 +46,17 @@ pub(super) fn icon_button(
     glyph: &'static str,
     name: &'static str,
 ) -> Stateful<Div> {
+    toggle_icon_button(id, glyph, name, false)
+}
+
+pub(super) fn toggle_icon_button(
+    id: impl Into<SharedString>,
+    glyph: &'static str,
+    name: &'static str,
+    active: bool,
+) -> Stateful<Div> {
     let id = id.into();
-    button(id.clone(), glyph, false)
+    button(id.clone(), glyph, active)
         .role(Role::Button)
         .accessibility_id(id)
         .aria_label(name)

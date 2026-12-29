@@ -56,6 +56,10 @@ impl Studio {
         }
         let mut updated = self.cfg.clone();
         list.edit(&mut updated, text, add);
+        self.save_prompt_lists(updated, cx);
+    }
+
+    fn save_prompt_lists(&mut self, updated: Config, cx: &mut Context<Self>) {
         match self.pending_save.save(&updated) {
             Ok(()) => self.cfg = updated,
             Err(e) => {
@@ -132,12 +136,21 @@ impl Studio {
                             .text_size(px(13.))
                             .child(text.clone()),
                     )
-                    .when(history && !favorite, |r| {
+                    .when(history, |r| {
                         r.child(
-                            icon_button(format!("prompt-star-{i}"), "\u{E734}", t("즐겨찾기 저장", "Add to favorites"))
-                                .on_click(cx.listener(move |s, _, _, cx| {
-                                    s.update_prompts(List::Favorites, &text, true, cx);
-                                })),
+                            icon_button(
+                                format!("prompt-star-{i}"),
+                                if favorite { "\u{E735}" } else { "\u{E734}" },
+                                if favorite {
+                                    t("즐겨찾기 해제", "Remove from favorites")
+                                } else {
+                                    t("즐겨찾기 저장", "Add to favorites")
+                                },
+                            )
+                            .when(favorite, |d| d.text_color(rgb(0xffc857)))
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                s.update_prompts(List::Favorites, &text, !favorite, cx);
+                            })),
                         )
                     })
                     .child(
@@ -219,6 +232,20 @@ impl Studio {
                                         if can_save {
                                             s.update_prompts(list, &current, true, cx);
                                         }
+                                    })),
+                                )
+                            })
+                            .when(history && self.cfg_ready && !items.is_empty(), |r| {
+                                r.child(
+                                    icon_button(
+                                        "prompt-history-clear",
+                                        widgets::TRASH_ICON,
+                                        t("히스토리 모두 삭제", "Clear all prompt history"),
+                                    )
+                                    .on_click(cx.listener(|s, _, _, cx| {
+                                        let mut updated = s.cfg.clone();
+                                        updated.prompt_history.clear();
+                                        s.save_prompt_lists(updated, cx);
                                     })),
                                 )
                             })

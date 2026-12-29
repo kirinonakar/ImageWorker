@@ -80,14 +80,19 @@ impl Studio {
             })
             .when(!video_open && self.brush_available(), |r| {
                 r.child(
-                    button("brush", t("브러시", "Brush"), self.active_brush().is_some()).on_click(
-                        cx.listener(|s, _, _, cx| {
-                            if let Err(e) = s.toggle_brush() {
-                                s.fail(e)
-                            }
-                            cx.notify()
-                        }),
-                    ),
+                    widgets::toggle_icon_button(
+                        "brush",
+                        "\u{1F58C}\u{FE0E}",
+                        t("브러시", "Brush"),
+                        self.active_brush().is_some(),
+                    )
+                    .font_family(ICON_FONT)
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        if let Err(e) = s.toggle_brush() {
+                            s.fail(e)
+                        }
+                        cx.notify()
+                    })),
                 )
             })
             .when(!video_open && !video && self.region.is_some(), |r| {
