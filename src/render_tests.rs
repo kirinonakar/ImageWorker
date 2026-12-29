@@ -502,3 +502,51 @@ fn recent_files_toolbar_reopens_source() -> Result<()> {
     })?;
     Ok(())
 }
+
+#[core::prelude::v1::test]
+fn history_thumbnail_corners() -> Result<()> {
+    let mut app = HeadlessAppContext::with_platform(
+        gpui_platform::current_platform(true).text_system(),
+        Arc::new(()),
+        || Ok(Some(Box::new(WgpuHeadlessRenderer::new()?))),
+    );
+    let handle = app.open_window(size(px(1240.), px(850.)), |_, cx| cx.new(Studio::new))?;
+    handle.update(&mut app, |s, _, cx| {
+        s.cfg_ready = false;
+        for (name, width, height) in [("wide.png", 128, 64), ("tall.png", 64, 128)] {
+            let pixels = image::RgbaImage::from_pixel(width, height, image::Rgba([255; 4]));
+            let frame = Arc::new(RenderImage::new(vec![image::Frame::new(pixels)]));
+            s.thumbs.insert(name.into(), frame);
+            s.history.push((name.into(), HistoryKind::Image));
+        }
+        s.input = Some("wide.png".into());
+        cx.notify();
+    })?;
+    app.run_until_parked();
+    let (scale, mut frames) = app.update_window(handle.into(), |_, w, cx| {
+        w.draw(cx).clear(cx);
+        let scale = w.scale_factor();
+        let frames = w.painted_quads().into_iter().map(|q| q.bounds)
+            .filter(|b| b.size.width.0 == 46. * scale && b.size.height.0 == 46. * scale)
+            .collect::<Vec<_>>();
+        (scale, frames)
+    })?;
+    frames.sort_by_key(|b| b.left());
+    frames.dedup();
+    assert_eq!(frames.len(), 2);
+    let image = app.capture_screenshot(handle.into())?;
+    for (frame, border) in frames.iter().zip([3., 1.]) {
+        let x = frame.left().0 as u32;
+        let y = frame.top().0 as u32;
+        let end = frame.size.width.0 as u32 - 1;
+        let inset = (border * scale).round() as u32;
+        assert!(image.get_pixel(x + end / 2, y + end / 2)[0] > 240);
+        for dx in [inset, end - inset] {
+            for dy in [inset, end - inset] {
+                let pixel = image.get_pixel(x + dx, y + dy);
+                assert!(pixel[0] < 180, "image leaked at {dx},{dy}: {pixel:?}");
+            }
+        }
+    }
+    Ok(())
+}

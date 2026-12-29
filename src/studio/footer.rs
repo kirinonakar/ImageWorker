@@ -91,19 +91,26 @@ impl Studio {
                 let video = video_result || *kind == HistoryKind::Video;
                 // 선택한 입력과 레퍼런스 이미지 썸네일을 모두 강조한다.
                 let active = self.selected_input(p) || self.active_video() == Some(p);
+                let radius = px(6.);
+                let border = px(if active { 3. } else { 1. });
                 div()
                     .id(("history", i))
                     .relative()
                     .size(px(46.))
-                    .rounded(px(6.))
+                    .rounded(radius)
                     .cursor_pointer()
                     .overflow_hidden()
-                    .border_1()
-                    .border_color(rgb(BORDER))
-                    .when(active, |d| d.border_3().border_color(rgb(ACCENT)))
+                    .border(border)
+                    .border_color(rgb(if active { ACCENT } else { BORDER }))
                     .hover(|d| d.border_color(rgb(ACCENT)))
                     .child({
-                        let style = |e: Img| e.size_full().object_fit(ObjectFit::Cover);
+                        // The parent clips to a rectangle. Round the image at the inner border too.
+                        let style = |e: Img| {
+                            e.size_full()
+                                .aspect_square()
+                                .rounded(radius - border)
+                                .object_fit(ObjectFit::Cover)
+                        };
                         let frame = self
                             .source_frame
                             .as_ref()
