@@ -47,9 +47,10 @@ impl Studio {
         match event {
             Event::Status(s) => self.stats = s,
             Event::Enhanced(id, result) => self.finish_enhance(id, result, cx),
-            Event::VideoInfo(path, info) => {
+            Event::VideoInfo(path, info, frames) => {
                 if self.active_video() == Some(&path) {
                     self.video_info = Some(info);
+                    self.video_frames = frames;
                 }
             }
             Event::Poster(path, mut image) => {
@@ -271,7 +272,7 @@ impl Studio {
                 match result {
                     Ok((v, video)) => {
                         let path = PathBuf::from(v["path"].as_str().unwrap_or_default());
-                        let mut prefix = tr!(
+                        let prefix = tr!(
                             "완료   ·   {:.2}초   ·   Seed {}   ·   ",
                             "Done   ·   {:.2}s   ·   Seed {}   ·   ",
                             elapsed.max(v["seconds"].as_f64().unwrap_or_default()),
@@ -279,7 +280,6 @@ impl Studio {
                         );
                         self.result_input = input;
                         if video {
-                            prefix.push_str(&format!("{} frames   ·   ", v["frames"]));
                             self.show_video(path.clone(), &prefix);
                             self.remember(path, true);
                         } else {

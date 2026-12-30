@@ -99,7 +99,7 @@ impl Settings {
         if m.video() {
             let (cw, ch) = m.canvas((s.width, s.height));
             ensure!(
-                matches!(s.format.as_str(), "mp4" | "webp" | "avif")
+                crate::media::VIDEO_FORMATS.contains(&s.format.as_str())
                     && (1..=60).contains(&s.fps)
                     && (2..=481).contains(&s.frames)
                     && cw as u64 * ch as u64 * s.frames as u64 <= VIDEO_PIXEL_BUDGET,

@@ -13,10 +13,13 @@ use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, SetCon
 #[derive(clap::Args, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct VideoArgs {
-    /// Existing local video
+    /// Existing local video or animated GIF, WebP or AVIF
     #[arg(short, long)]
     pub(super) input: PathBuf,
-    /// New H.264 MP4 file (otherwise auto-named in the output folder)
+    /// Video output format (mp4, webp, avif, gif). Must match --output when supplied.
+    #[arg(long)]
+    format: Option<String>,
+    /// New MP4, animated WebP, AVIF or GIF file (otherwise auto-named in the output folder)
     #[arg(short, long, conflicts_with = "output_dir")]
     output: Option<PathBuf>,
     /// Video upscaler ID (default kandinsky-vsr); video-upscale only
@@ -118,19 +121,21 @@ impl VideoArgs {
             }
             other => other,
         };
-        let output = self.output.clone().unwrap_or_else(|| {
-            self.output_dir
-                .clone()
-                .unwrap_or_else(|| cfg.output_dir())
-                .join(format!("iw_{}-{}.mp4", file_stamp(), filter.suffix()))
-        });
+        let requested = self.format.as_deref().map(|f| {
+            imageworker::media::video_format(f).ok_or_else(|| anyhow::anyhow!("Expected mp4, webp, avif or gif"))
+        }).transpose()?;
+        let output = if let Some(path) = &self.output {
+            let extension = path.extension().and_then(|ext| ext.to_str())
+                .and_then(imageworker::media::video_format)
+                .ok_or_else(|| anyhow::anyhow!("Video output must be a new .mp4, .webp, .avif or .gif file"))?;
+            ensure!(requested.is_none_or(|f| f == extension), "Video format and output extension disagree");
+            path.clone()
+        } else {
+            let format = requested.or_else(|| imageworker::media::video_format(&cfg.video_format)).unwrap_or("mp4");
+            self.output_dir.clone().unwrap_or_else(|| cfg.output_dir())
+                .join(format!("iw_{}-{}.{format}", file_stamp(), filter.suffix()))
+        };
         let output = std::path::absolute(output)?;
-        ensure!(
-            output
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4")),
-            "Video output must be a new .mp4 file"
-        );
         let mut job = VideoJob {
             filter,
             root: cfg.root.clone(),
@@ -145,7 +150,7 @@ impl VideoArgs {
 
     pub(super) fn run_cli(&self, filter: VideoFilter, cfg: &Config) -> Result<()> {
         // Handle Ctrl+C in the parent so run_filter can reap its hidden CUDA
-        // worker and FFmpeg processes and drop the unfinished temporary MP4.
+        // worker and FFmpeg processes and drop the unfinished temporary video.
         static STOP: AtomicBool = AtomicBool::new(false);
         unsafe extern "system" fn on_signal(event: u32) -> i32 {
             if matches!(event, CTRL_C_EVENT | CTRL_BREAK_EVENT) {
@@ -236,6 +241,7 @@ mod tests {
             input: input.clone(),
             output_dir: None,
             output: None,
+            format: None,
             model: None,
             scale: None,
             background: None,
@@ -245,6 +251,12 @@ mod tests {
         job.reserve_output(&[first.clone()])?;
         assert_ne!(job.output, first);
         assert_eq!(job.output.extension().unwrap(), "mp4");
+        args.format = Some("webp".into());
+        assert_eq!(args.job(VideoFilter::Upscale, &cfg)?.output.extension().unwrap(), "webp");
+        args.output = Some(root.join("smooth.AVIF"));
+        assert!(args.job(VideoFilter::Interpolate, &cfg).is_err());
+        args.format = None;
+        assert!(args.job(VideoFilter::Interpolate, &cfg).is_ok());
         args.output = Some(input);
         assert!(args.job(VideoFilter::Interpolate, &cfg).is_err());
         args.output = Some(root.join("wrong.webm"));
@@ -275,6 +287,7 @@ mod tests {
         let mut args = VideoArgs {
             input,
             output: None,
+            format: None,
             model: None,
             scale: None,
             output_dir: None,

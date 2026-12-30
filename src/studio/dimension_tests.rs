@@ -347,3 +347,72 @@ fn video_match_button_keeps_mp_uses_primary_oriented_aspect_and_freezes_queue() 
     assert!(before != after);
     Ok(())
 }
+
+#[core::prelude::v1::test]
+fn output_formats_collapse_and_filter_selection() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (tx, rx) = mpsc::channel();
+    let mut app = HeadlessAppContext::new(gpui_platform::current_platform(true).text_system());
+    let handle = app.open_window(size(px(1360.), px(1000.)), |_, cx| cx.new(|cx| {
+        let mut s = Studio::with_config(Ok(Config {
+            root: dir.path().into(),
+            output: dir.path().into(),
+            ..Default::default()
+        }), cx);
+        s.events.close();
+        s.cfg_ready = false;
+        s.commands = tx;
+        s.cat.models = vec![video_model(Family::Sdxl, false), video_model(Family::Wan22, false)];
+        s.load_fields(s.cat.models[0].defaults(), cx);
+        s
+    }))?;
+    app.run_until_parked();
+    let (toggle, image, video) = app.update_window(handle.into(), |_, w, cx| {
+        w.draw(cx).clear(cx);
+        let scale = w.scale_factor();
+        let quads = w.painted_quads();
+        let headers = quads.iter().filter(|q| q.background == solid_background(rgb(0x253040))
+            && q.bounds.size.width.0 > 200. * scale && (q.bounds.size.height.0 - 24. * scale).abs() < 1.);
+        let top = headers.clone().min_by(|a,b| a.bounds.origin.y.0.total_cmp(&b.bounds.origin.y.0)).unwrap().bounds;
+        let bottom = headers.max_by(|a,b| a.bounds.origin.y.0.total_cmp(&b.bounds.origin.y.0)).unwrap().bounds;
+        let point_for = |p: Point<ScaledPixels>| point(px(p.x.0 / scale), px(p.y.0 / scale));
+        let mut choices = quads.iter().filter(|q| q.background == solid_background(rgb(0x293240))
+            && q.bounds.origin.x.0 > top.origin.x.0
+            && q.bounds.origin.x.0 < top.origin.x.0 + top.size.width.0
+            && q.bounds.origin.y.0 > top.origin.y.0 && q.bounds.origin.y.0 < bottom.origin.y.0)
+            .map(|q| point_for(q.bounds.center())).collect::<Vec<_>>();
+        choices.sort_by(|a, b| a.y.partial_cmp(&b.y).unwrap().then(a.x.partial_cmp(&b.x).unwrap()));
+        choices.dedup();
+        assert_eq!(choices.len(), 5, "headers {top:?} {bottom:?}, choices {choices:?}");
+        (point_for(top.center()), choices[0], choices[4])
+    })?;
+    for p in [image, video, toggle] {
+        click(&mut app, handle, p)?;
+    }
+    handle.update(&mut app, |s, _, cx| -> Result<()> {
+        assert!(s.cfg.formats_collapsed && !s.cfg.sampling_collapsed);
+        assert_eq!(s.settings.format, "jpeg");
+        assert_eq!(s.video_output_format(), "gif");
+        let restored: Config = serde_json::from_value(json!(&s.cfg))?;
+        assert!(restored.formats_collapsed);
+        assert_eq!(restored.image_format, "jpeg");
+        assert_eq!(restored.video_format, "gif");
+        s.source = true;
+        s.source_video = Some(dir.path().join("test.mp4"));
+        for upscale in [true, false] {
+            s.filter_video(upscale, cx)?;
+            let Command::VideoFilter { output, .. } = rx.try_recv()? else { panic!("video filter") };
+            assert_eq!(output.extension().unwrap(), "gif");
+            s.busy = false;
+        }
+        Ok(())
+    })??;
+    click(&mut app, handle, toggle)?;
+    handle.update(&mut app, |s, _, cx| {
+        assert!(!s.cfg.formats_collapsed);
+        s.select(1, cx);
+        assert_eq!(s.settings.format, "gif");
+        assert_eq!(s.image_output_format(), "jpeg");
+    })?;
+    Ok(())
+}

@@ -239,6 +239,47 @@ impl Studio {
         cx.notify();
     }
 
+    fn section_header(id: &'static str, title: &'static str, collapsed: bool, summary: Option<String>) -> Stateful<Div> {
+        row().id(id)
+            .flex_none()
+            .cursor_pointer()
+            .justify_between()
+            .h(px(24.))
+            .px(px(8.))
+            .rounded(px(6.))
+            .bg(rgb(0x253040))
+            .hover(|d| d.bg(rgb(0x354455)))
+            .child(label(title))
+            .child(row().when_some(summary, |r, text| r.child(label(text)))
+                .child(div().font_family(ICON_FONT).text_size(px(11.))
+                    .child(if collapsed { "▸" } else { "▾" })))
+    }
+
+    fn output_formats(&self, video: bool, cx: &mut Context<Self>) -> Div {
+        let (title, formats, selected) = if video {
+            (t("동영상", "Video"), media::VIDEO_FORMATS.as_slice(), self.video_output_format())
+        } else {
+            (t("이미지", "Image"), &["png", "jpeg", "webp"][..], self.image_output_format())
+        };
+        row().justify_between().child(label(title)).child(
+            row().gap(px(4.)).children(formats.iter().copied().enumerate().map(|(i, f)| {
+                let id = if video { "video-format" } else { "image-format" };
+                button((id, i), f.to_uppercase(), selected == f).px(px(8.)).on_click(cx.listener(move |s, _, _, cx| {
+                    if video == s.is_video() {
+                        s.settings.format = f.into();
+                    }
+                    if video {
+                        s.cfg.video_format = f.into();
+                    } else {
+                        s.cfg.image_format = f.into();
+                    }
+                    s.schedule_save(cx);
+                    cx.notify()
+                }))
+            })),
+        )
+    }
+
     pub(super) fn sidebar(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let model = self.cat.models.get(self.current);
         let video = model.is_some_and(Model::video);
@@ -520,54 +561,29 @@ impl Studio {
                         .child(self.video_cell("FPS", self.fields["fps"].clone())),
                 )
             })
-            .child(
-                row()
-                    .justify_between()
-                    .child(label(t("출력 형식", "Output format")))
-                    .child(
-                        row().gap(px(4.)).children(
-                            (if video {
-                                ["mp4", "webp", "avif"]
-                            } else {
-                                ["png", "jpeg", "webp"]
-                            })
-                            .into_iter()
-                            .map(|f| {
-                                button(f, f.to_uppercase(), self.settings.format == f).on_click(
-                                    cx.listener(move |s, _, _, cx| {
-                                        s.settings.format = f.into();
-                                        cx.notify()
-                                    }),
-                                )
-                            }),
-                        ),
-                    ),
-            )
-            .child(
-                row()
-                    .id("sampling-toggle")
-                    .flex_none()
-                    .cursor_pointer()
-                    .justify_between()
-                    .h(px(24.))
-                    .px(px(8.))
-                    .rounded(px(6.))
-                    .bg(rgb(0x253040))
-                    .hover(|d| d.bg(rgb(0x354455)))
-                    .child(label(t("샘플링 및 VRAM 설정", "Sampling & VRAM settings")))
-                    .child(
-                        div()
-                            .font_family(ICON_FONT)
-                            .text_size(px(11.))
-                            .child(if self.cfg.sampling_collapsed { "▸" } else { "▾" }),
-                    )
-                    .on_click(cx.listener(|s, _, _, cx| {
-                        s.cfg.sampling_collapsed ^= true;
-                        s.open_choice = None;
-                        s.schedule_save(cx);
-                        cx.notify();
-                    })),
-            )
+            .child(Self::section_header(
+                "formats-toggle", t("출력 형식", "Output format"), self.cfg.formats_collapsed,
+                self.cfg.formats_collapsed.then(|| format!("{}  /  {}",
+                    self.image_output_format().to_uppercase(), self.video_output_format().to_uppercase())),
+            ).on_click(cx.listener(|s, _, _, cx| {
+                s.cfg.formats_collapsed ^= true;
+                s.open_choice = None;
+                s.schedule_save(cx);
+                cx.notify();
+            })))
+            .when(!self.cfg.formats_collapsed, |c| {
+                c.child(self.output_formats(false, cx))
+                    .child(self.output_formats(true, cx))
+            })
+            .child(Self::section_header(
+                "sampling-toggle", t("샘플링 및 VRAM 설정", "Sampling & VRAM settings"),
+                self.cfg.sampling_collapsed, None,
+            ).on_click(cx.listener(|s, _, _, cx| {
+                s.cfg.sampling_collapsed ^= true;
+                s.open_choice = None;
+                s.schedule_save(cx);
+                cx.notify();
+            })))
             .when(!self.cfg.sampling_collapsed, |c| {
                 c.child(self.pair(("steps", t("스텝", "Steps")), ("cfg", "CFG")))
                     .child(
@@ -704,6 +720,11 @@ impl Studio {
                             if let Some(m) = s.cat.models.get(s.current) {
                                 let mut updated = s.cfg.clone();
                                 updated.presets.remove(&m.id);
+                                if m.video() {
+                                    updated.video_format.clear();
+                                } else {
+                                    updated.image_format.clear();
+                                }
                                 match s.pending_save.save(&updated) {
                                     Ok(()) => {
                                         s.cfg = updated;

@@ -36,7 +36,7 @@ pub(super) enum Command {
 pub(super) enum Event {
     Loaded(u64, Result<(PathBuf, Catalog)>),
     Progress(String),
-    VideoInfo(PathBuf, media::VideoInfo),
+    VideoInfo(PathBuf, media::VideoInfo, Option<u64>),
     Poster(PathBuf, image::RgbaImage),
     Source(u64, PathBuf, Result<((u32, u32), image::RgbaImage)>),
     Diagnostics(u64, String),

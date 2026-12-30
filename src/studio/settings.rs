@@ -63,7 +63,18 @@ impl Studio {
         let keep_size = !m.video() && m.preset_lora.is_none();
         let hires_fix_ok = m.hires_fix_supported();
         self.cfg.last = m.id.clone();
-        self.load(self.cfg.settings(m), cx);
+        let mut settings = self.cfg.settings(m);
+        // Explicit model presets and workflows retain their saved output format.
+        if !self.cfg.presets.contains_key(&m.id) {
+            if m.video() {
+                if let Some(format) = media::video_format(&self.cfg.video_format) {
+                    settings.format = format.into();
+                }
+            } else if matches!(self.cfg.image_format.as_str(), "png" | "jpeg" | "webp") {
+                settings.format.clone_from(&self.cfg.image_format);
+            }
+        }
+        self.load(settings, cx);
         self.prefetch_selected();
         if !hires_fix_ok {
             self.settings.hires_fix = false;
@@ -152,6 +163,13 @@ impl Studio {
         self.mp_synced = text.clone();
         self.mp.update(cx, |f, cx| f.set_text(text, cx));
         self.open_choice = None;
+        if let Some(model) = self.cat.models.get(self.current) {
+            if model.video() {
+                self.cfg.video_format.clone_from(&s.format);
+            } else {
+                self.cfg.image_format.clone_from(&s.format);
+            }
+        }
         self.settings = s;
         self.sync_resolution_text(cx);
         self.sync_video_fields(cx);

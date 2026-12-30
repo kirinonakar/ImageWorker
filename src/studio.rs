@@ -65,7 +65,6 @@ use worker::{Command, Event, spawn_monitor, spawn_worker};
 #[derive(Clone, Copy, PartialEq)]
 enum HistoryKind {
     Image,
-    Animation,
     Video,
     VideoResult,
 }
@@ -117,6 +116,7 @@ pub(super) struct Studio {
     source_video: Option<PathBuf>,
     video_result: bool,
     video_info: Option<media::VideoInfo>,
+    video_frames: Option<u64>,
     poster: Option<Arc<RenderImage>>,
     /// 동영상 재생 상태. 결과가 바뀌면 버린다.
     player: Option<Player>,
@@ -249,7 +249,7 @@ impl Studio {
             Ok(cfg) => (cfg, None),
             Err(e) => (Config::default(), Some(e)),
         };
-        let settings = Model {
+        let mut settings = Model {
             id: String::new(),
             family: Family::ZImageTurbo,
             missing: vec![],
@@ -257,6 +257,9 @@ impl Studio {
             files: BTreeMap::new(),
         }
         .defaults();
+        if matches!(cfg.image_format.as_str(), "png" | "jpeg" | "webp") {
+            settings.format.clone_from(&cfg.image_format);
+        }
         let search = field("", cx);
         cx.observe(&search, |_, _, cx| cx.notify()).detach();
         let mp = field("1", cx);
@@ -385,6 +388,7 @@ impl Studio {
             source_video: None,
             video_result: false,
             video_info: None,
+            video_frames: None,
             poster: None,
             player: None,
             player_seq: 0,

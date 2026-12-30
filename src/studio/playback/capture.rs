@@ -34,6 +34,11 @@ fn save_frame(
 ) -> Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
     let output = unique_path(dir.join(format!("iw_{}-frame.png", file_stamp())));
+    if media::animation::animated(input) {
+        let frame = media::animation::Animation::open(input, u32::MAX)?.frame_at(start, index)?;
+        media::save_image(&output, "png", frame)?;
+        return Ok(output);
+    }
     let tmp = tempfile::NamedTempFile::new_in(dir)?;
     let mut cmd = std::process::Command::new("ffmpeg");
     cmd.creation_flags(0x08000000)

@@ -34,8 +34,6 @@ impl Studio {
             HistoryKind::VideoResult
         } else if film::is_video(&path) {
             HistoryKind::Video
-        } else if playback::animation::animated(&path) {
-            HistoryKind::Animation
         } else {
             HistoryKind::Image
         };

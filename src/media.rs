@@ -4,6 +4,7 @@ use crate::{Family, Model};
 use anyhow::{Context, Result, bail, ensure};
 use std::{fs, path::{Path, PathBuf}, time::SystemTime};
 use image::{GrayImage, ImageDecoder, RgbImage, imageops::FilterType, metadata::Orientation};
+pub mod animation;
 mod seam;
 mod reference_video;
 pub(crate) use reference_video::ReferenceVideo;
@@ -743,6 +744,9 @@ pub fn is_avif(path: &Path) -> bool {
 }
 /// Decodes the first frame with FFmpeg. Used for AVIF stills and video posters.
 fn ffmpeg_frame(path: &Path) -> Result<image::DynamicImage> {
+    if animation::animated(path) {
+        return Ok(animation::Animation::open(path, u32::MAX)?.frame_at(0., 0)?.into());
+    }
     let decoded = Command::new("ffmpeg")
         .creation_flags(0x08000000)
         .args(["-nostdin", "-v", "error", "-i"])
@@ -982,8 +986,50 @@ fn parse_video_info(text: &str) -> Option<VideoInfo> {
     })
 }
 
+// Prefer stream metadata: audio can outlast the picture and a rounded FPS
+// multiplied by the container duration is unreliable for variable-rate clips.
+pub fn video_metadata(path: &Path) -> Result<(VideoInfo, Option<u64>)> {
+    if animation::animated(path) {
+        let clip = animation::Animation::open(path, 720)?;
+        return Ok((clip.info, Some(clip.count as u64)));
+    }
+    if let Some(metadata) = probe_video_metadata(path) {
+        return Ok(metadata);
+    }
+    // Playback still works on installations with only ffmpeg on PATH.
+    video_info(path).map(|info| (info, None))
+}
+
+fn probe_video_metadata(path: &Path) -> Option<(VideoInfo, Option<u64>)> {
+    let output = Command::new("ffprobe")
+        .creation_flags(0x08000000)
+        .args(["-v", "error", "-select_streams", "V:0", "-show_entries",
+            "stream=width,height,avg_frame_rate,r_frame_rate,duration,nb_frames:format=duration",
+            "-of", "json"])
+        .arg(path)
+        .stdin(Stdio::null())
+        .output().ok()?;
+    if !output.status.success() { return None; }
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+    let stream = &json["streams"][0];
+    let frames = stream["nb_frames"].as_str().and_then(|s| s.parse::<u64>().ok()).filter(|&n| n > 0);
+    let fps = ["avg_frame_rate", "r_frame_rate"].into_iter()
+        .find_map(|key| reference_video::ratio(&stream[key]))? as f32;
+    let duration = [&stream["duration"], &json["format"]["duration"]].into_iter()
+        .filter_map(|value| value.as_str()?.parse::<f32>().ok())
+        .find(|s| s.is_finite() && *s > 0.)
+        .or_else(|| frames.map(|n| n as f32 / fps))
+        .unwrap_or_default();
+    let dimension = |key: &str| stream[key].as_u64().filter(|n| (1..=65535).contains(n)).map(|n| n as u32);
+    let info = VideoInfo { width: dimension("width")?, height: dimension("height")?, fps, duration };
+    Some((info, frames))
+}
+
 /// FFmpeg로 영상 크기·프레임레이트·길이를 읽는다. 디코딩은 하지 않는다.
 pub fn video_info(path: &Path) -> Result<VideoInfo> {
+    if animation::animated(path) {
+        return Ok(animation::Animation::open(path, 720)?.info);
+    }
     let out = Command::new("ffmpeg")
         .creation_flags(0x08000000)
         .args(["-hide_banner", "-i"])
@@ -1045,6 +1091,9 @@ impl VideoStream {
         let scale = (max_side as f32 / longest).min(1.);
         let width = ((info.width as f32 * scale).round() as u32).max(2) & !1;
         let height = ((info.height as f32 * scale).round() as u32).max(2) & !1;
+        let (width, height) = if track.is_some() && scale == 1. {
+            (info.width, info.height)
+        } else { (width, height) };
         let mut cmd = Command::new("ffmpeg");
         cmd.creation_flags(0x08000000)
             .args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
@@ -1191,6 +1240,42 @@ pub fn ffmpeg_available() -> bool {
             .is_ok_and(|s| s.success())
     })
 }
+pub const VIDEO_FORMATS: [&str; 4] = ["mp4", "webp", "avif", "gif"];
+
+pub fn video_format(value: &str) -> Option<&'static str> {
+    VIDEO_FORMATS.into_iter().find(|f| f.eq_ignore_ascii_case(value))
+}
+
+pub(crate) fn video_encoder(
+    cmd: &mut Command,
+    format: &str,
+    color: &video_color::SdrColor,
+    crop: Option<&str>,
+    pix: &str,
+) -> Result<()> {
+    if matches!(format, "mp4" | "avif") {
+        color.encode(cmd, crop, pix);
+    } else if format == "gif" {
+        // Per-frame palettes keep the streaming pipeline bounded even on long clips.
+        let prefix = crop.map_or_else(String::new, |c| format!("{c},"));
+        let filter = format!("{prefix}split[a][b];[a]palettegen=stats_mode=single[p];[b][p]paletteuse=new=1:dither=bayer:bayer_scale=3");
+        cmd.args(["-vf", &filter]);
+    } else if let Some(crop) = crop {
+        // Lossy WebP has its own fixed YUV convention.
+        cmd.args(["-vf", crop]);
+    }
+    match format {
+        "mp4" => cmd.args(["-c:v", "libx264", "-crf", "17", "-pix_fmt", pix, "-movflags", "+faststart"]),
+        "avif" => cmd.args(["-c:v", "libaom-av1", "-cpu-used", "7", "-crf", "26", "-pix_fmt", pix, "-f", "avif"]),
+        // Let the muxer time each frame. libwebp_anim merges identical frames,
+        // including the final pair produced by FILM.
+        "webp" => cmd.args(["-c:v", "libwebp", "-quality", "90", "-loop", "0"]),
+        "gif" => cmd.args(["-c:v", "gif", "-loop", "0"]),
+        _ => bail!("Unsupported video format: {format}"),
+    };
+    Ok(())
+}
+
 pub fn save_video(
     path: &Path,
     format: &str,
@@ -1268,40 +1353,10 @@ pub(crate) fn save_video_centered(
     }
     let crop = ((w, h) != (ow, oh))
         .then(|| format!("crop={ow}:{oh}:{}:{}:exact=1", (w - ow) / 2, (h - oh) / 2));
-    if matches!(format, "mp4" | "avif") {
-        video_color::SdrColor::bt709().encode(&mut cmd, crop.as_deref(), "yuv420p");
-    } else if let Some(crop) = crop {
-        // Lossy WebP has its own fixed YUV convention; don't feed it 709 YUV.
-        cmd.args(["-vf", &crop]);
+    video_encoder(&mut cmd, format, &video_color::SdrColor::bt709(), crop.as_deref(), "yuv420p")?;
+    if format == "mp4" {
+        cmd.args(["-preset", "fast"]);
     }
-    cmd.args(match format {
-        "mp4" => &[
-            "-c:v",
-            "libx264",
-            "-crf",
-            "17",
-            "-preset",
-            "fast",
-            "-pix_fmt",
-            "yuv420p",
-            "-movflags",
-            "+faststart",
-        ][..],
-        "avif" => &[
-            "-c:v",
-            "libaom-av1",
-            "-cpu-used",
-            "7",
-            "-crf",
-            "26",
-            "-pix_fmt",
-            "yuv420p",
-            "-f",
-            "avif",
-        ],
-        "webp" => &["-c:v", "libwebp_anim", "-quality", "90", "-loop", "0"],
-        _ => bail!("unknown format"),
-    });
     let mut child = cmd
         .arg(tmp.path())
         .stdin(Stdio::piped())
@@ -1503,6 +1558,27 @@ mod region_tests {
 mod video_tests {
     use super::*;
     use image::Rgb;
+
+    #[test]
+    fn gif_video_preserves_crop_frames_and_loop() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("result.gif");
+        let mut pixels = Vec::new();
+        for color in [[240, 0, 0], [0, 210, 0], [0, 0, 220], [0, 0, 220]] {
+            pixels.extend(RgbImage::from_pixel(48, 32, Rgb(color)).into_raw());
+        }
+        save_video_centered(&path, "gif", (48, 32), (31, 25), 20, &pixels, None)?;
+        let clip = animation::Animation::open(&path, 720)?;
+        assert_eq!((clip.info.width, clip.info.height, clip.count), (31, 25, 4));
+        assert!((clip.info.duration - 0.2).abs() < 0.001);
+        let mut frames = (clip.frames)();
+        for channel in [0, 1, 2, 2] {
+            assert!(frames.next().unwrap()?.0[(0, 0)][channel] > 190);
+        }
+        let reader = gif::DecodeOptions::new().read_info(fs::File::open(path)?)?;
+        assert_eq!(reader.repeat(), gif::Repeat::Infinite);
+        Ok(())
+    }
 
     #[test]
     fn encoder_center_crop_keeps_frame_geometry_and_audio() -> Result<()> {

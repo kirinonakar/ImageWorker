@@ -41,6 +41,7 @@ pub(super) struct VideoData {
     height: u32,
     fps: f32,
     duration: f32,
+    animation_frames: Option<usize>,
     frames: async_channel::Receiver<PlaybackFrame>,
     /// WAV(PCM)로 뽑은 오디오 파일. 오디오가 없는 영상이면 None.
     audio: Option<tempfile::TempPath>,
@@ -207,7 +208,7 @@ fn stream_video(
 ) {
     if animated {
         let result = (|| -> Result<()> {
-            let animation = animation::Animation::open(&path)?;
+            let animation = media::animation::Animation::open(&path, PLAY_MAX)?;
             let info = animation.info;
             let (tx, frames) = async_channel::bounded(6);
             let data = VideoData {
@@ -215,6 +216,7 @@ fn stream_video(
                 height: info.height,
                 fps: info.fps,
                 duration: info.duration,
+                animation_frames: Some(animation.count),
                 frames,
                 audio: None,
             };
@@ -222,7 +224,7 @@ fn stream_video(
                 .send_blocking(Event::Video(seq, path.clone(), Ok(data)))
                 .is_ok()
             {
-                animation.stream(start, &tx)?;
+                animation::stream(animation, start, &tx)?;
             }
             Ok(())
         })();
@@ -251,6 +253,7 @@ fn stream_video(
         height: info.height,
         fps: info.fps,
         duration: info.duration,
+        animation_frames: None,
         frames: rx,
         audio: cached_audio.or_else(|| media::video_audio(&path)),
     };
@@ -307,7 +310,12 @@ impl Studio {
                     player.fps = data.fps;
                     player.duration = data.duration;
                     if !self.source || self.source_video.is_some() {
-                        self.video_info = Some(player.info());
+                        if let Some(count) = data.animation_frames {
+                            self.video_info = Some(player.info());
+                            self.video_frames = Some(count as u64);
+                        } else {
+                            self.video_info.get_or_insert_with(|| player.info());
+                        }
                     }
                     player.audio_file = data.audio;
                     if player.playing {
@@ -371,7 +379,7 @@ impl Studio {
         self.seek_drag = None;
         self.player_seq += 1;
         let seq = self.player_seq;
-        let animation = !film::is_video(&path) && animation::animated(&path);
+        let animation = media::animation::animated(&path);
         // Reuse the extracted soundtrack when seeking within the same clip.
         let cached_audio = self
             .player
@@ -457,13 +465,17 @@ impl Studio {
                     None => player.frames.as_ref()?.try_recv(),
                 };
                 match received {
-                    Ok(frame) if frame.restart && !self.source && !self.animation_loop => {
+                    Ok(frame) if frame.restart && !self.animation_loop => {
                         player.playing = false;
                         player.ended = true;
                         player.frames = None;
                         break Next::Stop;
                     }
                     Ok(frame) => {
+                        if frame.restart {
+                            player.stream_start = 0.;
+                            player.displayed_frames = 0;
+                        }
                         if !player.animation {
                             let pts = frame.end - frame.delay;
                             if player.clock.is_none() {
@@ -614,6 +626,14 @@ impl Studio {
         let (requests, rx) = async_channel::bounded(1);
         thread::spawn(move || {
             while let Ok(time) = rx.recv_blocking() {
+                if media::animation::animated(&path) {
+                    if let Ok(mut pixels) = media::animation::Animation::open(&path, PLAY_MAX)
+                        .and_then(|a| a.frame_at(time, 0)) {
+                        for pixel in pixels.pixels_mut() { pixel.0.swap(0, 2); }
+                        if send.send_blocking(Event::SeekPreview(seq, time, pixels)).is_err() { break; }
+                    }
+                    continue;
+                }
                 let Ok(mut stream) = media::VideoStream::open(&path, &info, PLAY_MAX, time) else {
                     continue;
                 };
@@ -671,11 +691,11 @@ impl Studio {
         self.seek_drag = None;
         self.player = None;
         let path = if self.source {
-            &self.input
+            &self.source_video
         } else {
             &self.result
         };
-        if let Some(path) = path.as_ref().filter(|p| animation::animated(p)) {
+        if let Some(path) = path.as_ref().filter(|p| media::animation::animated(p)) {
             self.animation_loop = true;
             self.start_stream(path.clone(), None, 0., true);
         }
@@ -717,17 +737,27 @@ impl Studio {
 
     fn load_video_preview(&mut self, path: PathBuf) {
         self.video_info = None;
+        self.video_frames = None;
         self.poster = self.thumbs.get(&path).cloned();
         let need_poster = self.poster.is_none();
         let animation = self.player.is_some();
         let send = self.events.clone();
         thread::spawn(move || {
             // 썸네일은 축소된 이미지이므로 원본 해상도와 FPS는 별도로 읽는다.
-            if !animation && let Ok(info) = media::video_info(&path) {
-                let _ = send.send_blocking(Event::VideoInfo(path.clone(), info));
+            let metadata = if animation { None } else { media::video_metadata(&path).ok() };
+            if let Some((info, frames)) = metadata {
+                let _ = send.send_blocking(Event::VideoInfo(path.clone(), info, frames));
             }
             if need_poster && let Ok(frame) = media::video_poster(&path) {
-                let _ = send.send_blocking(Event::Poster(path, frame));
+                let _ = send.send_blocking(Event::Poster(path.clone(), frame));
+            }
+            // Missing nb_frames is common in MKV/WebM. Show the poster before
+            // the bounded counting pass and keep estimates visibly marked.
+            if let Some((mut info, None)) = metadata
+                && let Some(count) = film::count_frames(&path, &AtomicBool::new(false))
+            {
+                if info.duration <= 0. { info.duration = count as f32 / info.fps; }
+                let _ = send.send_blocking(Event::VideoInfo(path, info, Some(count)));
             }
         });
     }
@@ -910,7 +940,36 @@ fn video_source_and_result_tabs() -> Result<()> {
     let mut app = HeadlessAppContext::new(gpui_platform::current_platform(true).text_system());
     let handle = app.open_window(size(px(1240.), px(850.)), |_, cx| cx.new(Studio::new))?;
     handle.update(&mut app, |s, _, cx| -> Result<()> {
+        for ext in ["gif", "webp", "avif"] {
+            let animation = dir.path().join(format!("source.{ext}"));
+            assert!(std::process::Command::new("ffmpeg")
+                .creation_flags(0x08000000)
+                .args(["-v", "error", "-i"]).arg(&clip).arg(&animation).status()?.success());
+            let (events, inbox) = async_channel::unbounded();
+            let original = std::mem::replace(&mut s.events, events);
+            s.open_media(std::slice::from_ref(&animation), cx)?;
+            s.events = original;
+            while let Ok(event) = inbox.recv_blocking() {
+                if matches!(event, Event::Video(..)) {
+                    s.event(event, cx);
+                    break;
+                }
+            }
+            let seconds = media::video_info(&animation)?.duration;
+            let timing = tr!("{}프레임   ·   {:.3}초", "{} frames   ·   {:.3}s", 8, seconds);
+            assert!(s.status_text().contains(&timing), "{}", s.status_text());
+            assert_eq!(s.active_video(), Some(&animation));
+            assert!(s.input.is_none() && s.history[0].1 == HistoryKind::Video);
+            assert!(s.player.as_ref().is_some_and(|p| p.animation));
+        }
+        let (events, inbox) = async_channel::unbounded();
+        let original = std::mem::replace(&mut s.events, events);
         s.set_image(clip.clone(), false, cx)?;
+        s.events = original;
+        assert!(s.video_frames.is_none());
+        s.event(inbox.recv_blocking()?, cx);
+        let timing = tr!("{}프레임   ·   {:.3}초", "{} frames   ·   {:.3}s", 8, 1.);
+        assert!(s.status_text().contains(&timing), "{}", s.status_text());
         assert!(s.source && s.result.is_none() && !s.video_result);
         assert_eq!(s.active_video(), Some(&clip));
         s.open_media(&[still.clone(), clip.clone()], cx)?;
@@ -923,6 +982,9 @@ fn video_source_and_result_tabs() -> Result<()> {
         s.event(Event::VideoExported(Ok(output.clone())), cx);
         assert!(!s.source && s.history[0].1 == HistoryKind::VideoResult);
         assert_eq!(s.active_video(), Some(&output));
+        let (info, count) = media::video_metadata(&output)?;
+        s.event(Event::VideoInfo(output.clone(), info, count), cx);
+        assert!(s.status_text().contains(&timing));
         s.select_preview_tab(true);
         assert_eq!(s.active_video(), Some(&clip));
         assert_eq!(s.status, "source.mp4");
@@ -938,6 +1000,24 @@ fn video_source_and_result_tabs() -> Result<()> {
         assert_eq!(s.history[0].0, next);
         assert_eq!(s.history[1].0, output);
         assert_eq!(s.history[2].0, clip);
+
+        // MKV omits nb_frames. This clip contains eight frames despite
+        // reporting 10 fps over one second.
+        let vfr = dir.path().join("variable.mkv");
+        assert!(std::process::Command::new("ffmpeg")
+            .creation_flags(0x08000000)
+            .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=96x64:rate=10:duration=1",
+                "-vf", "select='not(eq(n,3)+eq(n,5))'", "-fps_mode", "vfr"])
+            .arg(&vfr).status()?.success());
+        let (events, inbox) = async_channel::unbounded();
+        let original = std::mem::replace(&mut s.events, events);
+        s.set_image(vfr, false, cx)?;
+        s.events = original;
+        while let Ok(event) = inbox.recv_blocking() {
+            s.event(event, cx);
+        }
+        assert_eq!(s.video_frames, Some(8));
+        assert!(s.status_text().contains(&timing), "{}", s.status_text());
         s.input(None, cx);
         assert!(s.source_video.is_none() && s.result.is_none());
         Ok(())

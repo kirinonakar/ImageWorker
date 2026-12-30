@@ -39,6 +39,10 @@ pub struct Config {
     #[serde(default)]
     pub sampling_collapsed: bool,
     #[serde(default)]
+    pub formats_collapsed: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub image_format: String,
+    #[serde(default)]
     pub presets: BTreeMap<String, Settings>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub workflows: BTreeMap<String, Workflow>,
@@ -60,6 +64,9 @@ pub struct Config {
     /// Video postprocessing is independent of the image workflow. Empty selects Kandinsky VSR.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub video_upscale: String,
+    /// Last selected video output when no video generation model is active.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub video_format: String,
     /// 0 (or absent) uses the frame upscaler's native factor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_upscale_scale: Option<f32>,
@@ -86,6 +93,8 @@ impl Default for Config {
             output: PathBuf::new(),
             size: None,
             sampling_collapsed: false,
+            formats_collapsed: false,
+            image_format: String::new(),
             presets: BTreeMap::new(),
             workflows: BTreeMap::new(),
             model_files: BTreeMap::new(),
@@ -96,6 +105,7 @@ impl Default for Config {
             favorite_prompts: Vec::new(),
             upscale: String::new(),
             video_upscale: String::new(),
+            video_format: String::new(),
             video_upscale_scale: None,
             lang: None,
             cuda: PathBuf::new(),

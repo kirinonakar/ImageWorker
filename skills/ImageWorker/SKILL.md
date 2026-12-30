@@ -78,11 +78,11 @@ Each command requires `-i` with one existing local file. Replace `UPSCALER_ID` w
 
 - Background removal keeps the source size and transparency. Omit `-m` for the Studio selection or pass an ID with `available: true`, e.g. `-m rmbg3-int8`. See `missing` for required files. Output must be PNG.
 - Image upscaling requires `-m`. `--scale` sets the total factor up to 8 (0 or omitted uses native). Kandinsky ImageSR accepts 1, 2 or 4. `--vram` applies to diffusion upscalers.
-- Video upscaling preserves fps. Default Kandinsky VSR is fixed at 2x. Use `-m` from `video-upscalers` and `--scale` for per-frame alternatives. Interpolation uses FILM to double fps without model or scale options. Both write MP4 and preserve audio when present.
+- Video upscaling preserves fps. Default Kandinsky VSR is fixed at 2x. Use `-m` from `video-upscalers` and `--scale` for per-frame alternatives. Interpolation uses FILM to double fps without model or scale options. Both support MP4, animated WebP, AVIF and GIF. Use MP4 to preserve audio. Set the output extension or use `--format` for automatic naming. Without either, the saved video format applies, defaulting to MP4.
 
 ## Output
 
-Use `-o / --output` for a new file, `--output-dir` for automatic naming in a folder, or omit both for the configured folder. For generation and image upscaling, the extension selects the format and must match any explicit `--format`. Images support png, jpeg (.jpg), webp. Generated videos support mp4, webp, avif.
+Use `-o / --output` for a new file, `--output-dir` for automatic naming in a folder, or omit both for the configured folder. For generation, upscaling and interpolation, the extension selects the format and must match any explicit `--format`. Images support png, jpeg (.jpg), webp. Generated videos support mp4, webp, avif, gif.
 
 ## Batch
 

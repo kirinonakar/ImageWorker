@@ -1,3 +1,4 @@
+use crate::media::animation::{Animation, animated};
 use anyhow::{Context, Result, ensure};
 use std::{
     io::{BufRead, BufReader, Read, Seek},
@@ -10,7 +11,7 @@ use std::{
 };
 
 pub fn is_video(path: &Path) -> bool {
-    path.extension()
+    animated(path) || path.extension()
         .and_then(|x| x.to_str())
         .is_some_and(|ext| {
             matches!(
@@ -89,7 +90,7 @@ struct Video {
 
 // MPEG-PS, TS and MKV often omit nb_frames. Bound the extra decoding
 // pass so a long clip can start promptly, and reap ffprobe on cancellation.
-fn count_frames(input: &Path, stop: &AtomicBool) -> Option<u64> {
+pub fn count_frames(input: &Path, stop: &AtomicBool) -> Option<u64> {
     let mut child = Process(
         Command::new("ffprobe")
             .creation_flags(0x08000000)
@@ -185,7 +186,7 @@ fn probe(input: &Path, fps_multiplier: u64, stop: &AtomicBool) -> Result<Video> 
 }
 
 // Keep the pipes bounded. Dropping the pipeline on any error or cancellation
-// reaps every child before the temporary MP4 is removed.
+// reaps every child before the temporary video is removed.
 struct Process(Child);
 impl Drop for Process {
     fn drop(&mut self) {
@@ -197,6 +198,17 @@ impl Drop for Process {
 pub fn capture_last_frame(input: &Path, output: &Path, stop: &AtomicBool) -> Result<()> {
     let dir = output.parent().context("Missing output directory")?;
     std::fs::create_dir_all(dir)?;
+    if animated(input) {
+        let clip = Animation::open(input, u32::MAX)?;
+        for (i, frame) in (clip.frames)().take(clip.count).enumerate() {
+            ensure!(!stop.load(Ordering::Relaxed), "Cancelled");
+            let (pixels, _) = frame?;
+            if i + 1 == clip.count {
+                return crate::media::save_image(output, "png", pixels);
+            }
+        }
+        anyhow::bail!("Missing last animation frame");
+    }
     // Decode through EOF in presentation order. Retry from the beginning if
     // seeking near EOF fails or lands beyond the video in a longer audio track.
     for seek in [true, false] {
@@ -396,7 +408,29 @@ fn run_filter(
     stop: &AtomicBool,
     mut progress: impl FnMut(String) -> bool + Send,
 ) -> Result<FilterOutput> {
+    let format = output.extension().and_then(|e| e.to_str())
+        .and_then(crate::media::video_format)
+        .context("Expected .mp4, .webp, .avif or .gif video output")?;
     let scale = if stage == "vsr" { 2 } else { 1 };
+    let multiplier = if stage == "film" { 2 } else { 1 };
+    let mut frames = None;
+    let video = if animated(input) {
+        let clip = Animation::open(input, u32::MAX)?;
+        let info = clip.info;
+        ensure!((1..=8192).contains(&info.width) && (1..=8192).contains(&info.height), "Unsupported animation dimensions");
+        ensure!(info.duration > 0. && info.fps.is_finite(), "Invalid animation timing");
+        frames = Some(clip.frames);
+        Video {
+            width: info.width,
+            height: info.height,
+            rate: format!("{:.8}", info.fps * multiplier as f32),
+            total: clip.count as u64,
+            estimated: false,
+            color: clip.color?,
+        }
+    } else {
+        probe(input, multiplier, stop)?
+    };
     let Video {
         width,
         height,
@@ -404,7 +438,7 @@ fn run_filter(
         total,
         estimated,
         color,
-    } = probe(input, if stage == "film" { 2 } else { 1 }, stop)?;
+    } = video;
     let (out_w, out_h) = (width * scale, height * scale);
     if stage == "vsr" {
         let w = width.next_multiple_of(16).max(256);
@@ -427,7 +461,7 @@ fn run_filter(
     let dir = output.parent().context("Missing output directory")?;
     std::fs::create_dir_all(dir)?;
     let tmp = tempfile::Builder::new()
-        .suffix(".mp4")
+        .suffix(&format!(".{format}"))
         .tempfile_in(dir)?
         .into_temp_path();
     let errors = tempfile::tempfile()?;
@@ -439,31 +473,38 @@ fn run_filter(
             .stderr(errors.try_clone()?);
         Ok(cmd)
     };
-    let mut decoder = Process(
-        ffmpeg()?
-            .arg("-i")
-            .arg(input)
-            .args([
-                "-map",
-                "0:V:0",
-                "-fps_mode",
-                "passthrough",
-                "-pix_fmt",
-                "rgb24",
-                "-f",
-                "rawvideo",
-                "pipe:1",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .spawn()
-            .context("Video decoder")?,
-    );
+    // Animated images have no audio. Feed one composited pass directly to the
+    // worker so FFmpeg cannot substitute an AVIF cover or skip WebP frames.
+    let animation = frames.is_some();
+    let mut decoder = if animation {
+        None
+    } else {
+        Some(Process(
+            ffmpeg()?
+                .arg("-i")
+                .arg(input)
+                .args([
+                    "-map",
+                    "0:V:0",
+                    "-fps_mode",
+                    "passthrough",
+                    "-pix_fmt",
+                    "rgb24",
+                    "-f",
+                    "rawvideo",
+                    "pipe:1",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .spawn()
+                .context("Video decoder")?,
+        ))
+    };
     let mut filter = Process(
         cmd.creation_flags(0x08000000)
             .arg(width.to_string())
             .arg(height.to_string())
-            .stdin(decoder.0.stdout.take().unwrap())
+            .stdin(decoder.as_mut().map_or_else(Stdio::piped, |d| d.0.stdout.take().unwrap().into()))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -513,7 +554,23 @@ fn run_filter(
             }
             diagnostic
         });
-        let mut pipeline = vec![decoder, filter];
+        let writer = frames.map(|frames| {
+            let mut stdin = filter.0.stdin.take().unwrap();
+            scope.spawn(move || -> Result<()> {
+                use std::io::Write;
+                let mut written = 0;
+                for frame in frames().take(total as usize) {
+                    ensure!(!stop.load(Ordering::Relaxed), "Cancelled");
+                    let pixels = image::DynamicImage::ImageRgba8(frame?.0).into_rgb8();
+                    stdin.write_all(pixels.as_raw())?;
+                    written += 1;
+                }
+                ensure!(written == total, "Incomplete animation");
+                Ok(())
+            })
+        });
+        let mut pipeline = vec![filter];
+        pipeline.extend(decoder);
         let result = (|| -> Result<(u32, u32)> {
             let (out_w, out_h) = if stage == "esrgan" {
                 loop {
@@ -525,7 +582,7 @@ fn run_filter(
                     }
                     for (i, child) in pipeline.iter_mut().enumerate() {
                         if let Some(status) = child.0.try_wait()? {
-                            ensure!(status.success() && i != 1, "Video worker ({status}) before output size");
+                            ensure!(status.success() && i != 0, "Video worker ({status}) before output size");
                         }
                     }
                 }
@@ -550,34 +607,19 @@ fn run_filter(
                     &rate,
                     "-i",
                     "pipe:0",
-                    "-i",
-                ])
-                .arg(input);
+                ]);
+            if !animation && format == "mp4" {
+                encode.arg("-i").arg(input);
+            }
+            encode.args(["-map", "0:v:0"]);
+            if !animation && format == "mp4" {
+                encode.args(["-map", "1:a:0?", "-c:a", "aac", "-b:a", "192k"]);
+            }
+            crate::media::video_encoder(&mut encode, format, &color, None, pix)?;
             let encoder = Process(
-                color
-                    .encode(&mut encode, None, pix)
-                    .args([
-                        "-map",
-                        "0:v:0",
-                        "-map",
-                        "1:a:0?",
-                        "-c:a",
-                        "aac",
-                        "-b:a",
-                        "192k",
-                        "-c:v",
-                        "libx264",
-                        "-crf",
-                        "17",
-                        "-pix_fmt",
-                        pix,
-                        "-movflags",
-                        "+faststart",
-                        "-f",
-                        "mp4",
-                    ])
+                encode
                     .arg(&tmp)
-                    .stdin(pipeline[1].0.stdout.take().unwrap())
+                    .stdin(pipeline[0].0.stdout.take().unwrap())
                     .stdout(Stdio::null())
                     .spawn()
                     .context("Video encoder")?,
@@ -601,6 +643,10 @@ fn run_filter(
         drop(pipeline);
         let diagnostic = log.join().map_err(|_| anyhow::anyhow!("Video progress failed"))?;
         ensure!(!stop.load(Ordering::Relaxed), "Video processing cancelled");
+        if let Some(writer) = writer {
+            let decoded = writer.join().map_err(|_| anyhow::anyhow!("Animation decoder failed"))?;
+            if result.is_ok() { decoded?; }
+        }
         result.map_err(|err| {
             let mut detail = String::new();
             let _ = error_reader.rewind().and_then(|_| error_reader.by_ref().take(2048).read_to_string(&mut detail));

@@ -151,9 +151,9 @@ enum Cmd {
     },
     /// List video upscaler model IDs
     VideoUpscalers,
-    /// Upscale a video with Kandinsky VSR or an ESRGAN/SRVGG/MoSR/DAT/HAT model (MP4)
+    /// Upscale a video with Kandinsky VSR or an ESRGAN/SRVGG/MoSR/DAT/HAT model (MP4, WebP, AVIF or GIF)
     VideoUpscale(VideoArgs),
-    /// Double the frame rate of an existing video with FILM (MP4)
+    /// Double the frame rate of an existing video with FILM (MP4, WebP, AVIF or GIF)
     VideoInterpolate(VideoArgs),
     /// Read one JSON request per line, keeping the worker warm
     Batch,
@@ -1046,7 +1046,7 @@ fn tools() -> Value {
         "cfg":{"type":"number","minimum":0,"maximum":50},
         "seed":{"type":"integer","minimum":-1,"description":"-1 random, otherwise fixed."},
         "strength":{"type":"number","exclusiveMinimum":0,"maximum":1,"description":"Lower preserves more input detail."},
-        "format":{"type":"string","description":"Image: png/jpeg/webp. Video: mp4/webp/avif."},
+        "format":{"type":"string","description":"Image: png/jpeg/webp. Video: mp4/webp/avif/gif."},
         "frames":{"type":"integer","minimum":2,"maximum":481,"description":"Video: width*height*frames <= 512000000. LTX 2.5 requires 8n+1, e.g. 33."},
         "fps":{"type":"integer","minimum":1,"maximum":60},
         "sampler":{"type":"string","minLength":1}, "scheduler":{"type":"string","minLength":1},
@@ -1067,8 +1067,9 @@ fn tools() -> Value {
     );
     let video_schema = json!({
         "type":"object","required":["input"],"additionalProperties":false,"properties":{
-            "input":{"type":"string","minLength":1,"description":"Local video path or session video job_id. Jobs chain on success and default to background."},
-            "output":{"type":"string","description":"New .mp4 file."},
+            "input":{"type":"string","minLength":1,"description":"Local video (including animated GIF, WebP or AVIF) path or session video job_id. Jobs chain on success and default to background."},
+            "output":{"type":"string","description":"New .mp4, .webp, .avif or .gif file."},
+            "format":{"type":"string","enum":imageworker::media::VIDEO_FORMATS},
             "output_dir":output_dir,"background":background
         }
     });
@@ -1076,9 +1077,9 @@ fn tools() -> Value {
     video_upscale_schema["properties"]["model"] = json!({"type":"string","description":"ID from video_upscalers. Default: kandinsky-vsr (temporal 2x)."});
     video_upscale_schema["properties"]["scale"] = json!({"type":"number","minimum":0,"maximum":8,"description":"0 or omitted uses native scale. VSR supports only 2x."});
     json!({"tools":[
-        {"name":"video_upscale","description":"Enlarge video at the original frame rate. Returns MP4 with audio if present.","inputSchema":video_upscale_schema},
+        {"name":"video_upscale","description":"Enlarge video at the original frame rate. Returns MP4 with optional audio, animated WebP, AVIF or GIF.","inputSchema":video_upscale_schema},
         {"name":"video_upscalers","description":"List video upscaler IDs.","inputSchema":empty},
-        {"name":"video_interpolate","description":"Double video frame rate with FILM. Returns MP4 with audio if present.","inputSchema":video_schema},
+        {"name":"video_interpolate","description":"Double video frame rate with FILM. Returns MP4 with optional audio, animated WebP, AVIF or GIF.","inputSchema":video_schema},
         {"name":"models","description":"Choose an ID with missing: [] and matching output and inputs. Use model_details for settings.","inputSchema":empty},
         {"name":"model_details","description":"Get defaults and current settings for one model.","inputSchema":{
             "type":"object","required":["model"],"additionalProperties":false,"properties":{"model":{"type":"string","minLength":1,"description":"ID from models."}}
@@ -1113,7 +1114,7 @@ fn tools() -> Value {
                 "model":{"type":"string"},"prompt":{"type":"string","minLength":1,"description":"Literal text. Provide either prompt or prompt_file."},
                 "prompt_file":{"type":"string","minLength":1,"description":"Absolute local UTF-8 .txt or .md file (up to 1 MiB) instead of prompt."},
                 "negative":{"type":"string","description":"Blank uses default negative prompt."},
-                "input":{"type":"string","description":"Local image for edits, first reference (<Picture 1>) or first frame. A video alone supplies REF2VA <Video 1> and optional <Audio 1>, FL2VA/LTX endpoints or Wan I2V first frame. Required for Wan I2V, omit for T2V."},
+                "input":{"type":"string","description":"Local image for edits, first reference (<Picture 1>) or first frame. A video (including animated GIF, WebP or AVIF) alone supplies REF2VA <Video 1> and optional <Audio 1>, FL2VA/LTX endpoints or Wan I2V first frame. Required for Wan I2V, omit for T2V."},
                 "refs":{"type":"array","items":{"type":"string"},"description":"Extra image paths after input. REF2VA takes up to 8 starting at <Picture 2>. FL2VA/LTX take one last frame."},
                 "mask":{"type":"string","description":"Local mask path. White edits, black preserves, gray blends."},
                 "region":{"type":"array","items":{"type":"integer","minimum":0},"minItems":4,"maxItems":4,

@@ -109,8 +109,12 @@ static LAST: Mutex<Option<(Revision, Arc<Source>)>> = Mutex::new(None);
 impl Source {
     fn open(path: &Path, cancel: &AtomicBool) -> Result<Arc<Self>> {
         ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
+        Self::open_cached(path, cancel, &LAST)
+    }
+
+    fn open_cached(path: &Path, cancel: &AtomicBool, cache: &Mutex<Option<(Revision, Arc<Source>)>>) -> Result<Arc<Self>> {
         let revision = Revision::read(path)?;
-        if let Some((key, source)) = &*LAST.lock().unwrap()
+        if let Some((key, source)) = &*cache.lock().unwrap()
             && *key == revision
         {
             return Ok(source.clone());
@@ -157,13 +161,13 @@ impl Source {
             timeline,
         });
         if Revision::read(path)? == revision && source.timeline.times.len() <= 1_000_000 {
-            *LAST.lock().unwrap() = Some((revision, source.clone()));
+            *cache.lock().unwrap() = Some((revision, source.clone()));
         }
         Ok(source)
     }
 }
 
-fn ratio(value: &serde_json::Value) -> Option<f64> {
+pub(super) fn ratio(value: &serde_json::Value) -> Option<f64> {
     let (a, b) = value.as_str()?.split_once('/')?;
     let n = a.parse::<f64>().ok()? / b.parse::<f64>().ok()?;
     (n.is_finite() && n > 0.).then_some(n)
@@ -349,6 +353,9 @@ impl ReferenceVideo {
     pub const RATE: u32 = 32000;
 
     pub fn decode(path: &Path, frames: u32, cancel: &AtomicBool) -> Result<Self> {
+        if super::animation::animated(path) {
+            return Self::animation(path, frames, cancel);
+        }
         let source = Source::open(path, cancel)?;
         let indices = source.timeline.indices(frames)?;
         thread::scope(|scope| {
@@ -362,6 +369,41 @@ impl ReferenceVideo {
             ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
             Ok(clip)
         })
+    }
+
+    fn animation(path: &Path, frames: u32, cancel: &AtomicBool) -> Result<Self> {
+        let clip = super::animation::Animation::open(path, 1024)?;
+        // Build presentation times without retaining the decoded canvases.
+        let mut decoded = (clip.frames)();
+        let mut times = Vec::with_capacity(clip.count);
+        let mut duration = 0.;
+        for i in 0..clip.count {
+            ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
+            times.push(duration);
+            // WebP exposes individual delays only while compositing frames.
+            let delay = match &clip.delays {
+                Some(delays) => delays[i],
+                None => decoded.next().context("Incomplete animation")??.1,
+            };
+            duration += f64::from(delay);
+        }
+        let indices = Timeline { times, duration }.indices(frames)?;
+        let mut selected = indices.iter().peekable();
+        let mut pixels = Vec::new();
+        let (mut width, mut height) = (0, 0);
+        for (i, frame) in decoded.take(clip.count).enumerate() {
+            ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
+            let (rgba, _) = frame?;
+            if selected.peek() == Some(&&i) {
+                let rgb = image::DynamicImage::ImageRgba8(rgba).into_rgb8();
+                (width, height) = rgb.dimensions();
+                while selected.next_if_eq(&&i).is_some() {
+                    pixels.extend_from_slice(rgb.as_raw());
+                }
+            }
+        }
+        ensure!(selected.next().is_none(), "Incomplete animation");
+        Ok(Self { width, height, pixels, audio: None })
     }
 
     fn pixels(
@@ -509,7 +551,9 @@ mod tests {
                 .success()
         );
         let stop = AtomicBool::new(false);
-        let source = Source::open(&path, &stop)?;
+        // Other parallel decoding tests may replace the global one-entry cache.
+        let cache = Mutex::new(None);
+        let source = Source::open_cached(&path, &stop, &cache)?;
         let meta = serde_json::json!({"codec_name":"h264","nb_frames":"120","time_base":"1/12288",
             "duration_ts":61440,"start_pts":0});
         let fast = Timeline::constant(&path, &meta, &stop).context("Missing CFR timeline")?;
@@ -517,7 +561,7 @@ mod tests {
         assert_eq!(fast.times, exact.times);
         assert_eq!(source.timeline.times, exact.times);
         assert_eq!(source.timeline.duration, exact.duration);
-        assert!(Arc::ptr_eq(&source, &Source::open(&path, &stop)?));
+        assert!(Arc::ptr_eq(&source, &Source::open_cached(&path, &stop, &cache)?));
         for (frames, count) in [(124, 107), (56, 56)] {
             let clip = ReferenceVideo::decode(&path, frames, &stop)?;
             let stride = 96 * 64 * 3;
@@ -558,7 +602,7 @@ mod tests {
                 .status()?
                 .success()
         );
-        let replaced = Source::open(&path, &stop)?;
+        let replaced = Source::open_cached(&path, &stop, &cache)?;
         assert!(!Arc::ptr_eq(&source, &replaced));
         assert!(!replaced.audio);
         assert!(Timeline::constant(&path, &meta, &stop).is_none());

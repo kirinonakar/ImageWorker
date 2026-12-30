@@ -344,11 +344,7 @@ impl Studio {
         let settings = self.read(cx)?;
         let upscaler = self.cat.upscaler(&self.settings.upscale)?;
         let name = display_name(&self.settings.upscale);
-        let format = if matches!(settings.format.as_str(), "png" | "jpeg" | "webp") {
-            settings.format.clone()
-        } else {
-            "png".into()
-        };
+        let format = self.image_output_format().to_owned();
         let taken: Vec<PathBuf> = self.queue.iter().map(|j| j.output().clone()).collect();
         let output = unique_path_avoiding(
             self.cfg
@@ -441,6 +437,19 @@ impl Studio {
         Ok(())
     }
 
+    pub(super) fn image_output_format(&self) -> &str {
+        let format = if self.is_video() { &self.cfg.image_format } else { &self.settings.format };
+        match format.as_str() {
+            "jpeg" | "webp" => format,
+            _ => "png",
+        }
+    }
+
+    pub(super) fn video_output_format(&self) -> &'static str {
+        let format = if self.is_video() { &self.settings.format } else { &self.cfg.video_format };
+        media::video_format(format).unwrap_or("mp4")
+    }
+
     pub(super) fn filter_video(&mut self, upscale: bool, cx: &App) -> Result<()> {
         use film::VideoFilter;
         ensure!(!self.busy, t("이미 작업 중입니다", "Already working"));
@@ -463,7 +472,8 @@ impl Studio {
             (VideoFilter::Esrgan { path: model.path.clone(), scale }, tr!("{} 준비 중…", "Preparing {}…", display_name(id)))
         };
         let suffix = filter.suffix();
-        let output = unique_path(self.cfg.output_dir().join(format!("iw_{}-{suffix}.mp4", file_stamp())));
+        let format = self.video_output_format();
+        let output = unique_path(self.cfg.output_dir().join(format!("iw_{}-{suffix}.{format}", file_stamp())));
         self.cancel.store(false, Ordering::Relaxed);
         self.commands.send(Command::VideoFilter {
             filter,
@@ -504,11 +514,7 @@ impl Studio {
         ))?;
         let (iw, ih) = self.preview_size(&source)?;
         let (width, height) = size_from(mp, iw as f32, ih as f32);
-        let format = if matches!(self.settings.format.as_str(), "png" | "jpeg" | "webp") {
-            self.settings.format.clone()
-        } else {
-            "png".into()
-        };
+        let format = self.image_output_format().to_owned();
         let output = unique_path(
             self.cfg
                 .output_dir()

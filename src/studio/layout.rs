@@ -208,9 +208,17 @@ impl Studio {
             && let Some(name) = self.active_video().and_then(|path| path.file_name())
             && self.status.ends_with(name.to_string_lossy().as_ref())
         {
+            let frames = match self.video_frames {
+                Some(count) => count.to_string(),
+                None if info.duration > 0. => format!("~{:.0}", (info.duration * info.fps).max(1.)),
+                None => "–".into(),
+            };
+            let duration = if info.duration > 0. { format!("{:.3}", info.duration) } else { "–".into() };
+            let timing = tr!("{}프레임   ·   {}초", "{} frames   ·   {}s", frames, duration);
             return format!(
-                "{}   ·   {} × {} ({}MP)   ·   {} fps",
-                self.status, info.width, info.height, mp_text(info.width, info.height), info.fps
+                "{}   ·   {} × {} ({}MP)   ·   {} fps   ·   {}",
+                self.status, info.width, info.height, mp_text(info.width, info.height),
+                fmt_num(info.fps), timing
             );
         }
         self.status.clone()
