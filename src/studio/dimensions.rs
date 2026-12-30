@@ -16,30 +16,22 @@ pub(super) const RATIOS: [(&str, u32, u32); 13] = [
     ("9:21", 9, 21),
 ];
 const MEGAPIXEL: f32 = 1024. * 1024.;
-fn snap32(v: f32) -> u32 {
-    (((v / 32.).round() as u32).max(2) * 32).clamp(64, 4096)
-}
 pub(super) fn size_from(mp: f32, rw: f32, rh: f32) -> (u32, u32) {
-    let area = mp.clamp(0.05, 16.) * MEGAPIXEL;
-    let w = snap32((area * rw / rh).sqrt());
-    (w, snap32(w as f32 * rh / rw))
+    let area = f64::from(mp.clamp(0.05, 16.) * MEGAPIXEL);
+    let ratio = f64::from(rw) / f64::from(rh);
+    let long = (area * ratio.max(1. / ratio)).sqrt().min(4096.);
+    let short = (long * ratio.min(1. / ratio)).round().max(1.) as u32;
+    if rw >= rh { (long.round() as u32, short) } else { (short, long.round() as u32) }
 }
 
-/// Fit the selected video MP budget to the source aspect without inheriting
-/// its pixel dimensions. Search the output grid to minimize relative errors
-/// in both megapixels and aspect ratio.
 pub(super) fn video_size_from(
     model: &Model,
     mp: f32,
     (iw, ih): (u32, u32),
     frames: u32,
 ) -> (u32, u32) {
-    let spatial = model.family == Family::Ltx25 && model.files.contains_key("ltx_spatial");
-    let align = match model.family {
-        Family::Ltx25 if spatial => 2, // LTX internally pads/crops the x2 pass
-        Family::Wan22 => 16,
-        _ => 32, // H3 (including Pika) and single-pass LTX
-    };
+    let spatial = model.files.contains_key("ltx_spatial");
+    let align = model.capabilities().preferred_dimension_multiple;
     // Native video backends round the frame count up to their temporal grid.
     let (step, start): (u32, u32) = match model.family {
         Family::MiniMaxH3 => (17, 5),
@@ -51,42 +43,18 @@ pub(super) fn video_size_from(
     let area =
         (f64::from(mp) * f64::from(MEGAPIXEL)).clamp(64. * 64., (limit as f64).min(4096. * 4096.));
     let ratio = (f64::from(iw.max(1)) / f64::from(ih.max(1))).clamp(1. / 64., 64.);
-    // If the requested aspect is too extreme for the supported dimensions,
-    // keep the area and use the closest achievable aspect.
-    let ideal_w = (area * ratio)
-        .sqrt()
-        .clamp((area / 4096.).max(64.), (area / 64.).min(4096.));
-    let ideal_h = area / ideal_w;
-    let mut best = (64, 64);
-    let mut error = f64::INFINITY;
-    for w in (64..=4096u32).step_by(align as usize) {
-        let cw = if spatial {
-            w.next_multiple_of(64).max(128)
-        } else {
-            w
-        };
-        // Respect the padded LTX canvas budget, rather than inadvertently
-        // switching the x2 workflow back to the single pass.
-        let max_h = ((limit / u64::from(cw)).min(4096)) as u32;
-        let max_h = if spatial { max_h / 64 * 64 } else { max_h };
-        let max_h = max_h / align * align;
-        if max_h < if spatial { 128 } else { 64 } {
-            continue;
+    // Reduce both axes together until the padded sampling canvas fits.
+    let aspect = ratio.max(1. / ratio);
+    let longest = (area * aspect).sqrt().min(4096.);
+    let mut long = (longest / 2.).round() as u32 * 2;
+    loop {
+        let short = ((long as f64 / aspect / 2.).round() as u32 * 2).max(64);
+        let pad = |n: u32| if spatial { n.next_multiple_of(64).max(128) } else { n.next_multiple_of(align) };
+        if u64::from(pad(long)) * u64::from(pad(short)) <= limit || long <= 64 {
+            return if iw >= ih { (long, short) } else { (short, long) };
         }
-        // At each width the nearest valid heights bracket the ideal height.
-        // Squared log-size errors balance relative MP and aspect errors.
-        let low = ((ideal_h / f64::from(align)).floor() as u32 * align).clamp(64, max_h);
-        let high = (low + align).min(max_h);
-        for h in [low, high] {
-            let score =
-                (f64::from(w) / ideal_w).ln().powi(2) + (f64::from(h) / ideal_h).ln().powi(2);
-            if score < error {
-                error = score;
-                best = (w, h);
-            }
-        }
+        long -= 2;
     }
-    best
 }
 pub(super) fn gcd(a: u32, b: u32) -> u32 {
     if b == 0 { a } else { gcd(b, a % b) }
@@ -253,7 +221,7 @@ impl Studio {
         let (w, h) = match self.preview_size(&path) {
             Ok((w, h)) => {
                 let scale = (4096. / (w.max(h) as f32)).min(1.);
-                (snap32(w as f32 * scale), snap32(h as f32 * scale))
+                ((w as f32 * scale).round().max(64.) as u32, (h as f32 * scale).round().max(64.) as u32)
             }
             Err(e) => {
                 self.fail(e.into());
@@ -295,8 +263,17 @@ impl Studio {
             }
         }
     }
+    fn generation_size(&self, mp: f32, rw: f32, rh: f32, cx: &App) -> (u32, u32) {
+        if let Some(m) = self.cat.models.get(self.current).filter(|m| m.video()) {
+            let frames = self.field_number("frames", cx).unwrap_or(self.settings.frames as f32);
+            return video_size_from(m, mp, ((rw * 1024.) as u32, (rh * 1024.) as u32), frames as u32);
+        }
+        let (w, h) = size_from(mp, rw, rh);
+        (w.max(64), h.max(64))
+    }
+
     pub(super) fn sync_size(&mut self, mp: f32, cx: &mut Context<Self>) {
-        let (w, h) = size_from(mp, self.aspect.0, self.aspect.1);
+        let (w, h) = self.generation_size(mp, self.aspect.0, self.aspect.1, cx);
         self.set_dims(w, h, cx);
         self.remember_size(mp, cx);
     }
@@ -357,7 +334,7 @@ impl Studio {
         let text = fmt_num(mp);
         self.mp_synced = text.clone();
         self.mp.update(cx, |f, cx| f.set_text(text, cx));
-        let (w, h) = size_from(mp, self.aspect.0, self.aspect.1);
+        let (w, h) = self.generation_size(mp, self.aspect.0, self.aspect.1, cx);
         self.landscape = saved.landscape; // only authoritative for square dimensions
         self.set_dims(w, h, cx);
     }
@@ -455,7 +432,7 @@ impl Studio {
                 if (landscape && rw < rh) || (!landscape && rw > rh) {
                     continue;
                 }
-                let (pw, ph) = size_from(mp, rw as f32, rh as f32);
+                let (pw, ph) = self.generation_size(mp, rw as f32, rh as f32, cx);
                 let selected =
                     (self.aspect.0 / self.aspect.1 - rw as f32 / rh as f32).abs() < 0.005;
                 list = list.child(

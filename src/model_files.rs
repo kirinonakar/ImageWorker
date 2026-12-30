@@ -1,6 +1,9 @@
 use crate::{Catalog, Config, Model, Settings, tr};
 use anyhow::{Result, ensure};
-use std::{collections::BTreeMap, path::{Path, PathBuf}};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 #[derive(Debug)]
 pub struct ModelFile {
@@ -22,7 +25,7 @@ impl<'a> Resolver<'a> {
         Self { cfg, root, loras }
     }
 
-    fn lookup(&self, key: &str, value: &str) -> Option<PathBuf> {
+    pub(super) fn lookup(&self, key: &str, value: &str) -> Option<PathBuf> {
         // A picker selection is exact. Never substitute another file with the same name.
         let name = value.replace('\\', "/");
         if name.contains(':') || name.split('/').any(|part| matches!(part, "" | "." | "..")) {
@@ -187,10 +190,21 @@ impl Config {
                 if name.is_empty() {
                     continue;
                 }
-                let row = cat
-                    .combinations
-                    .get(id)
-                    .and_then(|rows| rows.iter().find(|r| r.key == *key));
+                let rows = if id == Catalog::UPSCALE_FILES {
+                    Some(&cat.upscale_files)
+                } else {
+                    cat.combinations.get(id)
+                };
+                let row = rows.and_then(|rows| rows.iter().find(|r| r.key == *key));
+                if id == Catalog::UPSCALE_FILES && key.starts_with("model/")
+                    && row.is_some_and(|r| r.missing) && next.root.join(name).is_file()
+                {
+                    anyhow::bail!("{}", tr!(
+                        "지원하지 않거나 읽을 수 없는 업스케일 모델입니다: {}",
+                        "Unsupported or unreadable upscale model: {}",
+                        name
+                    ));
+                }
                 ensure!(
                     row.is_some_and(|r| !r.missing),
                     "{}",
@@ -217,6 +231,81 @@ impl Config {
 }
 
 impl Catalog {
+    pub(crate) fn resolve_upscalers(&mut self, cfg: &Config, root: &Path, ae: Option<&PathBuf>) {
+        let resolver = Resolver::new(cfg, root, &self.loras);
+        let overrides = cfg.model_files.get(Self::UPSCALE_FILES);
+        let mut models = std::mem::take(&mut self.upscalers);
+        // Keep a slot editable even if the original or its replacement disappears.
+        let ids: std::collections::BTreeSet<_> = models
+            .keys()
+            .cloned()
+            .chain(
+                overrides
+                    .into_iter()
+                    .flat_map(|map| map.keys())
+                    .filter_map(|key| {
+                        key.strip_prefix("model/")
+                            .or_else(|| key.strip_prefix("ae/"))
+                            .map(str::to_owned)
+                    }),
+            )
+            .collect();
+        let sr = std::cell::OnceCell::new();
+        for id in ids {
+            let key = format!("model/{id}");
+            let custom = overrides.and_then(|m| m.get(&key));
+            let default = models.remove(&id);
+            let model = match custom {
+                Some(value) => resolver.lookup(&key, value).and_then(|path| {
+                    let (arch, _) = crate::upscale::probe_upscaler(&path, &sr, Some(&cfg.cuda))?;
+                    Some(crate::Upscaler {
+                        path,
+                        arch: arch.into(),
+                        vae: None,
+                    })
+                }),
+                None => default.clone(),
+            };
+            self.upscale_files.push(ModelFile {
+                key,
+                value: custom.unwrap_or(&id).clone(),
+                expected: id.clone(),
+                missing: model.is_none(),
+                custom: custom.is_some(),
+            });
+            let key = format!("ae/{id}");
+            let custom = overrides.and_then(|m| m.get(&key));
+            let mut model = model;
+            if model
+                .as_ref()
+                .or(default.as_ref())
+                .is_some_and(crate::Upscaler::diffusion)
+                || (model.is_none() && custom.is_some())
+            {
+                let vae = match custom {
+                    Some(value) => resolver.lookup(&key, value),
+                    None => ae.cloned(),
+                };
+                self.upscale_files.push(ModelFile {
+                    key,
+                    value: custom
+                        .cloned()
+                        .or_else(|| vae.as_ref().map(|p| relative(root, p)))
+                        .unwrap_or_default(),
+                    expected: "vae/ae.safetensors".into(),
+                    missing: vae.is_none(),
+                    custom: custom.is_some(),
+                });
+                if let Some(model) = &mut model {
+                    model.vae = vae;
+                }
+            }
+            if let Some(model) = model {
+                self.upscalers.insert(id, model);
+            }
+        }
+    }
+
     pub fn update_loras(
         &self,
         old: &Catalog,
@@ -278,6 +367,72 @@ mod tests {
             ..Default::default()
         })
     }
+    #[test]
+    fn add_first_upscaler_outside_scanned_folders() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let id = "custom/first.safetensors";
+        let cfg = fixture(root, &[id])?;
+        let header = br#"{"gblocks.0.weight":{}}"#;
+        fs::write(
+            root.join(id),
+            [&(header.len() as u64).to_le_bytes()[..], header].concat(),
+        )?;
+        let cat = cfg.catalog()?;
+        assert!(cat.upscale_files.is_empty());
+        let edits = BTreeMap::from([(
+            Catalog::UPSCALE_FILES.into(),
+            BTreeMap::from([(format!("model/{id}"), id.into())]),
+        )]);
+        let (cfg, _) = cfg.edit_files(&cat, &edits)?;
+        cfg.save_to(root)?;
+        let cat = Config::read_from(root)?.catalog()?;
+        assert_eq!(cat.upscalers.len(), 1);
+        assert_eq!(cat.upscalers[id].arch, "mosr");
+        assert_eq!(cat.upscalers[id].path, root.join(id));
+        Ok(())
+    }
+
+    #[test]
+    fn upscaler_and_ae_overrides_survive_reload_and_reset() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let id = "diffusion_models/kandinsky-imagesr.safetensors";
+        let replacement = "other/renamed.safetensors";
+        let ae = "vae/custom.safetensors";
+        let cfg = fixture(root, &[id, replacement, ae])?;
+        let header = br#"{"time_embed_table":{},"visual_transformer_blocks.0.test":{}}"#;
+        fs::write(
+            root.join(replacement),
+            [&(header.len() as u64).to_le_bytes()[..], header].concat(),
+        )?;
+        let cat = cfg.catalog()?;
+        assert!(cat.upscale_files[1].missing);
+        let edit = |model: &str, vae: &str| {
+            BTreeMap::from([(
+                Catalog::UPSCALE_FILES.into(),
+                BTreeMap::from([
+                    (format!("model/{id}"), model.into()),
+                    (format!("ae/{id}"), vae.into()),
+                ]),
+            )])
+        };
+        let (cfg, _) = cfg.edit_files(&cat, &edit(replacement, ae))?;
+        cfg.save_to(root)?;
+        let cfg = Config::read_from(root)?;
+        let cat = cfg.catalog()?;
+        assert_eq!(cat.upscalers[id].path, root.join(replacement));
+        assert_eq!(cat.upscalers[id].vae, Some(root.join(ae)));
+        fs::rename(root.join(ae), root.join("vae/ae.safetensors"))?;
+        let cat = cfg.catalog()?;
+        assert!(cat.upscale_files[1].missing);
+        assert!(cat.upscalers[id].vae.is_none());
+        let (_, cat) = cfg.edit_files(&cat, &edit("", ""))?;
+        assert_eq!(cat.upscalers[id].path, root.join(id));
+        assert_eq!(cat.upscalers[id].vae, Some(root.join("vae/ae.safetensors")));
+        Ok(())
+    }
+
     #[test]
     fn picked_files_survive_reload_and_missing_weights() -> Result<()> {
         let dir = tempfile::tempdir()?;

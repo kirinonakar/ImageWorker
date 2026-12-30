@@ -229,13 +229,12 @@ impl Studio {
             !paths.is_empty(),
             t("이미지를 선택하세요", "Select an image")
         );
-        ensure!(
-            !self.accepts_end_frame() || paths.len() <= 2,
-            t(
-                "첫 프레임과 마지막 프레임만 선택하세요",
-                "Select only the first and last frames"
-            )
-        );
+        if let Some(model) = self.cat.models.get(self.current) {
+            let caps = model.capabilities();
+            ensure!(caps.allows_references(paths.len() - 1), "{}",
+                tr!("추가 입력 이미지는 최대 {}장입니다", "At most {} additional images allowed",
+                    caps.max_references.unwrap_or_default()));
+        }
         for path in &paths {
             Self::validate_image(path)?;
         }
@@ -291,6 +290,11 @@ impl Studio {
         } else {
             if self.accepts_end_frame() {
                 self.refs.clear();
+            } else if let Some(model) = self.cat.models.get(self.current)
+                && !model.capabilities().allows_references(self.refs.len() + 1)
+            {
+                self.status = t("추가 입력 이미지 수 한도에 도달했습니다", "Reference image limit reached").into();
+                return;
             }
             self.refs.push(path);
         }

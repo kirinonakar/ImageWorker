@@ -92,13 +92,13 @@ impl Catalog {
             .map(|(_, path)| path.clone());
         let sr = std::cell::OnceCell::new();
         for (id, p) in upscale_files {
-            if let Some((arch, diffusion)) = crate::upscale::probe_upscaler(&p, &sr, Some(&cfg.cuda)) {
+            if let Some((arch, _)) = crate::upscale::probe_upscaler(&p, &sr, Some(&cfg.cuda)) {
                 cat.upscalers.insert(
                     id,
                     Upscaler {
                         path: p,
                         arch: arch.into(),
-                        vae: diffusion.then(|| flux_vae.clone()).flatten(),
+                        vae: None,
                     },
                 );
             }
@@ -171,7 +171,7 @@ impl Catalog {
                     Upscaler {
                         path: p.clone(),
                         arch: arch.into(),
-                        vae: flux_vae.clone(),
+                        vae: None,
                     },
                 );
                 continue;
@@ -375,6 +375,7 @@ impl Catalog {
                 m.id.clone(),
             )
         });
+        cat.resolve_upscalers(cfg, &root, flux_vae.as_ref());
         Ok(cat)
     }
 }

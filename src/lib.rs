@@ -32,7 +32,7 @@ pub use enhance::{
 };
 pub use jobs::{Job, TextJob, UpscaleJob};
 pub use language::{apply_language, english, t};
-pub use model::{Family, Model};
+pub use model::{Family, InputMode, Model, ModelCapabilities};
 pub use model_files::ModelFile;
 pub use paths::{file_stamp, home, unique_path, unique_path_avoiding};
 pub use request::Request;

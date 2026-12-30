@@ -136,10 +136,10 @@ fn h3_endpoints_and_references_are_distinct() -> Result<()> {
         if endpoints {
             assert_eq!(
                 (start.dimensions(), finish.dimensions()),
-                ((64, 64), (64, 64))
+                ((64, 32), (16, 32))
             );
-            assert!(start.pixels().all(|p| *p == red));
-            assert!(finish.pixels().all(|p| *p == blue));
+            assert_eq!((start[(0, 0)], finish[(0, 0)]), (edge, edge));
+            assert_eq!((start[(32, 16)], finish[(8, 16)]), (red, blue));
         } else {
             assert_eq!(
                 (start.dimensions(), finish.dimensions()),

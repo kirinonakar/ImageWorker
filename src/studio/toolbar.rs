@@ -6,7 +6,7 @@ fn toolbar_label(text: &'static str) -> Div {
 
 impl Studio {
     pub(super) fn toolbar(&self, cx: &mut Context<Self>) -> Div {
-        let video = self.is_video();
+        let caps = self.cat.models.get(self.current).map(Model::capabilities);
         let has_src = self.input.is_some() || self.source_video.is_some();
         // 동영상 재생 화면도 닫기 버튼으로 닫을 수 있게 한다.
         let video_open = self.active_video().is_some();
@@ -91,7 +91,7 @@ impl Studio {
                         })),
                 )
             })
-            .when(!video_open && !video && self.region.is_some(), |r| {
+            .when(!video_open && caps.is_none_or(|c| c.supports_region) && self.region.is_some(), |r| {
                 r.child(
                     button(
                         "frame",
@@ -108,7 +108,7 @@ impl Studio {
                     })),
                 )
             })
-            .when(self.source && !video && !video_open, |r| {
+            .when(self.source && caps.is_none_or(|c| c.supports_mask) && !video_open, |r| {
                 r.when(self.region.is_some() || self.mask.is_some(), |r| {
                     r.child(
                         button("reset-mask", t("선택 해제", "Clear selection"), false).on_click(
@@ -302,7 +302,7 @@ impl Studio {
                 t("<Video 1> 전체 구간 균등 참조 · 소리가 있으면 <Audio 1> 함께 참조", "<Video 1> sampled across the full clip · <Audio 1> when available")
             } else if model.accepts_end_frame() {
                 t("동영상 입력 · 첫 프레임과 마지막 프레임 사용", "Video input · first and last frames")
-            } else if model.family == Family::Wan22 && !model.auto_aspect() {
+            } else if model.capabilities().input_mode == InputMode::TextToVideo {
                 t("동영상을 입력하려면 Wan I2V를 선택하세요", "Select Wan I2V for video input")
             } else {
                 t("동영상 입력 · 첫 프레임 사용", "Video input · first frame")

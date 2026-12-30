@@ -18,6 +18,8 @@ pub struct Catalog {
     #[serde(skip)]
     pub combinations: BTreeMap<String, Vec<ModelFile>>,
     #[serde(skip)]
+    pub upscale_files: Vec<ModelFile>,
+    #[serde(skip)]
     moss_llm: Option<PathBuf>,
     #[serde(skip)]
     moss_tokenizer: Option<PathBuf>,
@@ -27,6 +29,8 @@ pub struct Catalog {
 }
 
 impl Catalog {
+    pub const UPSCALE_FILES: &str = "upscale_models";
+
     pub fn enhance_job(&self, prompt: &str, vram: f64, mode: EnhanceMode) -> Result<TextJob> {
         Ok(TextJob {
             llm_path: self.moss_llm.clone().with_context(|| {

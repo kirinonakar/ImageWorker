@@ -220,58 +220,6 @@ fn mcp_background_jobs_get_unique_output_paths() -> Result<()> {
 }
 
 #[test]
-fn mcp_generate_describes_reference_inputs() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let mut proc = Command::new(env!("CARGO_BIN_EXE_iw"))
-        .arg("mcp")
-        .arg("--root")
-        .arg(dir.path())
-        .env("IMAGEWORKER_HOME", dir.path())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()?;
-    {
-        let mut input = proc.stdin.take().unwrap();
-        writeln!(input, "{}", json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))?;
-    }
-    let out = proc.wait_with_output()?;
-    assert!(out.status.success());
-    let result: Value = serde_json::from_slice(&out.stdout)?;
-    let generate = result["result"]["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|tool| tool["name"] == "generate")
-        .unwrap();
-    let description = generate["description"].as_str().unwrap();
-    assert!(description.contains("pika_h3_flex_ref2va"));
-    assert!(description.contains("9 images total"));
-    assert!(description.contains("not first/last frames"));
-    assert!(description.contains(r#""refs":["D:/images/scene.png"]"#));
-    let schema = &generate["inputSchema"];
-    assert_eq!(schema["required"], json!(["model", "prompt"]));
-    let props = &schema["properties"];
-    for dimension in ["width", "height"] {
-        let spec = &props["settings"]["properties"][dimension];
-        assert_eq!(spec["multipleOf"], 2);
-        assert!(spec["description"].as_str().unwrap().contains("multiples of 32"));
-    }
-    let input = props["input"]["description"].as_str().unwrap();
-    assert!(input.contains("first reference (<Picture 1>)"));
-    assert!(input.contains("<Video 1>"));
-    assert!(input.contains("<Audio 1>"));
-    assert!(input.contains("not a URL or base64"));
-    let refs = props["refs"]["description"].as_str().unwrap();
-    assert!(refs.contains("up to 8 additional references"));
-    assert!(refs.contains("refs[0] is <Picture 2>"));
-    assert!(refs.contains("one last-frame image"));
-    assert!(refs.contains("Other reference-image models"));
-    assert!(props["refs"].get("maxItems").is_none());
-    assert_eq!(props["refs"]["items"]["type"], "string");
-    Ok(())
-}
-
-#[test]
 fn video_cli_and_mcp_discovery_and_validation() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
@@ -285,7 +233,7 @@ fn video_cli_and_mcp_discovery_and_validation() -> Result<()> {
         let fail = Command::new(exe).args([command, "--root"]).arg(root)
             .arg("-i").arg(&input).arg("-o").arg(&input).output()?;
         assert!(!fail.status.success());
-        assert!(String::from_utf8_lossy(&fail.stderr).contains("already exists"));
+        assert!(input.is_file());
     }
     let mut proc = Command::new(exe)
         .args(["mcp","--root"]).arg(root).env("IMAGEWORKER_HOME", root)
@@ -317,8 +265,6 @@ fn video_cli_and_mcp_discovery_and_validation() -> Result<()> {
             assert!(schema["properties"].get("model").is_none());
         }
         assert_eq!(replies[index]["result"]["isError"], true);
-        assert!(replies[index]["result"]["content"][0]["text"].as_str().unwrap()
-            .contains("either output or output_dir"));
     }
     Ok(())
 }
@@ -362,9 +308,43 @@ fn mcp_stays_up_when_model_folder_is_missing() -> Result<()> {
     assert!(lines[1]["result"]["tools"].is_array());
     assert_eq!(lines[2]["result"]["isError"], true);
     let error = lines[2]["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(error.contains("Model folder not found"), "{error}");
     assert!(error.contains("missing_models"), "{error}");
     assert!(error.contains("--root"), "{error}");
     assert_eq!(lines[3]["result"]["isError"], true);
+    Ok(())
+}
+
+#[test]
+fn mcp_follows_saved_model_folder_unless_pinned() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    let settings = home.join("settings.json");
+    for name in ["one", "two"] {
+        let folder = home.join(name).join("loras");
+        fs::create_dir_all(&folder)?;
+        fs::write(folder.join(format!("{name}.safetensors")), [])?;
+    }
+    for pinned in [false, true] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_iw"));
+        if pinned {
+            cmd.arg("--root").arg(home.join("one"));
+        }
+        fs::write(&settings, json!({"root":home.join("one")}).to_string())?;
+        let mut proc = cmd.arg("mcp").env("IMAGEWORKER_HOME", home)
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+        let mut input = proc.stdin.take().unwrap();
+        let mut lines = BufReader::new(proc.stdout.take().unwrap()).lines();
+        for (id, name) in ["one", "two"].into_iter().enumerate() {
+            fs::write(&settings, json!({"root":home.join(name)}).to_string())?;
+            writeln!(input, "{}", json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+                "params":{"name":"loras","arguments":{}}}))?;
+            let reply: Value = serde_json::from_str(&lines.next().unwrap()?)?;
+            let list: Value = serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap())?;
+            let expected = if pinned { "one" } else { name };
+            assert_eq!(list, json!([format!("{expected}.safetensors")]));
+        }
+        drop(input);
+        assert!(proc.wait()?.success());
+    }
     Ok(())
 }

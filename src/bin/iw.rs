@@ -185,15 +185,24 @@ fn main() -> Result<()> {
     }
     // CLI output and errors are always English.
     apply_language(Some("en"));
-    let mut cfg = Config::read()?;
+    let doctor = matches!(cli.cmd, Cmd::Doctor);
+    let (mut cfg, config_error) = match Config::read() {
+        Ok(cfg) => (cfg, None),
+        Err(err) if doctor => (Config::default(), Some(err)),
+        Err(err) => return Err(err),
+    };
+    let follow_gui = cli.root.is_none();
     if let Some(root) = cli.root {
         cfg.root = root
     }
     if let Some(dir) = cli.output_dir {
         cfg.output = dir
     }
-    if matches!(cli.cmd, Cmd::Doctor) {
-        println!("{}", diagnostics::report(&cfg));
+    if doctor {
+        println!("{}", diagnostics::report_with_config(&cfg, config_error.as_ref()));
+        if config_error.is_some() {
+            bail!("Invalid settings.json");
+        }
         return Ok(());
     }
     // MCP·배치는 잘못된 모델 폴더에서도 연결을 유지하고 요청 시점에 오류를 돌려준다.
@@ -392,7 +401,7 @@ fn main() -> Result<()> {
         }
         Cmd::Batch | Cmd::Mcp => {
             let mcp = matches!(cli.cmd, Cmd::Mcp);
-            let cat = cat.map_err(|e| format!("{e:#}\n{CATALOG_FIX}"));
+            let mut cat = cat.map_err(|e| format!("{e:#}\n{CATALOG_FIX}"));
             let shared = Arc::new(Shared::new());
             let (tx, rx) = mpsc::channel::<String>();
             let reader = shared.clone();
@@ -416,6 +425,18 @@ fn main() -> Result<()> {
                         continue;
                     };
                     let cancel = shared.register(id);
+                    // Jobs already submitted own their paths. Only refresh future requests.
+                    if follow_gui && req["method"] == "tools/call"
+                        && !matches!(req["params"]["name"].as_str(), Some("job_status" | "job_cancel" | "release_memory"))
+                        && let Ok(saved) = Config::read()
+                        && (saved.root != cfg.root || saved.model_files != cfg.model_files || cat.is_err())
+                    {
+                        cfg.root = saved.root;
+                        cfg.model_files = saved.model_files;
+                        cfg.presets = saved.presets;
+                        cfg.last = saved.last;
+                        cat = cfg.catalog().map_err(|e| format!("{e:#}\n{CATALOG_FIX}"));
+                    }
                     if let Some(reply) = rpc(&req, &cat, &cfg, &shared, &gpu_tx, &cancel) {
                         shared.unregister(id);
                         if !shared.send(&reply) {
@@ -989,31 +1010,14 @@ fn model_list(cat: &Catalog) -> Value {
 fn model_details(cat: &Catalog, cfg: &Config, id: &str) -> Result<Value> {
     let model = cat.find(id)?;
     let mut details = model_summary(model);
+    details["capabilities"] = json!(model.capabilities());
     details["defaults"] = json!(model.defaults());
     details["settings"] = json!(cfg.settings(model));
     Ok(details)
 }
 
 fn model_summary(m: &Model) -> Value {
-    let inputs: &[&str] = if m.family == Family::Wan22 {
-        if m.auto_aspect() {
-            &["first_frame", "video_first_frame"]
-        } else {
-            &["text"]
-        }
-    } else if m.accepts_end_frame() {
-        &["text", "first_frame", "first_last_frames", "video_endpoints"]
-    } else if m.video() && m.reference() {
-        &["text", "references", "reference_video"]
-    } else if m.reference() {
-        &["text", "references"]
-    } else if m.video() {
-        &["text", "first_frame", "video_first_frame"]
-    } else if m.id.contains("inpaint") {
-        &["image_mask", "image_region"]
-    } else {
-        &["text", "image", "image_mask", "image_region"]
-    };
+    let inputs = m.capabilities().inputs();
     json!({
         "id":m.id, "family":m.family, "missing":m.missing,
         "output":if m.video() {"video"} else {"image"}, "edit":m.edit_badge(), "inputs":inputs
@@ -1022,8 +1026,8 @@ fn model_summary(m: &Model) -> Value {
 
 fn tools() -> Value {
     let empty = json!({"type":"object","properties":{},"additionalProperties":false});
-    let size = json!({"type":"integer","minimum":64,"maximum":4096,"multipleOf":2,
-        "description":"Pixels: multiples of 16. LTX 2.5: even with spatial x2, otherwise multiples of 32."});
+    let size = json!({"type":"integer","minimum":64,"maximum":4096,
+        "description":"Pixels. Use even dimensions for video. Model padding is removed after generation."});
     let output = json!({"type":"string","description":"New file. Extension sets or must match format (.jpg = jpeg)."});
     let output_dir = json!({"type":"string","description":"Auto-name here or in default folder. Excludes output."});
     let background =
@@ -1428,6 +1432,12 @@ mod queue_tests {
             assert_eq!(model["edit"], expected, "{}", model["id"]);
             let details = call("model_details", json!({"model":model["id"]}))?;
             assert_eq!(details["edit"], expected);
+            let caps = &details["capabilities"];
+            assert_eq!(caps["supports_mask"], model["output"] == "image");
+            if model["id"] == "pika_h3_flex_ref2va" {
+                assert_eq!(caps["max_references"], 8);
+                assert_eq!(caps["accepts_reference_audio"], true);
+            }
         }
         assert!(list[0].get("settings").is_none() && list[0].get("defaults").is_none());
         let details = call("model_details", json!({"model":"wan_t2v"}))?;

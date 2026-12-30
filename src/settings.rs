@@ -51,8 +51,9 @@ pub struct Lora {
 impl Settings {
     pub fn validate(&self, m: &Model) -> Result<()> {
         let s = self;
+        let caps = m.capabilities();
         ensure!(
-            !s.hires_fix || m.hires_fix_supported(),
+            !s.hires_fix || caps.supports_hires,
             "{}",
             tr!(
                 "Hires fix는 SDXL/SD 1.5에서만 사용할 수 있습니다",
@@ -73,12 +74,12 @@ impl Settings {
             ensure!(
                 (64..=4096).contains(&s.width)
                     && (64..=4096).contains(&s.height)
-                    && s.width.is_multiple_of(16)
-                    && s.height.is_multiple_of(16),
+                    && s.width.is_multiple_of(caps.dimension_multiple)
+                    && s.height.is_multiple_of(caps.dimension_multiple),
                 "{}",
                 tr!(
-                    "가로·세로는 64~4096 사이 16의 배수",
-                    "Width and height must be multiples of 16 between 64 and 4096"
+                    "가로·세로는 64~4096, 동영상은 짝수",
+                    "Use 64–4096 pixels per side and even dimensions for video"
                 )
             );
         }
@@ -96,11 +97,12 @@ impl Settings {
             )
         );
         if m.video() {
+            let (cw, ch) = m.canvas((s.width, s.height));
             ensure!(
                 matches!(s.format.as_str(), "mp4" | "webp" | "avif")
                     && (1..=60).contains(&s.fps)
                     && (2..=481).contains(&s.frames)
-                    && s.width as u64 * s.height as u64 * s.frames as u64 <= VIDEO_PIXEL_BUDGET,
+                    && cw as u64 * ch as u64 * s.frames as u64 <= VIDEO_PIXEL_BUDGET,
                 "{}",
                 tr!("동영상 설정 범위 오류", "Video settings out of range")
             );

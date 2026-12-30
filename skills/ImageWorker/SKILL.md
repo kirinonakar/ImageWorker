@@ -50,7 +50,7 @@ Inpainting requires exactly one of `--mask` and `--region` plus the source image
 | Option | Effect |
 |---|---|
 | `--negative "text"` | Features to avoid. Empty uses the default negative prompt. |
-| `--width W --height H` | Set both for exact dimensions. Use 64-4096 pixels in multiples of 16. LTX 2.5 requires multiples of 32, or even dimensions with spatial 2x. |
+| `--width W --height H` | Use 64-4096 pixels per side, even for video. Image-to-image and endpoint inputs fit inside these bounds. Internal padding is cropped after generation. |
 | `--strength 0.6` | Image-to-image denoising, greater than 0 through 1. Lower preserves more source detail. |
 | `--steps N`, `--cfg N` | Sampling iterations (1-200) and prompt guidance (0-50). Start with model defaults. |
 | `--sampler NAME`, `--scheduler NAME` | Sampling method and noise schedule. Use the model's current values unless a change is requested. |

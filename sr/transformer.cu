@@ -98,7 +98,7 @@ __global__ void depthwise(F x, F y, F weight, F bias, int W, int H, int c, int s
         if (r >= 0 && r < H && s >= 0 && s < W)
             v += weight[j * 9 + k] * x[(r * W + s) * stride + j];
     }
-    y[i] = gate ? v * gate[p * 720 + j] : v;
+    y[i] = gate ? v * gate[p * (2 * c) + j] : v;
 }
 __global__ void im2col(F x, F col, int W, int H, int c, int start, int count) {
     int i = blockIdx.x * 256 + threadIdx.x;
@@ -236,6 +236,7 @@ struct Model {
     size_t length;
     int w, h, W, H, n;
     bool dat;
+    int hidden = 360;
     map<string, F> biases;
     F pool;
     size_t used = 0, capacity;
@@ -270,6 +271,12 @@ struct Model {
         data = (Byte *)storage.alloc((length + 3) / 4);
         GPU(cudaMemcpy(data, bytes + 8 + len, length, cudaMemcpyHostToDevice));
         dat = header.contains("before_RG.1.weight");
+        if (dat) {
+            int width_ffn = header.at("layers.0.blocks.0.ffn.fc1.weight").at("shape").at(0).get<int>();
+            if (width_ffn != 360 && width_ffn != 720)
+                throw runtime_error("Unsupported DAT feed-forward width");
+            hidden = width_ffn / 2;
+        }
         w = width;
         h = height;
         W = dat ? max(w, 16) : (w + 15) / 16 * 16;
@@ -433,10 +440,11 @@ struct Model {
         }
         Scope scratch(*this);
         string mlp = p + (dat ? "ffn." : "mlp.");
-        F f = linear(mlp + "fc1", normalize(p + "norm2", x, n), n, C, dat ? 720 : 360, Gelu);
+        F f = linear(mlp + "fc1", normalize(p + "norm2", x, n), n, C, dat ? 2 * hidden : hidden, Gelu);
         if (dat)
-            f = depth(mlp + "sg.conv", normalize(mlp + "sg.norm", f + 360, n, 360, 720), 360, 360, f);
-        residual K(n * C)(x, linear(mlp + "fc2", f, n, 360, C), n * C);
+            f = depth(mlp + "sg.conv", normalize(mlp + "sg.norm", f + hidden, n, hidden, 2 * hidden),
+                      hidden, hidden, f);
+        residual K(n * C)(x, linear(mlp + "fc2", f, n, hidden, C), n * C);
     }
     void run(const Byte *src, Byte *dst) {
         Scope frame(*this);

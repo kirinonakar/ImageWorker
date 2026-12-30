@@ -29,6 +29,10 @@ fn probe(command: &mut Command) -> Result<()> {
 }
 
 pub fn report(cfg: &Config) -> String {
+    report_with_config(cfg, None)
+}
+
+pub fn report_with_config(cfg: &Config, error: Option<&anyhow::Error>) -> String {
     let mut lines = Vec::new();
     let mut check = |ok: bool, detail: String| {
         lines.push(format!(
@@ -40,6 +44,10 @@ pub fn report(cfg: &Config) -> String {
             }
         ));
     };
+    if let Some(error) = error {
+        check(false, format!("{} · {error:#} ({})", crate::home().join("settings.json").display(),
+            t("기본 설정으로 진단", "diagnosing with defaults")));
+    }
     if let Ok(exe) = std::env::current_exe() {
         for file in ["iw.exe", "stable-diffusion.dll", "tokenizer_qwen3.5.json"] {
             let path = exe.with_file_name(file);

@@ -20,6 +20,13 @@ fn video_model(family: Family, spatial: bool) -> Model {
 }
 
 #[core::prelude::v1::test]
+fn resize_preserves_unsnapped_aspect() {
+    assert_eq!(size_from(1., 16., 9.), (1365, 768));
+    assert_eq!(size_from(1., 9., 16.), (768, 1365));
+    assert_eq!(size_from(16., 4., 1.), (4096, 1024));
+}
+
+#[core::prelude::v1::test]
 fn video_aspect_fit_balances_area_and_ratio_and_respects_native_limits() {
     for (family, spatial, align, frames, native_frames) in [
         (Family::Wan22, false, 16, 81, 81),
@@ -30,7 +37,7 @@ fn video_aspect_fit_balances_area_and_ratio_and_respects_native_limits() {
         let model = video_model(family, spatial);
         for &(iw, ih) in &[(1920, 1080), (2160, 3840), (320, 2048), (3200, 3200)] {
             let (w, h) = video_size_from(&model, 0.98, (iw, ih), frames);
-            assert_eq!((w % align, h % align), (0, 0));
+            assert_eq!((w % 2, h % 2), (0, 0));
             assert!(w.abs_diff(h) > 0 || iw == ih);
             assert_eq!(w > h, iw > ih);
             let area_err = ((w * h) as f32 / (1024. * 1024. * 0.98) - 1.).abs();
@@ -44,7 +51,7 @@ fn video_aspect_fit_balances_area_and_ratio_and_respects_native_limits() {
         }
         let (w, h) = video_size_from(&model, 0.98, (6400, 100), frames);
         assert_eq!(w, 4096);
-        assert!(((w * h) as f32 / (1024. * 1024. * 0.98) - 1.).abs() < 0.05);
+        assert_eq!(h, 64);
         assert_eq!(video_size_from(&model, 1000., (4, 4), 9), (4096, 4096));
         let (w, h) = video_size_from(&model, 16., (1919, 1080), 481);
         let (cw, ch) = if spatial {
@@ -53,7 +60,7 @@ fn video_aspect_fit_balances_area_and_ratio_and_respects_native_limits() {
                 h.next_multiple_of(64).max(128),
             )
         } else {
-            (w, h)
+            (w.next_multiple_of(align), h.next_multiple_of(align))
         };
         let aligned_frames = if family == Family::MiniMaxH3 {
             481u64.saturating_sub(5).next_multiple_of(17) + 5

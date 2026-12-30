@@ -57,7 +57,7 @@ impl ModelKind {
         }))
     }
 
-    fn diffusion(self) -> bool {
+    pub fn diffusion(self) -> bool {
         matches!(self, Self::Fp8 | Self::Nvfp4 | Self::Int8)
     }
 
@@ -140,8 +140,9 @@ impl Diffusion {
     fn mask(&mut self, source: &image::DynamicImage, stop: &AtomicBool) -> Result<GrayImage> {
         ensure!(!stop.load(Ordering::Relaxed), t("취소됨", "Cancelled"));
         let (w, h) = trained_size(source.width(), source.height());
-        let input = source.resize_exact(w, h, FilterType::Lanczos3).into_rgb8();
-        let mask = self.0.rmbg_mask(&input)?;
+        let input = source.resize(w, h, FilterType::Lanczos3).into_rgb8();
+        let mask = self.0.rmbg_mask(&media::pad_rgb(&input, (w, h)))?;
+        let mask = media::unpad(mask.into(), input.dimensions())?.into_luma8();
         Ok(imageops::resize(
             &mask,
             source.width(),
@@ -272,8 +273,10 @@ impl Job {
             },
             Backend::Native(session) => {
                 let thumb = source
-                    .resize_exact(SIDE as u32, SIDE as u32, FilterType::CatmullRom)
+                    .resize(SIDE as u32, SIDE as u32, FilterType::CatmullRom)
                     .into_rgb8();
+                let content = thumb.dimensions();
+                let thumb = media::pad_rgb(&thumb, (SIDE as u32, SIDE as u32));
                 let mut data = vec![0f32; 3 * SIDE * SIDE];
                 for (i, p) in thumb.pixels().enumerate() {
                     for c in 0..3 {
@@ -290,6 +293,7 @@ impl Job {
                     ensure!(v.is_finite(), "Invalid mask");
                     *a = self.model.alpha(v);
                 }
+                let mask = media::unpad(mask.into(), content)?.into_luma8();
                 imageops::resize(
                     &mask,
                     source.width(),

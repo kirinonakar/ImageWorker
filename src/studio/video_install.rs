@@ -32,10 +32,12 @@ pub(super) enum Package {
     Vsr,
     Film,
     Background,
+    Upscalers,
 }
 
 #[derive(Clone)]
 pub(super) struct Weight {
+    rmbg3_variant: bool,
     title: &'static str,
     path: PathBuf,
     size: u64,
@@ -44,23 +46,26 @@ pub(super) struct Weight {
 }
 
 impl Package {
-    pub(super) const ALL: [Self; 3] = [Self::Vsr, Self::Film, Self::Background];
+    pub(super) const ALL: [Self; 4] = [Self::Vsr, Self::Film, Self::Background, Self::Upscalers];
 
     pub(super) fn name(self) -> &'static str {
         match self {
             Self::Vsr => "Kandinsky VSR 2×",
             Self::Film => "FILM 2×",
             Self::Background => "Background Removal",
+            Self::Upscalers => t("업스케일 모델", "Upscale models"),
         }
     }
 
     pub(super) fn files(self, root: &Path) -> Vec<Weight> {
         const FILM_URL: &str = "https://github.com/dajes/frame-interpolation-pytorch/releases/download/v1.0.0/film_net_fp32.pt";
         match self {
+            Self::Upscalers => Vec::new(),
             Self::Vsr => film::VSR_FILES
                 .into_iter()
                 .zip(SOURCES)
                 .map(|((folder, name, size), (title, remote, hash))| Weight {
+                    rmbg3_variant: false,
                     title,
                     path: root.join(folder).join(name),
                     size,
@@ -77,14 +82,15 @@ impl Package {
                     ModelKind::Rmbg => (884_878_856, "566ed80c3d95f87ada6864d4cbe2290a1c5eb1c7bb0b123e984f60f76b02c3a7"),
                     ModelKind::BiRefNet => (885_082_437, "11341a6a1c12646627e8d28da025bfec8aad027929d377cbe8fd4759636cc77c"),
                 };
-                Weight { title, path: root.join("RMBG").join(kind.file()), size, hash, url: None }
+                Weight { rmbg3_variant: kind.diffusion(), title, path: root.join("RMBG").join(kind.file()), size, hash, url: None }
             }).chain([
-                Weight { title: "RMBG 3.0 · Qwen3-VL 4B", path: root.join(background::ENCODER),
+                Weight { rmbg3_variant: false, title: "RMBG 3.0 · Qwen3-VL 4B", path: root.join(background::ENCODER),
                     size: 4_858_559_240, hash: "32de113cbf8282b02cbff0794b637b9d6676da09314a1db5a30bcea9bf4ee01c", url: None },
-                Weight { title: "RMBG 3.0 · FLUX.2 VAE", path: root.join(background::VAE),
+                Weight { rmbg3_variant: false, title: "RMBG 3.0 · FLUX.2 VAE", path: root.join(background::VAE),
                     size: 336_213_556, hash: "d64f3a68e1cc4f9f4e29b6e0da38a0204fe9a49f2d4053f0ec1fa1ca02f9c4b5", url: None },
             ]).collect(),
             Self::Film => vec![Weight {
+                rmbg3_variant: false,
                 title: t("프레임 보간", "Frame interpolation"),
                 path: film::find_weights(root)
                     .unwrap_or_else(|_| root.join("etcs/film_net_fp32.pt")),
@@ -210,6 +216,20 @@ fn download(
     Ok(())
 }
 
+fn missing_count(files: &[Weight], mut missing: impl FnMut(usize, &Weight) -> bool) -> usize {
+    let mut count = 0;
+    let mut needs_variant = None;
+    for (i, file) in files.iter().enumerate() {
+        let absent = missing(i, file);
+        if file.rmbg3_variant {
+            *needs_variant.get_or_insert(true) &= absent;
+        } else {
+            count += usize::from(absent);
+        }
+    }
+    count + usize::from(needs_variant.unwrap_or(false))
+}
+
 fn run(
     root: &Path,
     files: &[Weight],
@@ -264,7 +284,7 @@ fn run(
             report(status(action, size), &bad);
         }
     }
-    Ok(if bad.contains(&true) {
+    Ok(if missing_count(files, |i, _| bad[i]) > 0 {
         t(
             "누락되거나 손상된 파일이 있습니다",
             "Missing or damaged files",
@@ -294,11 +314,7 @@ impl Install {
     }
 
     pub(super) fn missing(&self, root: &Path, files: &[Weight]) -> usize {
-        files
-            .iter()
-            .enumerate()
-            .filter(|(i, f)| self.state(root, *i, &f.path, f.size).is_some())
-            .count()
+        missing_count(files, |i, f| self.state(root, i, &f.path, f.size).is_some())
     }
 }
 
@@ -401,9 +417,13 @@ impl Studio {
                 .child(label(t("배경 제거에 사용할 모델 · 자동 저장", "Active model · Saved automatically")))
                 .child(choices);
         }
+        let has_variant = files.iter().enumerate().any(|(i, f)| {
+            f.rmbg3_variant && job.state(root, i, &f.path, f.size).is_none()
+        });
         let mut needed = 0;
         for (i, file) in files.iter().enumerate() {
             let state = job.state(root, i, &file.path, file.size);
+            let optional = file.rmbg3_variant && has_variant && !file.path.exists();
             if state.is_some() {
                 needed += file.size;
             }
@@ -417,16 +437,16 @@ impl Studio {
                             "{} · {:.2} GB · {}",
                             file.title,
                             file.size as f64 / 1e9,
-                            state.unwrap_or(t("설치됨", "Installed"))
+                            if optional { t("선택", "Optional") } else { state.unwrap_or(t("설치됨", "Installed")) }
                         ))
-                        .when(state.is_some(), |l| l.text_color(rgb(0xffb66b))),
+                        .when(!optional && state.is_some(), |l| l.text_color(rgb(0xffb66b))),
                     )
                     .child(
                         row()
                             .rounded(px(7.))
                             .p(px(8.))
                             .bg(rgb(0x293240))
-                            .child(model_files::availability(state.is_none()))
+                            .when(!optional, |r| r.child(model_files::availability(state.is_none())))
                             .child(
                                 div()
                                     .flex_1()
@@ -496,7 +516,21 @@ impl Studio {
 
 #[cfg(test)]
 mod tests {
-    use super::{AtomicBool, Package, Result, run, transfer};
+    use super::{AtomicBool, Package, Result, missing_count, run, transfer};
+
+    #[test]
+    fn one_rmbg3_variant_satisfies_the_group() {
+        let files = Package::Background.files(std::path::Path::new("models"));
+        let variants: Vec<_> = files.iter().filter(|f| f.rmbg3_variant).collect();
+        assert_eq!(variants.len(), 3);
+        assert_eq!(missing_count(&files, |_, f| f.rmbg3_variant), 1);
+        for installed in variants {
+            assert_eq!(missing_count(&files, |_, f| {
+                f.rmbg3_variant && f.path != installed.path
+            }), 0);
+        }
+        assert_eq!(missing_count(&files, |_, f| !f.rmbg3_variant), 4);
+    }
 
     #[test]
     fn missing_files_and_corruption() -> Result<()> {

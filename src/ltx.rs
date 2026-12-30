@@ -3,13 +3,13 @@
 //! the same pixels after decoding, rather than stretching the endpoints/video.
 use crate::{Family, Model, VIDEO_PIXEL_BUDGET, tr};
 use anyhow::{Result, ensure};
+#[cfg(test)]
 use image::RgbImage;
 use std::path::Path;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Spatial<'a> {
     pub model: &'a Path,
-    pub output: (u32, u32),
     pub canvas: (u32, u32),
 }
 
@@ -18,21 +18,23 @@ pub(crate) fn plan(model: &Model, (w, h): (u32, u32), frames: u32) -> Result<Opt
         return Ok(None);
     }
     let in_range = (64..=4096).contains(&w) && (64..=4096).contains(&h);
+    let multiple = model.capabilities().dimension_multiple;
+    let aligned = w.is_multiple_of(multiple) && h.is_multiple_of(multiple);
     let native = w.is_multiple_of(32) && h.is_multiple_of(32);
     let Some(path) = model.files.get("ltx_spatial") else {
         ensure!(
-            in_range && native,
+            in_range && aligned,
             "{}",
             tr!(
-                "LTX 공간 ×2 모델이 없으면 가로·세로는 64~4096 사이 32의 배수여야 합니다",
-                "Without the LTX spatial ×2 model, width and height must be multiples of 32 between 64 and 4096"
+                "LTX 가로·세로는 64~4096 사이 짝수여야 합니다",
+                "LTX needs even dimensions between 64 and 4096"
             )
         );
         return Ok(None);
     };
     // Even output sizes remain compatible with the standard 4:2:0 video encoders.
     ensure!(
-        in_range && w.is_multiple_of(2) && h.is_multiple_of(2),
+        in_range && aligned,
         "{}",
         tr!(
             "LTX 공간 ×2 출력의 가로·세로는 64~4096 사이 짝수여야 합니다",
@@ -57,7 +59,6 @@ pub(crate) fn plan(model: &Model, (w, h): (u32, u32), frames: u32) -> Result<Opt
     }
     Ok(Some(Spatial {
         model: path,
-        output: (w, h),
         canvas,
     }))
 }
@@ -65,26 +66,6 @@ pub(crate) fn plan(model: &Model, (w, h): (u32, u32), frames: u32) -> Result<Opt
 impl Spatial<'_> {
     pub fn draft(&self) -> (u32, u32) {
         (self.canvas.0 / 2, self.canvas.1 / 2)
-    }
-
-    pub fn pad_keyframe(&self, image: &mut RgbImage) -> Result<()> {
-        ensure!(
-            image.dimensions() == self.output,
-            "LTX endpoint dimensions do not match the requested output"
-        );
-        if self.output != self.canvas {
-            let (w, h) = self.output;
-            let (cw, ch) = self.canvas;
-            let (dx, dy) = ((cw - w) / 2, (ch - h) / 2);
-            let padded = RgbImage::from_fn(cw, ch, |x, y| {
-                *image.get_pixel(
-                    x.saturating_sub(dx).min(w - 1),
-                    y.saturating_sub(dy).min(h - 1),
-                )
-            });
-            *image = padded;
-        }
-        Ok(())
     }
 }
 
@@ -114,7 +95,6 @@ mod tests {
             ((102, 86), (128, 128)),
         ] {
             let plan = plan(&model, size, 121)?.unwrap();
-            assert_eq!(plan.output, size);
             assert_eq!(plan.canvas, expected);
             assert_eq!(plan.draft(), (expected.0 / 2, expected.1 / 2));
         }
@@ -131,8 +111,7 @@ mod tests {
         let (x0, y0) = ((cw - w) / 2, (ch - h) / 2);
         for n in [37, 190] {
             let input = RgbImage::from_fn(w, h, |x, y| image::Rgb([x as u8, y as u8, n]));
-            let mut padded = input.clone();
-            pass.pad_keyframe(&mut padded)?;
+            let padded = crate::media::pad_rgb(&input, pass.canvas).into_owned();
             assert_eq!(padded.dimensions(), (cw, ch));
             assert_eq!(padded[(0, 0)], input[(0, 0)]);
             assert_eq!(padded[(cw - 1, ch - 1)], input[(w - 1, h - 1)]);
@@ -144,7 +123,7 @@ mod tests {
 
         model.files.clear();
         assert!(plan(&model, (544, 352), 9)?.is_none());
-        assert!(plan(&model, (1920, 1080), 9).is_err());
+        assert!(plan(&model, (1920, 1080), 9)?.is_none());
         Ok(())
     }
 }

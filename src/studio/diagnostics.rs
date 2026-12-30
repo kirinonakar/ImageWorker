@@ -2,26 +2,19 @@ use super::*;
 
 impl Studio {
     pub(super) fn check_environment(&mut self) {
-        if !self.cfg_ready {
-            self.diagnostics = Some(
-                t(
-                    "settings.json 읽기 실패 · 설정 파일을 확인하세요",
-                    "Cannot read settings.json · check your settings file",
-                )
-                .into(),
-            );
-            return;
-        }
+        let ready = self.cfg_ready;
         self.diagnostic_seq += 1;
         let seq = self.diagnostic_seq;
         let send = self.events.clone();
         let cfg = self.cfg.clone();
         self.diagnostics = Some(t("환경 확인 중…", "Checking environment…").into());
         thread::spawn(move || {
-            let _ = send.send_blocking(Event::Diagnostics(
-                seq,
-                imageworker::diagnostics::report(&cfg),
-            ));
+            let config = if ready { Ok(cfg) } else { Config::read() };
+            let report = match config {
+                Ok(cfg) => imageworker::diagnostics::report(&cfg),
+                Err(err) => imageworker::diagnostics::report_with_config(&Config::default(), Some(&err)),
+            };
+            let _ = send.send_blocking(Event::Diagnostics(seq, report));
         });
     }
 

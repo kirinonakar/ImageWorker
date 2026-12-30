@@ -525,7 +525,7 @@ impl Engine {
         j.validate()?;
         self.text_ctx = None;
         fs::create_dir_all(j.output.parent().unwrap())?;
-        let mut inputs = media::Inputs::prepare(j, cancel)?;
+        let inputs = media::Inputs::prepare(j, cancel)?;
         let s = &j.settings;
         let video = j.model.video();
         let reference_video = j.input.as_deref()
@@ -554,24 +554,31 @@ impl Engine {
         // 레퍼런스(에디트) 모델은 출력 크기를 설정값으로 정하고
         // 레퍼런스 이미지 해상도와 분리한다. 크롭 편집은 크롭 크기로 그린다.
         let (width, height) = if j.model.reference() && !inputs.cropped() {
-            (s.width, s.height)
+            inputs.mask.as_ref().map_or((s.width, s.height), image::GrayImage::dimensions)
         } else {
             inputs
                 .rgb
                 .as_ref()
                 .map_or((s.width, s.height), |img| img.dimensions())
         };
-        let spatial = ltx::plan(&j.model, (width, height), s.frames)?;
-        let (draft_w, draft_h) = spatial.map_or((width, height), |p| p.draft());
+        let content = (width, height);
+        let target = if inputs.cropped() { content } else { (s.width, s.height) };
+        let spatial = ltx::plan(&j.model, target, s.frames)?;
+        let canvas = if s.hires_fix {
+            // A 1.5x second pass must still land on a 16-pixel grid.
+            let side = |n: u32| n.max(64).next_multiple_of(32);
+            (side(target.0), side(target.1))
+        } else {
+            spatial.map_or_else(|| j.model.canvas(target), |pass| pass.canvas)
+        };
+        let (width, height) = canvas;
+        let (draft_w, draft_h) = spatial.map_or(canvas, |p| p.draft());
         opts.set("width", draft_w)?;
         opts.set("height", draft_h)?;
         if let Some(pass) = spatial {
             // Pass full, padded endpoints once. The native video_ltx/video_hires
             // graphs fit and VAE-encode each at its own resolution, including
             // a last-frame guide at frames - 1 in *both* sampling passes.
-            for image in inputs.rgb.iter_mut().chain(&mut inputs.refs) {
-                pass.pad_keyframe(image)?;
-            }
             opts.set("hires.enabled", true)?;
             opts.set("hires.upscaler", "model")?;
             opts.set("hires.model_path", pass.model.to_string_lossy().as_ref())?;
@@ -642,23 +649,27 @@ impl Engine {
             opts.reference_video(clip)?;
         } else if let Some(rgb) = &inputs.rgb {
             if j.model.reference() {
-                let mut refs = Vec::with_capacity(1 + inputs.refs.len());
-                refs.push(rgb);
-                refs.extend(inputs.refs.iter());
+                let padded: Vec<_> = std::iter::once(rgb).chain(&inputs.refs)
+                    .map(|im| media::pad_rgb(im, j.model.canvas(im.dimensions())))
+                    .collect();
+                let refs: Vec<_> = padded.iter().map(|im| im.as_ref()).collect();
                 opts.tensors("ref_images", 3, &refs)?
             } else {
-                opts.tensor("init_image", 3, rgb.width(), rgb.height(), rgb)?;
+                opts.tensor("init_image", 3, width, height, &media::pad_rgb(rgb, canvas))?;
                 if !video || j.model.family == Family::Ltx25 {
                     opts.set("strength", s.strength)?;
                 }
                 if j.model.accepts_end_frame() && let Some(last) = inputs.refs.first() {
-                    opts.tensor("end_image", 3, last.width(), last.height(), last)?;
+                    opts.tensor("end_image", 3, width, height, &media::pad_rgb(last, canvas))?;
                     if j.model.family == Family::Ltx25 {
                         opts.set("sample.eta", 0.0)?;
                     }
                 }
                 if let Some(mask) = &inputs.mask {
-                    opts.tensor("mask_image", 1, width, height, mask)?
+                    let mut padded = image::GrayImage::new(width, height);
+                    image::imageops::replace(&mut padded, mask,
+                        ((width - mask.width()) / 2).into(), ((height - mask.height()) / 2).into());
+                    opts.tensor("mask_image", 1, width, height, &padded)?
                 }
             }
         }
@@ -722,7 +733,7 @@ impl Engine {
                     (a.sd_tensor_dim)(v.data, 1) as u32,
                     (a.sd_tensor_dim)(v.data, 2) as u32,
                 );
-                let output = if let Some(pass) = spatial {
+                if let Some(pass) = spatial {
                     ensure!(
                         canvas == pass.canvas,
                         "Unexpected LTX spatial output: {canvas:?}, expected {:?}",
@@ -731,9 +742,12 @@ impl Engine {
                     metadata["ltx_spatial"] = serde_json::json!({
                         "draft": pass.draft(), "canvas": canvas, "refine_steps": 3
                     });
-                    pass.output
+                }
+                let output = if !j.model.reference() {
+                    let even = |n: u32| (n + 1) & !1;
+                    (even(content.0), even(content.1))
                 } else {
-                    canvas
+                    content
                 };
                 metadata["frames"] = (a.sd_tensor_dim)(v.data, 3).into();
                 metadata["fps"] = v.fps.into();
@@ -763,9 +777,10 @@ impl Engine {
         }
         if let Some(pixels) = still {
             let pixels = if s.hires_fix {
-                inputs.finish_hires(pixels, s.width, s.height)?
+                let size = (media::hires_size(content.0), media::hires_size(content.1));
+                inputs.finish_hires(media::unpad(pixels, size)?, content.0, content.1)?
             } else {
-                media::flatten_image(&inputs, pixels)?
+                media::flatten_image(&inputs, media::unpad(pixels, content)?)?
             };
             let upscaled = j.upscale.is_some();
             if upscaled {

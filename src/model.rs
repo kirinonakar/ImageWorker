@@ -39,9 +39,92 @@ pub(crate) const PIKA_REF: &str = "pika_h3_flex_ref2va";
 pub(crate) const WAN_T2V: &str = "wan2.2_t2v_turbo";
 pub(crate) const WAN_I2V: &str = "wan2.2_i2v_turbo";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputMode {
+    Image, Inpaint, References, TextToVideo, ImageToVideo, FirstFrame, Endpoints, ReferenceVideo,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct ModelCapabilities {
+    pub input_mode: InputMode,
+    /// Additional images after the primary input. None means no fixed model limit.
+    pub max_references: Option<usize>,
+    pub requires_edit: bool,
+    pub supports_mask: bool,
+    pub supports_region: bool,
+    pub supports_hires: bool,
+    pub supports_audio: bool,
+    pub accepts_reference_audio: bool,
+    pub dimension_multiple: u32,
+    pub preferred_dimension_multiple: u32,
+}
+
+impl ModelCapabilities {
+    pub fn inputs(self) -> &'static [&'static str] {
+        use InputMode::*;
+        if self.requires_edit {
+            return &["image_mask", "image_region"];
+        }
+        match self.input_mode {
+            Image => &["text", "image", "image_mask", "image_region"],
+            Inpaint => &["image_mask", "image_region"],
+            References => &["text", "references"],
+            TextToVideo => &["text"],
+            ImageToVideo => &["first_frame", "video_first_frame"],
+            FirstFrame => &["text", "first_frame", "video_first_frame"],
+            Endpoints => &["text", "first_frame", "first_last_frames", "video_endpoints"],
+            ReferenceVideo => &["text", "references", "reference_video"],
+        }
+    }
+
+    pub fn allows_references(self, count: usize) -> bool {
+        self.max_references.is_none_or(|max| count <= max)
+    }
+}
+
 impl Model {
+    pub fn capabilities(&self) -> ModelCapabilities {
+        use InputMode::*;
+        let requires_edit = !self.video() && self.id.to_ascii_lowercase().contains("inpaint");
+        let input_mode = match self.family {
+            Wan22 if self.auto_aspect() => ImageToVideo,
+            Wan22 => TextToVideo,
+            Ltx25 => Endpoints,
+            MiniMaxH3 if self.h3_variant("fl2va") => Endpoints,
+            MiniMaxH3 if self.h3_variant("ref2va") => ReferenceVideo,
+            MiniMaxH3 => FirstFrame,
+            Ideogram46 | QwenImage21 | Flux3Klein | MiniMaxH3Image => References,
+            _ if requires_edit => Inpaint,
+            Sdxl | Sd15 | MossImage | ZImageTurbo | Flux1 | Krea2 | Anima => Image,
+        };
+        let dimension_multiple = if self.video() { 2 } else { 1 };
+        ModelCapabilities {
+            input_mode,
+            max_references: match input_mode {
+                ReferenceVideo => Some(8),
+                Endpoints => Some(1),
+                References => None,
+                _ => Some(0),
+            },
+            requires_edit,
+            supports_mask: !self.video(),
+            supports_region: !self.video(),
+            supports_hires: matches!(self.family, Sdxl | Sd15),
+            supports_audio: matches!(self.family, MiniMaxH3 | Ltx25),
+            accepts_reference_audio: input_mode == ReferenceVideo,
+            dimension_multiple,
+            preferred_dimension_multiple: if matches!(self.family, MiniMaxH3 | Ltx25) { 32 } else { 16 },
+        }
+    }
+
     pub(crate) fn wan_turbo(&self) -> bool {
         matches!(self.id.as_str(), WAN_T2V | WAN_I2V)
+    }
+
+    pub(crate) fn canvas(&self, (w, h): (u32, u32)) -> (u32, u32) {
+        let grid = self.capabilities().preferred_dimension_multiple;
+        (w.max(64).next_multiple_of(grid), h.max(64).next_multiple_of(grid))
     }
 
     pub fn input_size(&self, path: &Path) -> Option<(u32, u32)> {
@@ -50,8 +133,9 @@ impl Model {
         }
         let (w, h) = media::dimensions(path).ok()?;
         let scale = (0.98 * 1024.0 * 1024.0 / (w as f64 * h as f64)).sqrt();
-        let snap = |x: u32| ((x as f64 * scale / 32.).round_ties_even() as u32).clamp(2, 128) * 32;
-        Some((snap(w), snap(h)))
+        let scale = scale.min(4096. / w.max(h) as f64);
+        let even = |x: u32| ((x as f64 * scale / 2.).round() as u32).clamp(32, 2048) * 2;
+        Some((even(w), even(h)))
     }
     /// 이미지를 열면 그 비율에 맞춰 출력 비율만 바꾸는 비디오 모델인지. 해상도(총 픽셀)는 유지한다.
     pub fn auto_aspect(&self) -> bool {
@@ -78,7 +162,7 @@ impl Model {
     }
     /// The studio's edit badge identifies reference-image and inpaint models.
     pub fn edit_badge(&self) -> bool {
-        !self.video() && (self.reference() || self.id.to_lowercase().contains("inpaint"))
+        matches!(self.capabilities().input_mode, InputMode::Inpaint | InputMode::References)
     }
     /// 선택 영역만 다시 그릴 때 주변을 함께 잘라 확대한 뒤 원본에 합성하는지.
     pub fn crop_edit(&self) -> bool {
@@ -86,7 +170,7 @@ impl Model {
     }
     /// Hires fix를 지원하는 패밀리인지.
     pub fn hires_fix_supported(&self) -> bool {
-        matches!(self.family, Sdxl | Sd15)
+        self.capabilities().supports_hires
     }
     fn h3_variant(&self, variant: &str) -> bool {
         self.family == MiniMaxH3
@@ -99,18 +183,15 @@ impl Model {
 
     /// Ordered start/end images, not a bank of interchangeable visual references.
     pub fn accepts_end_frame(&self) -> bool {
-        self.family == Ltx25 || self.h3_variant("fl2va")
+        self.capabilities().input_mode == InputMode::Endpoints
     }
 
     pub fn multiple_inputs(&self) -> bool {
-        self.accepts_end_frame() || self.reference()
+        self.capabilities().allows_references(1)
     }
 
     pub fn reference(&self) -> bool {
-        matches!(
-            self.family,
-            Ideogram46 | QwenImage21 | Flux3Klein | MiniMaxH3Image
-        ) || self.h3_variant("ref2va")
+        matches!(self.capabilities().input_mode, InputMode::References | InputMode::ReferenceVideo)
     }
     /// 입력 이미지 유무로 확장 프롬프트 모드를 고른다.
     pub fn enhance_mode(&self, input: bool) -> EnhanceMode {

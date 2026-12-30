@@ -59,6 +59,38 @@ fn fit_reference(image: image::DynamicImage) -> image::DynamicImage {
     )
 }
 
+// Preserve a size already rounded by the MP controls, including even video sizes.
+fn fit_size((iw, ih): (u32, u32), (w, h): (u32, u32), video: bool) -> (u32, u32) {
+    let (iw, ih) = (iw as f64, ih as f64);
+    let tolerance = if video { 1. } else { 0.5 };
+    if (iw * h as f64 - ih * w as f64).abs() <= tolerance * (iw + ih) {
+        return (w, h);
+    }
+    let scale = (w as f64 / iw).min(h as f64 / ih);
+    let side = |v: f64| (v * scale).round().max(1.) as u32;
+    (side(iw), side(ih))
+}
+
+pub(crate) fn pad_rgb(src: &RgbImage, (cw, ch): (u32, u32)) -> std::borrow::Cow<'_, RgbImage> {
+    let (w, h) = src.dimensions();
+    if (w, h) == (cw, ch) {
+        return std::borrow::Cow::Borrowed(src);
+    }
+    let (dx, dy) = ((cw - w) / 2, (ch - h) / 2);
+    std::borrow::Cow::Owned(RgbImage::from_fn(cw, ch, |x, y| {
+        *src.get_pixel(x.saturating_sub(dx).min(w - 1), y.saturating_sub(dy).min(h - 1))
+    }))
+}
+
+pub(crate) fn unpad(pixels: image::DynamicImage, (w, h): (u32, u32)) -> Result<image::DynamicImage> {
+    let (cw, ch) = (pixels.width(), pixels.height());
+    ensure!(cw >= w && ch >= h, "Decoded canvas {cw}x{ch} is smaller than {w}x{h}");
+    if (cw, ch) == (w, h) {
+        return Ok(pixels);
+    }
+    Ok(pixels.crop_imm((cw - w) / 2, (ch - h) / 2, w, h))
+}
+
 impl Inputs {
     pub(crate) fn finish_hires(
         mut self,
@@ -115,15 +147,6 @@ impl Inputs {
         // 레퍼런스(에디트) 모델은 레퍼런스 이미지 해상도를 출력 크기와 따로 관리한다.
         let reference = j.model.reference();
         let editing = (j.mask.is_some() || j.region.is_some()) && !j.model.video();
-        let fit = |image: image::DynamicImage| -> RgbImage {
-            if reference {
-                fit_reference(image).into_rgb8()
-            } else if j.model.accepts_end_frame() {
-                image.resize_to_fill(w, h, FilterType::Lanczos3).into_rgb8()
-            } else {
-                image.resize_exact(w, h, FilterType::Lanczos3).into_rgb8()
-            }
-        };
         let clip = j.input.as_deref().filter(|p| crate::film::is_video(p));
         let input = match clip {
             Some(_) if reference => None, // Bound as a 4D ref_videos tensor by the engine.
@@ -155,17 +178,32 @@ impl Inputs {
             .as_ref()
             .filter(|_| editing)
             .map(|image| image.to_rgb8());
-        let rgb = input.map(fit);
+        let requested = (w, h);
+        let fit = |image: image::DynamicImage, (w, h): (u32, u32)| -> RgbImage {
+            if reference {
+                fit_reference(image).into_rgb8()
+            } else {
+                let size = fit_size((image.width(), image.height()), (w, h), j.model.video());
+                image.resize_exact(size.0, size.1, FilterType::Lanczos3).into_rgb8()
+            }
+        };
+        let rgb = input.map(|im| fit(im, requested));
+        let (w, h) = if reference {
+            source.as_ref().map_or(requested, |im| fit_size(im.dimensions(), requested, false))
+        } else {
+            rgb.as_ref().map_or(requested, RgbImage::dimensions)
+        };
+        let region = j.region.map(|r| scale_region(r, requested, (w, h)));
         let mut refs = j
             .refs
             .iter()
-            .map(|p| load_image(p).map(fit))
+            .map(|p| load_image(p).map(|im| fit(im, (w, h))))
             .collect::<Result<Vec<_>>>()?;
         if let Some(path) = clip && j.model.accepts_end_frame() {
             let dir = tempfile::tempdir()?;
             let last = dir.path().join("last.png");
             crate::film::capture_last_frame(path, &last, cancel)?;
-            refs.push(fit(load_image(&last)?));
+            refs.push(fit(load_image(&last)?, (w, h)));
         }
         let mask = if let Some(p) = &j.mask {
             Some(
@@ -174,7 +212,7 @@ impl Inputs {
                     .into_luma8(),
             )
         } else {
-            j.region.map(|rect| region_mask(w, h, rect))
+            region.map(|rect| region_mask(w, h, rect))
         };
         let original = source.filter(|image| image.dimensions() != (w, h));
         if let Some(m) = &mask {
@@ -188,7 +226,7 @@ impl Inputs {
             rgb,
             refs,
             mask,
-            region: j.region,
+            region,
             detail: None,
             original,
         })
@@ -242,8 +280,8 @@ impl Inputs {
             .sqrt()
             .min(8.)
             .min(4096. / f64::from(cw.max(ch)));
-        let snap = |n| ((f64::from(n) * scale / 64.0).round() as u32).clamp(1, 64) * 64;
-        let (sw, sh) = (snap(cw), snap(ch));
+        let scaled = |n| ((f64::from(n) * scale).round() as u32).clamp(1, 4096);
+        let (sw, sh) = (scaled(cw), scaled(ch));
         let crop = image::imageops::crop_imm(&canvas, left, top, cw, ch);
         let rgb = image::imageops::resize(&*crop, sw, sh, FilterType::Lanczos3);
         // Round both bounds outward before adding the latent-space margin.
@@ -393,12 +431,16 @@ pub(crate) fn edit_prompt<'a>(j: &'a Job, inputs: &Inputs) -> std::borrow::Cow<'
     if !j.model.reference() {
         return (&j.prompt).into();
     }
-    let Some(([x, y, a, b], width, height)) = inputs.prompt_area(w, h) else {
+    let (mw, mh) = inputs.mask.as_ref().map_or((w, h), GrayImage::dimensions);
+    let Some(([x, y, a, b], width, height)) = inputs.prompt_area(mw, mh) else {
         return (&j.prompt).into();
     };
     if (a, b) == (width, height) {
         return (&j.prompt).into();
     }
+    let (cw, ch) = j.model.canvas(if inputs.cropped() { (width, height) } else { (w, h) });
+    let (x, y) = (x + (cw - width) / 2, y + (ch - height) / 2);
+    let (width, height) = (cw, ch);
     let percent = |v: u32, total: u32| 100.0 * v as f32 / total as f32;
     format!("{}\nEdit only the area from {:.1}% to {:.1}% across from the left and {:.1}% to {:.1}% down from the top. Keep the framing and surroundings unchanged. Match the surrounding lighting, perspective and texture. Continue edges naturally.",
         j.prompt, percent(x,width), percent(x+a,width), percent(y,height), percent(y+b,height)).into()
@@ -1334,6 +1376,16 @@ mod region_tests {
         assert!((mask[0] as i32 - 192).abs() <= 1);
         restore_fold(&mut mask, &empty, 1.);
         assert_eq!(mask[0], 192);
+    }
+
+    #[test]
+    fn asymmetric_padding_round_trip() -> Result<()> {
+        let src = RgbImage::from_fn(101, 73, |x, y| image::Rgb([x as u8, y as u8, 33]));
+        let padded = pad_rgb(&src, (112, 80)).into_owned();
+        assert_eq!(padded[(0, 0)], src[(0, 0)]);
+        assert_eq!(padded[(111, 79)], src[(100, 72)]);
+        assert_eq!(unpad(padded.into(), src.dimensions())?.into_rgb8(), src);
+        Ok(())
     }
 
     #[test]

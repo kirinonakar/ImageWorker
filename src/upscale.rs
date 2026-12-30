@@ -109,7 +109,6 @@ fn transformer_header(h: &serde_json::Value) -> Option<&'static str> {
     let (arch, group) = if shape("before_RG.1.weight", &[180])
         && shape("layers.0.blocks.0.attn.attns.0.rpe_biases", &[945, 2])
         && shape("layers.0.blocks.1.attn.temperature", &[6, 1, 1])
-        && shape("layers.0.blocks.0.ffn.fc1.weight", &[720, 180])
     {
         ("dat", "")
     } else if shape("patch_embed.norm.weight", &[180])
@@ -121,11 +120,25 @@ fn transformer_header(h: &serde_json::Value) -> Option<&'static str> {
     } else {
         return None;
     };
+    // DAT uses a gated FFN. UltraSharpV2 has half the hidden channels of Nomos8kDAT.
+    let hidden = if arch == "dat" {
+        [180, 360].into_iter().find(|&c| shape("layers.0.blocks.0.ffn.fc1.weight", &[2 * c, 180]))?
+    } else {
+        0
+    };
     for i in 0..6 {
         let prefix = format!("layers.{i}.{group}blocks.");
         if !shape(&format!("layers.{i}.conv.weight"), &[180, 180, 3, 3])
             || !h[format!("{prefix}6.norm1.weight")].is_null()
-            || !(0..6).all(|j| shape(&format!("{prefix}{j}.attn.qkv.weight"), &[540, 180]))
+            || !(0..6).all(|j| {
+                let block = format!("{prefix}{j}");
+                shape(&format!("{block}.attn.qkv.weight"), &[540, 180])
+                    && (arch != "dat" || (
+                        shape(&format!("{block}.ffn.fc1.weight"), &[2 * hidden, 180])
+                        && shape(&format!("{block}.ffn.fc2.weight"), &[180, hidden])
+                        && shape(&format!("{block}.ffn.sg.conv.weight"), &[hidden, 1, 3, 3])
+                    ))
+            })
         {
             return None;
         }
@@ -209,7 +222,10 @@ pub(crate) fn probe_upscaler(
         if has("gblocks.0.weight") {
             return Some(("mosr", false));
         }
-        if has("conv_first.weight") && has("conv_last.weight") && has("body.0.rdb1.conv1.weight") {
+        // The native ESRGAN loader also maps the original sequential RRDB layout.
+        if (has("conv_first.weight") && has("conv_last.weight") && has("body.0.rdb1.conv1.weight"))
+            || (has("model.0.weight") && has("model.1.sub.0.RDB1.conv1.0.weight") && has("model.10.weight"))
+        {
             return Some(("esrgan", false));
         }
         return None;
@@ -240,7 +256,7 @@ mod tests {
 
     #[test]
     fn transformer_detection_requires_supported_x4_layout() {
-        for (arch, group) in [("dat", ""), ("hat", "residual_group.")] {
+        for (arch, group, hidden) in [("dat", "", 180), ("dat", "", 360), ("hat", "residual_group.", 360)] {
             let mut h = json!({});
             let mut add = |key: &str, dims: &[u32]| {
                 h[key] = json!({"dtype":"F32", "shape":dims});
@@ -254,13 +270,18 @@ mod tests {
                 add(&format!("layers.{i}.conv.weight"), &[180, 180, 3, 3]);
                 for j in 0..6 {
                     add(&format!("layers.{i}.{group}blocks.{j}.attn.qkv.weight"), &[540, 180]);
+                    if arch == "dat" {
+                        let ffn = format!("layers.{i}.blocks.{j}.ffn");
+                        add(&format!("{ffn}.fc1.weight"), &[2 * hidden, 180]);
+                        add(&format!("{ffn}.fc2.weight"), &[180, hidden]);
+                        add(&format!("{ffn}.sg.conv.weight"), &[hidden, 1, 3, 3]);
+                    }
                 }
             }
             if arch == "dat" {
                 add("before_RG.1.weight", &[180]);
                 add("layers.0.blocks.0.attn.attns.0.rpe_biases", &[945, 2]);
                 add("layers.0.blocks.1.attn.temperature", &[6, 1, 1]);
-                add("layers.0.blocks.0.ffn.fc1.weight", &[720, 180]);
             } else {
                 add("patch_embed.norm.weight", &[180]);
                 add("layers.0.residual_group.overlap_attn.relative_position_bias_table", &[1521, 6]);

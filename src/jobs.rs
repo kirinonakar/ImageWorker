@@ -1,4 +1,4 @@
-use crate::{Family::Wan22, Model, Settings, Upscale, ltx, tr};
+use crate::{InputMode, Model, Settings, Upscale, ltx, tr};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -185,6 +185,7 @@ impl Job {
             tr!("프롬프트를 입력하세요", "Enter a prompt")
         );
         s.validate(m)?;
+        let caps = m.capabilities();
         if self.input.as_deref().is_some_and(crate::film::is_video) {
             ensure!(m.video() && self.refs.is_empty(), "{}", tr!(
                 "동영상 입력은 동영상 모델에서 단독으로 사용하세요",
@@ -211,29 +212,23 @@ impl Job {
             )
         );
         ensure!(
-            !m.accepts_end_frame() || self.refs.len() <= 1,
+            caps.allows_references(self.refs.len()),
             "{}",
-            tr!(
-                "이 모델은 첫 프레임과 마지막 프레임, 최대 두 장만 받습니다",
-                "This model accepts at most two images: the first and last frames"
-            )
+            tr!("추가 입력 이미지는 최대 {}장입니다", "At most {} additional images allowed",
+                caps.max_references.unwrap_or_default())
         );
         let edit = self.mask.is_some() || self.region.is_some();
         ensure!(
-            !edit || (!m.video() && self.input.is_some()),
+            !edit || (self.input.is_some()
+                && (self.mask.is_none() || caps.supports_mask)
+                && (self.region.is_none() || caps.supports_region)),
             "{}",
-            tr!(
-                "영역 편집은 입력 이미지가 필요합니다",
-                "Region editing requires an input image"
-            )
+            tr!("영역 편집은 입력 이미지가 필요합니다", "Region editing requires an input image")
         );
         ensure!(
             !(self.mask.is_some() && self.region.is_some()),
             "{}",
-            tr!(
-                "마스크와 영역 중 하나만 지정하세요",
-                "Specify either a mask or a region"
-            )
+            tr!("마스크와 영역 중 하나만 지정하세요", "Specify either mask or region")
         );
         if let Some([x, y, w, h]) = self.region {
             ensure!(
@@ -242,7 +237,7 @@ impl Job {
                 tr!("영역 범위를 확인하세요", "Check the region bounds")
             )
         }
-        if m.id.contains("inpaint") {
+        if caps.requires_edit {
             ensure!(
                 edit,
                 "{}",
@@ -253,9 +248,9 @@ impl Job {
             )
         }
 
-        if m.family == Wan22 {
+        if matches!(caps.input_mode, InputMode::ImageToVideo | InputMode::TextToVideo) {
             ensure!(
-                m.id.to_lowercase().contains("i2v") == self.input.is_some(),
+                (caps.input_mode == InputMode::ImageToVideo) == self.input.is_some(),
                 "{}",
                 tr!(
                     "이미지 입력에는 Wan I2V, 텍스트 입력에는 T2V를 선택하세요",

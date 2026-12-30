@@ -10,7 +10,7 @@ pub(super) struct ResizeJob {
     pub(super) input: PathBuf,
     pub(super) output: PathBuf,
     pub(super) format: String,
-    /// 목표 크기. 32의 배수로 맞춘다.
+    /// 원본 비율로 계산한 픽셀 크기.
     pub(super) width: u32,
     pub(super) height: u32,
     /// 리사이즈 대상이 현재 결과였는지.
@@ -502,7 +502,6 @@ impl Studio {
             "Enter the resize size in MP (e.g. 2)",
         ))?;
         let (iw, ih) = self.preview_size(&source)?;
-        // 목표 크기는 32의 배수로 맞춘다.
         let (width, height) = size_from(mp, iw as f32, ih as f32);
         let format = if matches!(self.settings.format.as_str(), "png" | "jpeg" | "webp") {
             self.settings.format.clone()
