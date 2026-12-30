@@ -217,3 +217,89 @@ fn history_thumbnail_corners() -> Result<()> {
     }
     Ok(())
 }
+
+#[core::prelude::v1::test]
+fn narrow_toolbar_keeps_zoom_and_opens_more() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let source = tmp.path().join("source.png");
+    image::RgbImage::new(100, 100).save(&source)?;
+    let mut app = HeadlessAppContext::new(gpui_platform::current_platform(true).text_system());
+    let handle = app.open_window(size(px(980.), px(650.)), |_, cx| cx.new(Studio::new))?;
+    handle.update(&mut app, |s, _, cx| {
+        s.events.close();
+        s.cat.models.clear();
+        s.set_image(source, false, cx)
+    })??;
+    let draw = |app: &mut HeadlessAppContext| {
+        app.run_until_parked();
+        app.update_window(handle.into(), |_, w, cx| w.draw(cx).clear(cx))?;
+        handle.update(app, |s, _, _| s.zoom_track.get())
+    };
+    let track = draw(&mut app)?;
+    assert_eq!(track.size.width, px(150.));
+    assert_eq!(track.right(), px(980. - 18. - 58. - 6.));
+    handle.update(&mut app, |s, _, cx| {
+        s.region = Some([0.1, 0.1, 0.8, 0.8]);
+        cx.notify();
+    })?;
+    assert_eq!(draw(&mut app)?, track);
+    let more = app.update_window(handle.into(), |_, w, _| {
+        let scale = w.scale_factor();
+        w.painted_quads()
+            .iter()
+            .filter_map(|q| {
+                let b = q.bounds;
+                let p = point(px(b.center().x.0 / scale), px(b.center().y.0 / scale));
+                (b.size.width.0 == 34. * scale
+                    && b.size.height.0 == 34. * scale
+                    && (p.y - track.center().y).abs() <= px(1.)
+                    && p.x < track.left())
+                .then_some(p)
+            })
+            .max_by_key(|p| p.x)
+            .unwrap()
+    })?;
+    dimension_tests::click(&mut app, handle, more)?;
+    assert_eq!(draw(&mut app)?, track);
+    assert_eq!(
+        handle.update(&mut app, |s, _, _| s.open_choice)?,
+        Some(toolbar::MORE)
+    );
+    app.update_window(handle.into(), |_, w, cx| {
+        let scale = w.scale_factor();
+        assert!(
+            w.painted_quads().iter().any(|q| {
+                let b = q.bounds;
+                b.size.width.0 == 84. * scale
+                    && b.size.height.0 == 34. * scale
+                    && b.origin.x.0 > 322. * scale
+                    && px(b.origin.y.0 / scale) > track.bottom()
+            }),
+            "background removal should be in the popup"
+        );
+        w.dispatch_keystroke(Keystroke::parse("escape").unwrap(), cx);
+    })?;
+    assert_eq!(handle.update(&mut app, |s, _, _| s.open_choice)?, None);
+    dimension_tests::click(&mut app, handle, more)?;
+    draw(&mut app)?;
+    let model = app.update_window(handle.into(), |_, w, _| {
+        let scale = w.scale_factor();
+        w.painted_quads()
+            .iter()
+            .find_map(|q| {
+                let b = q.bounds;
+                (b.size.width.0 == 100. * scale
+                    && b.size.height.0 == 34. * scale
+                    && b.origin.x.0 > 322. * scale
+                    && px(b.origin.y.0 / scale) > track.bottom())
+                .then(|| point(px(b.center().x.0 / scale), px(b.center().y.0 / scale)))
+            })
+            .expect("upscale model in the popup")
+    })?;
+    dimension_tests::click(&mut app, handle, model)?;
+    handle.update(&mut app, |s, _, _| {
+        assert!(s.page == Page::Upscalers);
+        assert!(s.open_choice.is_none());
+    })?;
+    Ok(())
+}

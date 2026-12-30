@@ -1,5 +1,7 @@
 use super::*;
 
+pub(super) const SIDEBAR_WIDTH: f32 = 322.;
+
 pub(super) fn matches_search<const N: usize>(fields: [&str; N], terms: &[&str]) -> bool {
     if terms.is_empty() {
         return true;
@@ -250,7 +252,7 @@ impl Studio {
                 Page::Upscalers => "upscalers",
                 Page::VideoUpscalers => "video-upscalers",
             })
-            .w(px(322.))
+            .w(px(SIDEBAR_WIDTH))
             .flex_none()
             .h_full()
             .p(px(16.))

@@ -4,8 +4,82 @@ fn toolbar_label(text: &'static str) -> Div {
     row().h(px(34.)).child(label(text))
 }
 
+pub(super) const MORE: &str = "toolbar-more";
+const GAP: f32 = 8.;
+const ICON: f32 = 34.;
+
+#[derive(Default)]
+struct Tools(Vec<(f32, AnyElement)>);
+
+impl FluentBuilder for Tools {}
+
+impl Tools {
+    fn item(mut self, width: f32, item: impl IntoElement) -> Self {
+        self.0.push((width, item.into_any_element()));
+        self
+    }
+
+    fn layout(mut self, available: f32, studio: &mut Studio, cx: &mut Context<Studio>) -> Div {
+        let mut bar = row().gap(px(GAP)).items_start().flex_none();
+        let mut used = self.0.iter().map(|(w, _)| w + GAP).sum::<f32>() - GAP;
+        let mut count = self.0.len();
+        if used > available {
+            used += ICON + GAP;
+            while used > available && count > 0 {
+                count -= 1;
+                used -= self.0[count].0 + GAP;
+            }
+        }
+        let hidden = self.0.split_off(count);
+        bar = bar.children(self.0.into_iter().map(|(_, item)| item));
+        let open = studio.open_choice == Some(MORE);
+        if hidden.is_empty() {
+            if open {
+                studio.open_choice = None;
+            }
+            return bar;
+        }
+        let mut anchor =
+            div()
+                .relative()
+                .flex_none()
+                .child(
+                    icon_button(MORE, "\u{E712}", t("더 보기", "More")).on_click(cx.listener(
+                        move |s, _, _, cx| {
+                            s.open_choice = (!open).then_some(MORE);
+                            cx.notify();
+                        },
+                    )),
+                );
+        if open {
+            let width = hidden.iter().map(|(w, _)| *w).fold(0., f32::max);
+            let menu = column()
+                .w(px(width + 18.))
+                .id("toolbar-overflow")
+                .absolute()
+                .top(px(40.))
+                .right_0()
+                .items_start()
+                .p(px(8.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(rgb(BORDER))
+                .bg(rgb(PANEL))
+                .shadow_lg()
+                .occlude()
+                .on_mouse_down_out(cx.listener(|s, _, _, cx| {
+                    s.open_choice = None;
+                    cx.notify();
+                }))
+                .children(hidden.into_iter().map(|(_, item)| item));
+            anchor = anchor.child(deferred(menu));
+        }
+        bar.child(anchor)
+    }
+}
+
 impl Studio {
-    pub(super) fn toolbar(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn toolbar(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
         let caps = self.cat.models.get(self.current).map(Model::capabilities);
         let has_src = self.input.is_some() || self.source_video.is_some();
         // 동영상 재생 화면도 닫기 버튼으로 닫을 수 있게 한다.
@@ -14,32 +88,41 @@ impl Studio {
             && (self.input.is_some() || self.result.is_some())
             && (self.source || !self.video_result)
             && !self.showing_references();
-        // Taller input fields must not shift the buttons down when switching previews.
-        row()
-            .items_start()
-            .when(!video_open && self.input.is_some(), |r| r.flex_wrap())
-            .flex_none()
-            .child(
+        let style = TextStyle {
+            font_family: FONT.into(),
+            ..Default::default()
+        };
+        let text_width = |text: &'static str, size| {
+            let line = window
+                .text_system()
+                .layout_line(text, px(size), &[style.to_run(text.len())], None);
+            f32::from(line.width).ceil()
+        };
+        let button_width = |text| text_width(text, 13.) + 22.;
+        let tools = Tools::default()
+            .item(
+                ICON,
                 icon_button("open", "\u{E8E5}", t("파일 열기", "Open file"))
                     .on_click(cx.listener(|s, _, _, cx| s.open(false, cx))),
             )
-            .child(
-                icon_button("recent-files", "\u{E81C}", t("최근에 연 파일", "Recent files"))
-                    .on_click(cx.listener(|s, _, window, cx| {
+            .item(
+                ICON,
+                icon_button("recent-files", "\u{E81C}", t("최근에 연 파일", "Recent files")).on_click(
+                    cx.listener(|s, _, window, cx| {
                         s.recent_open = true;
                         s.overlay_scroll = ListScroll::default();
                         s.window_focus.focus(window, cx);
                         cx.notify();
-                    })),
+                    }),
+                ),
             )
             .when(has_src || video_open, |r| {
-                r.child(
-                    close_button("close").on_click(cx.listener(
-                        |s, _, _, cx| {
-                            s.input(None, cx);
-                            cx.notify()
-                        },
-                    )),
+                r.item(
+                    ICON,
+                    close_button("close").on_click(cx.listener(|s, _, _, cx| {
+                        s.input(None, cx);
+                        cx.notify()
+                    })),
                 )
             })
             .when(has_src || self.result.is_some(), |r| {
@@ -53,12 +136,12 @@ impl Studio {
                     .border_1()
                     .border_color(rgb(BORDER));
                 if has_src {
-                    let tab = segment("src", t("원본", "Source"), self.source).on_click(
-                        cx.listener(|s, _, _, cx| {
+                    let tab = segment("src", t("원본", "Source"), self.source).on_click(cx.listener(
+                        |s, _, _, cx| {
                             s.select_preview_tab(true);
                             cx.notify()
-                        }),
-                    );
+                        },
+                    ));
                     group = group.child(if has_result {
                         tab.rounded_l(px(6.))
                     } else {
@@ -66,115 +149,169 @@ impl Studio {
                     });
                 }
                 if has_result {
-                    let tab = segment("result", t("결과", "Result"), !self.source).on_click(
-                        cx.listener(|s, _, _, cx| {
+                    let tab = segment("result", t("결과", "Result"), !self.source).on_click(cx.listener(
+                        |s, _, _, cx| {
                             s.select_preview_tab(false);
                             cx.notify()
-                        }),
-                    );
+                        },
+                    ));
                     group = group.child(if has_src {
                         tab.border_l_1().border_color(rgb(BORDER)).rounded_r(px(6.))
                     } else {
                         tab.rounded(px(6.))
                     });
                 }
-                r.child(group)
+                let mut width = 2.;
+                if has_src {
+                    width += text_width(t("원본", "Source"), 13.) + 24.;
+                }
+                if has_result {
+                    width += text_width(t("결과", "Result"), 13.) + 24. + u8::from(has_src) as f32;
+                }
+                r.item(width, group)
             })
             .when(!video_open && self.brush_available(), |r| {
-                r.child(
-                    widgets::brush_button(self.active_brush().is_some())
-                        .on_click(cx.listener(|s, _, _, cx| {
+                r.item(
+                    ICON,
+                    widgets::brush_button(self.active_brush().is_some()).on_click(cx.listener(
+                        |s, _, _, cx| {
+                            s.open_choice = None;
                             if let Err(e) = s.toggle_brush() {
                                 s.fail(e)
                             }
                             cx.notify()
-                        })),
-                )
-            })
-            .when(!video_open && caps.is_none_or(|c| c.supports_region) && self.region.is_some(), |r| {
-                r.child(
-                    button(
-                        "frame",
-                        if self.frame_show {
-                            t("☑ 프레임", "☑ Frame")
-                        } else {
-                            t("☐ 프레임", "☐ Frame")
                         },
-                        self.frame_show,
-                    )
-                    .on_click(cx.listener(|s, _, _, cx| {
-                        s.frame_show ^= true;
-                        cx.notify()
-                    })),
+                    )),
                 )
             })
-            .when(self.source && caps.is_none_or(|c| c.supports_mask) && !video_open, |r| {
-                r.when(self.region.is_some() || self.mask.is_some(), |r| {
-                    r.child(
-                        button("reset-mask", t("선택 해제", "Clear selection"), false).on_click(
-                            cx.listener(|s, _, _, cx| {
-                                s.mask = None;
-                                s.region = None;
-                                cx.notify()
-                            }),
-                        ),
+            .when(
+                !video_open && caps.is_none_or(|c| c.supports_region) && self.region.is_some(),
+                |r| {
+                    let frame = if self.frame_show {
+                        t("☑ 프레임", "☑ Frame")
+                    } else {
+                        t("☐ 프레임", "☐ Frame")
+                    };
+                    r.item(
+                        button_width(frame),
+                        button("frame", frame, self.frame_show).on_click(cx.listener(|s, _, _, cx| {
+                            s.open_choice = None;
+                            s.frame_show ^= true;
+                            cx.notify()
+                        })),
                     )
-                })
-            })
+                },
+            )
+            .when(
+                self.source && caps.is_none_or(|c| c.supports_mask) && !video_open,
+                |r| {
+                    r.when(self.region.is_some() || self.mask.is_some(), |r| {
+                        r.item(
+                            button_width(t("선택 해제", "Clear selection")),
+                            button("reset-mask", t("선택 해제", "Clear selection"), false).on_click(
+                                cx.listener(|s, _, _, cx| {
+                                    s.open_choice = None;
+                                    s.mask = None;
+                                    s.region = None;
+                                    cx.notify()
+                                }),
+                            ),
+                        )
+                    })
+                },
+            )
             .when(video_open, |r| {
                 let model_id = &self.cfg.video_upscale;
                 let vsr = model_id.is_empty();
-                let name = if vsr { "Kandinsky VSR".to_owned() } else { display_name(model_id) };
-                let model_hint = tr!("동영상 업스케일 모델 선택: {}", "Select video upscale model: {}", if vsr { film::VSR_MODEL } else { model_id });
-                // Preserve the shared toolbar spacing and wrap on narrow windows.
-                r.flex_wrap().child(
+                let name = if vsr {
+                    "Kandinsky VSR".to_owned()
+                } else {
+                    display_name(model_id)
+                };
+                let model_hint = tr!(
+                    "동영상 업스케일 모델 선택: {}",
+                    "Select video upscale model: {}",
+                    if vsr { film::VSR_MODEL } else { model_id }
+                );
+                r.item(
+                    ICON,
                     icon_button(
                         "capture-last-frame",
                         "\u{E722}",
                         t("마지막 프레임 저장", "Capture last frame"),
                     )
                     .on_click(cx.listener(|s, _, _, cx| {
+                        s.open_choice = None;
                         if let Err(e) = s.capture_last_frame() {
                             s.fail(e);
                         }
                         cx.notify()
                     })),
                 )
-                .child(
+                .item(
+                    110.,
                     fit_button("video-upscale-model", name, false, 110.)
                         .tooltip(tip(model_hint))
                         .on_click(cx.listener(|s, _, window, cx| {
+                            s.open_choice = None;
                             s.open_picker(Page::VideoUpscalers, window, cx)
                         })),
                 )
                 .when(!vsr, |r| {
-                    r.child(toolbar_label(t("배율", "Scale"))).child(
-                        div().id("video-upscale-scale").w(px(56.)).flex_none()
-                            .tooltip(tip(t("배율: 0 = 모델 기본 배율", "Scale: 0 = native factor")))
-                            .child(self.video_upscale_scale.clone())
+                    r.item(
+                        text_width(t("배율", "Scale"), 12.) + GAP + 56.,
+                        row()
+                            .items_start()
+                            .flex_none()
+                            .child(toolbar_label(t("배율", "Scale")))
+                            .child(
+                                div()
+                                    .id("video-upscale-scale")
+                                    .w(px(56.))
+                                    .flex_none()
+                                    .tooltip(tip(t("배율: 0 = 모델 기본 배율", "Scale: 0 = native factor")))
+                                    .child(self.video_upscale_scale.clone()),
+                            ),
                     )
                 })
-                .child(
-                    row().flex_none()
+                .item(
+                    button_width(if vsr {
+                        t("업스케일 2×", "Upscale 2×")
+                    } else {
+                        t("업스케일", "Upscale")
+                    }) + GAP
+                        + button_width(t("보간 2×", "Interpolate 2×")),
+                    row()
+                        .flex_none()
                         .child(
-                            button("vsr-2x", if vsr { t("업스케일 2×", "Upscale 2×") } else { t("업스케일", "Upscale") }, false)
-                                .on_click(cx.listener(|s, _, _, cx| {
-                                    if let Err(e) = s.filter_video(true, cx) {
-                                        s.fail(e);
-                                    }
-                                    cx.notify()
-                                })),
+                            button(
+                                "vsr-2x",
+                                if vsr {
+                                    t("업스케일 2×", "Upscale 2×")
+                                } else {
+                                    t("업스케일", "Upscale")
+                                },
+                                false,
+                            )
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.open_choice = None;
+                                if let Err(e) = s.filter_video(true, cx) {
+                                    s.fail(e);
+                                }
+                                cx.notify()
+                            })),
                         )
                         .child(
                             button("film-2x", t("보간 2×", "Interpolate 2×"), false)
                                 .tooltip(tip(t("FILM 프레임 보간 2×", "FILM frame interpolation 2×")))
                                 .on_click(cx.listener(|s, _, _, cx| {
+                                    s.open_choice = None;
                                     if let Err(e) = s.filter_video(false, cx) {
                                         s.fail(e);
                                     }
                                     cx.notify()
                                 })),
-                        )
+                        ),
                 )
             })
             .when(self.input.is_some() && !video_open, |r| {
@@ -195,61 +332,91 @@ impl Studio {
                         .trim_end_matches(".safetensors")
                         .to_string()
                 };
-                r.child(
+                r.item(
+                    100.,
                     fit_button("upscale-model", model, false, 100.)
                         .tooltip(tip(full))
                         .on_click(cx.listener(|s, _, window, cx| {
+                            s.open_choice = None;
                             s.open_picker(Page::Upscalers, window, cx)
                         })),
                 )
-                .when_some(scale_field, |r, f| {
-                    r.child(toolbar_label(t("배율", "Scale")))
-                        .child(div().w(px(40.)).child(f))
-                })
-                .child(
-                    button(
-                        "upscale-run",
-                        t("업스케일", "Upscale"),
-                        !self.settings.upscale.is_empty(),
-                    )
-                    .on_click(cx.listener(|s, _, _, cx| {
-                        if let Err(e) = s.upscale(cx) {
-                            s.fail(e)
-                        }
-                        cx.notify()
-                    })),
+                .item(
+                    button_width(t("업스케일", "Upscale"))
+                        + if scale_field.is_some() {
+                            text_width(t("배율", "Scale"), 12.) + 40. + 2. * GAP
+                        } else {
+                            0.
+                        },
+                    row()
+                        .items_start()
+                        .flex_none()
+                        .when_some(scale_field, |r, f| {
+                            r.child(toolbar_label(t("배율", "Scale")))
+                                .child(div().w(px(40.)).child(f))
+                        })
+                        .child(
+                            button(
+                                "upscale-run",
+                                t("업스케일", "Upscale"),
+                                !self.settings.upscale.is_empty(),
+                            )
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.open_choice = None;
+                                if let Err(e) = s.upscale(cx) {
+                                    s.fail(e)
+                                }
+                                cx.notify()
+                            })),
+                        ),
                 )
             })
             .when(
                 !video_open && self.input.is_some() && (self.source || !self.video_result),
                 |r| {
-                    r.child(row().items_start().flex_none().child(toolbar_label("MP"))
-                        .child(div().w(px(44.)).child(self.resize_mp.clone()))
-                        .child(
-                            button("resize-run", t("리사이즈", "Resize"), false).on_click(
+                    r.item(
+                        text_width("MP", 12.) + 44. + 2. * GAP + button_width(t("리사이즈", "Resize")),
+                        row()
+                            .items_start()
+                            .flex_none()
+                            .child(toolbar_label("MP"))
+                            .child(div().w(px(44.)).child(self.resize_mp.clone()))
+                            .child(button("resize-run", t("리사이즈", "Resize"), false).on_click(
                                 cx.listener(|s, _, _, cx| {
+                                    s.open_choice = None;
                                     if let Err(e) = s.resize(cx) {
                                         s.fail(e)
                                     }
                                     cx.notify()
                                 }),
-                            ),
-                        )
-                        .child(
-                            button("remove-background", t("배경 제거", "Remove BG"), false)
-                                .w(px(84.)).px(px(5.))
-                                .on_click(cx.listener(|s, _, _, cx| {
-                                    if let Err(e) = s.remove_background() {
-                                        s.fail(e);
-                                    }
-                                    cx.notify();
-                                })),
-                        ))
+                            )),
+                    )
+                    .item(
+                        84.,
+                        button("remove-background", t("배경 제거", "Remove BG"), false)
+                            .w(px(84.))
+                            .px(px(5.))
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.open_choice = None;
+                                if let Err(e) = s.remove_background() {
+                                    s.fail(e);
+                                }
+                                cx.notify();
+                            })),
+                    )
                 },
-            )
-            .when(zoomable, |r| {
-                r.child(div().flex_1()).child(self.zoom_controls(cx))
-            })
+            );
+        let width =
+            f32::from(window.viewport_size().width) - sidebar::SIDEBAR_WIDTH - 2. * layout::PREVIEW_PADDING;
+        // 확대 버튼 2개, 트랙, 초기화 버튼과 그 사이 간격.
+        let reserved = if zoomable {
+            viewport::ZOOM_WIDTH + 2. * GAP
+        } else {
+            0.
+        };
+        tools.layout(width - reserved, self, cx).when(zoomable, |r| {
+            r.child(div().flex_1()).child(self.zoom_controls(cx))
+        })
     }
 
     pub(super) fn preview_note(&self) -> String {

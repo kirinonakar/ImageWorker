@@ -1,5 +1,7 @@
 use super::*;
 
+pub(super) const PREVIEW_PADDING: f32 = 18.;
+
 fn apply_dark_titlebar() -> bool {
     #[link(name = "user32")]
     unsafe extern "system" {
@@ -52,6 +54,13 @@ impl Studio {
                 s.open_files(paths.paths(), cx)
             }))
             .capture_key_down(cx.listener(|s, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" && s.open_choice == Some(toolbar::MORE) {
+                    s.open_choice = None;
+                    s.window_focus.focus(window, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 if s.recent_open || s.prompt_list.is_some() {
                     cx.stop_propagation();
                     if event.keystroke.key == "escape" {
@@ -288,11 +297,11 @@ impl Render for Studio {
                     .child(self.sidebar(cx))
                     .child(
                         column()
-                            .p(px(18.))
+                            .p(px(PREVIEW_PADDING))
                             .h_full()
                             .flex_1()
                             .min_w_0()
-                            .child(self.toolbar(cx))
+                            .child(self.toolbar(window, cx))
                             .child(label(self.preview_note()).truncate())
                             .child(self.preview(window, cx))
                             .when(!self.history.is_empty(), |c| {

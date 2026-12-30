@@ -32,6 +32,12 @@ struct Detail {
     crop: [u32; 4],
 }
 
+pub(crate) fn hires_canvas((w, h): (u32, u32)) -> (u32, u32) {
+    // SDXL and SD 1.5 round both passes to the nearest 64 pixels.
+    // Pad first so that the 3/2 scale is exact on that grid too.
+    (w.next_multiple_of(128), h.next_multiple_of(128))
+}
+
 pub(crate) fn hires_size(n: u32) -> u32 {
     n * 3 / 2
 }
@@ -1328,6 +1334,22 @@ pub(crate) fn save_video_centered(
 mod region_tests {
     use super::*;
     use image::Rgb;
+
+    #[test]
+    fn hires_crop_fits_both_native_passes() -> Result<()> {
+        let inputs = Inputs::crop_detail(RgbImage::new(1024, 1024), [360, 360, 302, 279], (1024, 1024));
+        let content = inputs.rgb.as_ref().unwrap().dimensions();
+        assert_eq!(content, (1065, 984));
+        let (w, h) = hires_canvas(content);
+        let (hw, hh) = (hires_size(w), hires_size(h));
+        for side in [w, h, hw, hh] {
+            assert_eq!(side % 64, 0);
+        }
+        let pixels = unpad(RgbImage::new(hw, hh).into(), (1597, 1476))?;
+        let result = inputs.finish_hires(pixels, content.0, content.1)?;
+        assert_eq!((result.width(), result.height()), (1536, 1536));
+        Ok(())
+    }
 
     #[test]
     fn hires_preserves_scaled_selection_and_mask_after_alignment() -> Result<()> {

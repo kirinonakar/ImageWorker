@@ -565,9 +565,7 @@ impl Engine {
         let target = if inputs.cropped() { content } else { (s.width, s.height) };
         let spatial = ltx::plan(&j.model, target, s.frames)?;
         let canvas = if s.hires_fix {
-            // A 1.5x second pass must still land on a 16-pixel grid.
-            let side = |n: u32| n.max(64).next_multiple_of(32);
-            (side(target.0), side(target.1))
+            media::hires_canvas(target)
         } else {
             spatial.map_or_else(|| j.model.canvas(target), |pass| pass.canvas)
         };

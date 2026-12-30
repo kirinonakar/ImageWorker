@@ -1,5 +1,13 @@
 use super::*;
 
+const ZOOM_BUTTON: f32 = 30.;
+const ZOOM_BUTTON_GAP: f32 = 4.;
+const ZOOM_TRACK: f32 = 150.;
+const ZOOM_RESET: f32 = 58.;
+const ZOOM_GAP: f32 = 6.;
+pub(super) const ZOOM_WIDTH: f32 =
+    2. * ZOOM_BUTTON + ZOOM_BUTTON_GAP + ZOOM_TRACK + ZOOM_RESET + 2. * ZOOM_GAP;
+
 const MIN_ZOOM: f32 = 0.1;
 const MAX_ZOOM: f32 = 16.;
 /// 배율을 슬라이더 위치(0~1)로, 또는 그 반대로 바꾼다(로그 스케일).
@@ -469,10 +477,10 @@ impl Studio {
     fn zoom_buttons(&self, cx: &mut Context<Self>) -> Div {
         row()
             .flex_none()
-            .gap(px(4.))
+            .gap(px(ZOOM_BUTTON_GAP))
             .child(
                 button("zoom-out", "−", false)
-                    .w(px(30.))
+                    .w(px(ZOOM_BUTTON))
                     .px(px(0.))
                     .on_click(cx.listener(|s, _, _, cx| {
                         s.zoom_by(1. / 1.25);
@@ -481,7 +489,7 @@ impl Studio {
             )
             .child(
                 button("zoom-in", "+", false)
-                    .w(px(30.))
+                    .w(px(ZOOM_BUTTON))
                     .px(px(0.))
                     .on_click(cx.listener(|s, _, _, cx| {
                         s.zoom_by(1.25);
@@ -497,14 +505,14 @@ impl Studio {
         let track = self.zoom_track.clone();
         row()
             .flex_none()
-            .gap(px(6.))
+            .gap(px(ZOOM_GAP))
             .child(self.zoom_buttons(cx))
             .child(
                 div()
                     .id("zoom-track")
                     .relative()
                     .flex_none()
-                    .w(px(150.))
+                    .w(px(ZOOM_TRACK))
                     .h(px(24.))
                     .cursor_pointer()
                     .child(
@@ -558,7 +566,7 @@ impl Studio {
                     format!("{:.0}%", zoom * 100.),
                     (zoom - 1.).abs() > 0.001,
                 )
-                .w(px(58.))
+                .w(px(ZOOM_RESET))
                 .px(px(0.))
                 .on_click(cx.listener(|s, _, _, cx| {
                     s.reset_view();
