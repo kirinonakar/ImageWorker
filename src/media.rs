@@ -1336,6 +1336,38 @@ mod region_tests {
     use image::Rgb;
 
     #[test]
+    fn edit_canvas_fits_native_grid_without_hires() -> Result<()> {
+        use Family::*;
+        let inputs = Inputs::crop_detail(RgbImage::new(1024, 1024), [360, 360, 300, 264], (1024, 1024));
+        let content = inputs.rgb.as_ref().unwrap().dimensions();
+        assert_eq!(content, (1092, 961));
+        // VAE spatial scale × diffusion down factor in the native model definitions.
+        for (family, grid) in [
+            (Sdxl, 64), (Sd15, 64), (Anima, 8), (ZImageTurbo, 8), (Krea2, 8),
+            (Flux1, 8), (MossImage, 16), (Ideogram46, 16), (Flux3Klein, 16),
+            (QwenImage21, 32), (MiniMaxH3Image, 32),
+        ] {
+            let model = Model {
+                id: format!("{family:?}"),
+                family,
+                files: Default::default(),
+                missing: vec![],
+                preset_lora: None,
+            };
+            let (w, h) = model.canvas(content);
+            assert!(w >= content.0 && h >= content.1, "{family:?}");
+            assert_eq!((w % grid, h % grid), (0, 0), "{family:?}");
+            if !model.crop_edit() {
+                continue;
+            }
+            let pixels = unpad(RgbImage::new(w, h).into(), content)?;
+            let result = flatten_image(&inputs, pixels)?;
+            assert_eq!((result.width(), result.height()), (1024, 1024));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn hires_crop_fits_both_native_passes() -> Result<()> {
         let inputs = Inputs::crop_detail(RgbImage::new(1024, 1024), [360, 360, 302, 279], (1024, 1024));
         let content = inputs.rgb.as_ref().unwrap().dimensions();

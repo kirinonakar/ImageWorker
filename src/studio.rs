@@ -266,7 +266,7 @@ impl Studio {
             async {}
         }).detach();
         let saved_mp = cfg.resize_mp.filter(|v| v.is_finite() && *v > 0.);
-        let resize_mp = field(fmt_num(saved_mp.unwrap_or(2.)), cx);
+        let resize_mp = field(fmt_num(saved_mp.unwrap_or(1.)), cx);
         cx.observe(&resize_mp, |s, ev, cx| {
             if !s.cfg_ready {
                 return;

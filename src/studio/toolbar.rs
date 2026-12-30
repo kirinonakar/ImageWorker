@@ -1,7 +1,35 @@
 use super::*;
 
-fn toolbar_label(text: &'static str) -> Div {
-    row().h(px(34.)).child(label(text))
+const GROUP_GAP: f32 = 4.;
+const ACTION_RIGHT_PADDING: f32 = 2.;
+
+fn grouped_button_width(width: f32) -> f32 {
+    width - 11. + ACTION_RIGHT_PADDING
+}
+
+fn action_group(action: Stateful<Div>) -> Div {
+    row()
+        .flex_none()
+        .gap(px(GROUP_GAP))
+        .rounded(px(7.))
+        .bg(rgb(0x293240))
+        .child(action.pr(px(ACTION_RIGHT_PADDING)).rounded_r(px(0.)))
+}
+
+fn scale_group(
+    width: f32,
+    action: Stateful<Div>,
+    unit_width: f32,
+    field: Option<impl IntoElement>,
+    field_width: f32,
+) -> (f32, AnyElement) {
+    let Some(field) = field else {
+        return (width, action.into_any_element());
+    };
+    (
+        grouped_button_width(width) + unit_width + 2. * GROUP_GAP + field_width,
+        action_group(action).child(label("×")).child(field).into_any_element(),
+    )
 }
 
 pub(super) const MORE: &str = "toolbar-more";
@@ -233,6 +261,32 @@ impl Studio {
                     "Select video upscale model: {}",
                     if vsr { film::VSR_MODEL } else { model_id }
                 );
+                let title = if vsr {
+                    t("업스케일 2×", "Upscale 2×")
+                } else {
+                    t("업스케일", "Upscale")
+                };
+                let run = button("vsr-2x", title, false).on_click(cx.listener(|s, _, _, cx| {
+                    s.open_choice = None;
+                    if let Err(e) = s.filter_video(true, cx) {
+                        s.fail(e);
+                    }
+                    cx.notify()
+                }));
+                let (upscale_width, upscale) = scale_group(
+                    button_width(title),
+                    run,
+                    text_width("×", 12.),
+                    (!vsr).then(|| {
+                        div()
+                            .id("video-upscale-scale")
+                            .w(px(56.))
+                            .flex_none()
+                            .tooltip(tip(t("배율: 0 = 모델 기본 배율", "Scale: 0 = native factor")))
+                            .child(self.video_upscale_scale.clone())
+                    }),
+                    56.,
+                );
                 r.item(
                     ICON,
                     icon_button(
@@ -257,61 +311,18 @@ impl Studio {
                             s.open_picker(Page::VideoUpscalers, window, cx)
                         })),
                 )
-                .when(!vsr, |r| {
-                    r.item(
-                        text_width(t("배율", "Scale"), 12.) + GAP + 56.,
-                        row()
-                            .items_start()
-                            .flex_none()
-                            .child(toolbar_label(t("배율", "Scale")))
-                            .child(
-                                div()
-                                    .id("video-upscale-scale")
-                                    .w(px(56.))
-                                    .flex_none()
-                                    .tooltip(tip(t("배율: 0 = 모델 기본 배율", "Scale: 0 = native factor")))
-                                    .child(self.video_upscale_scale.clone()),
-                            ),
-                    )
-                })
+                .item(upscale_width, upscale)
                 .item(
-                    button_width(if vsr {
-                        t("업스케일 2×", "Upscale 2×")
-                    } else {
-                        t("업스케일", "Upscale")
-                    }) + GAP
-                        + button_width(t("보간 2×", "Interpolate 2×")),
-                    row()
-                        .flex_none()
-                        .child(
-                            button(
-                                "vsr-2x",
-                                if vsr {
-                                    t("업스케일 2×", "Upscale 2×")
-                                } else {
-                                    t("업스케일", "Upscale")
-                                },
-                                false,
-                            )
-                            .on_click(cx.listener(|s, _, _, cx| {
-                                s.open_choice = None;
-                                if let Err(e) = s.filter_video(true, cx) {
-                                    s.fail(e);
-                                }
-                                cx.notify()
-                            })),
-                        )
-                        .child(
-                            button("film-2x", t("보간 2×", "Interpolate 2×"), false)
-                                .tooltip(tip(t("FILM 프레임 보간 2×", "FILM frame interpolation 2×")))
-                                .on_click(cx.listener(|s, _, _, cx| {
-                                    s.open_choice = None;
-                                    if let Err(e) = s.filter_video(false, cx) {
-                                        s.fail(e);
-                                    }
-                                    cx.notify()
-                                })),
-                        ),
+                    button_width(t("보간 2×", "Interpolate 2×")),
+                    button("film-2x", t("보간 2×", "Interpolate 2×"), false)
+                        .tooltip(tip(t("FILM 프레임 보간 2×", "FILM frame interpolation 2×")))
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.open_choice = None;
+                            if let Err(e) = s.filter_video(false, cx) {
+                                s.fail(e);
+                            }
+                            cx.notify()
+                        })),
                 )
             })
             .when(self.input.is_some() && !video_open, |r| {
@@ -332,6 +343,22 @@ impl Studio {
                         .trim_end_matches(".safetensors")
                         .to_string()
                 };
+                let title = t("업스케일", "Upscale");
+                let run = button("upscale-run", title, false)
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.open_choice = None;
+                        if let Err(e) = s.upscale(cx) {
+                            s.fail(e)
+                        }
+                        cx.notify()
+                    }));
+                let (upscale_width, upscale) = scale_group(
+                    button_width(title),
+                    run,
+                    text_width("×", 12.),
+                    scale_field.map(|f| div().w(px(40.)).flex_none().child(f)),
+                    40.,
+                );
                 r.item(
                     100.,
                     fit_button("upscale-model", model, false, 100.)
@@ -341,55 +368,26 @@ impl Studio {
                             s.open_picker(Page::Upscalers, window, cx)
                         })),
                 )
-                .item(
-                    button_width(t("업스케일", "Upscale"))
-                        + if scale_field.is_some() {
-                            text_width(t("배율", "Scale"), 12.) + 40. + 2. * GAP
-                        } else {
-                            0.
-                        },
-                    row()
-                        .items_start()
-                        .flex_none()
-                        .when_some(scale_field, |r, f| {
-                            r.child(toolbar_label(t("배율", "Scale")))
-                                .child(div().w(px(40.)).child(f))
-                        })
-                        .child(
-                            button(
-                                "upscale-run",
-                                t("업스케일", "Upscale"),
-                                !self.settings.upscale.is_empty(),
-                            )
-                            .on_click(cx.listener(|s, _, _, cx| {
-                                s.open_choice = None;
-                                if let Err(e) = s.upscale(cx) {
-                                    s.fail(e)
-                                }
-                                cx.notify()
-                            })),
-                        ),
-                )
+                .item(upscale_width, upscale)
             })
             .when(
                 !video_open && self.input.is_some() && (self.source || !self.video_result),
                 |r| {
+                    let title = t("리사이즈", "Resize");
+                    let run = button("resize-run", title, false).on_click(cx.listener(|s, _, _, cx| {
+                        s.open_choice = None;
+                        if let Err(e) = s.resize(cx) {
+                            s.fail(e)
+                        }
+                        cx.notify()
+                    }));
                     r.item(
-                        text_width("MP", 12.) + 44. + 2. * GAP + button_width(t("리사이즈", "Resize")),
-                        row()
-                            .items_start()
-                            .flex_none()
-                            .child(toolbar_label("MP"))
-                            .child(div().w(px(44.)).child(self.resize_mp.clone()))
-                            .child(button("resize-run", t("리사이즈", "Resize"), false).on_click(
-                                cx.listener(|s, _, _, cx| {
-                                    s.open_choice = None;
-                                    if let Err(e) = s.resize(cx) {
-                                        s.fail(e)
-                                    }
-                                    cx.notify()
-                                }),
-                            )),
+                        grouped_button_width(button_width(title))
+                            + 44. + text_width("MP", 12.) + 2. * GROUP_GAP + GAP,
+                        action_group(run)
+                            .child(div().w(px(44.)).flex_none().child(self.resize_mp.clone()))
+                            .child(label("MP"))
+                            .pr(px(GAP)),
                     )
                     .item(
                         84.,

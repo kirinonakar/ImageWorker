@@ -114,7 +114,13 @@ impl Model {
             supports_audio: matches!(self.family, MiniMaxH3 | Ltx25),
             accepts_reference_audio: input_mode == ReferenceVideo,
             dimension_multiple,
-            preferred_dimension_multiple: if matches!(self.family, MiniMaxH3 | Ltx25) { 32 } else { 16 },
+            preferred_dimension_multiple: match self.family {
+                // Native SD rounds to the nearest VAE scale (8) × UNet down factor (8).
+                Sdxl | Sd15 => 64,
+                // Use the same canvas for reference padding, edit coordinates and decoding.
+                QwenImage21 | MiniMaxH3Image | MiniMaxH3 | Ltx25 => 32,
+                _ => 16,
+            },
         }
     }
 
