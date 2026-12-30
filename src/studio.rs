@@ -34,7 +34,7 @@ use anyhow::{Context as _, Result, ensure};
 use async_channel::Sender;
 use brush::{BrushState, MASK_PANEL, PREVIEW_MAX};
 use dialogs::app_icon;
-use dimensions::{fmt_num, gcd, mp_text, parse_mp, parse_ratio, size_from, size_status};
+use dimensions::{fmt_num, gcd, mp_text, parse_mp, parse_size_input, SizeInput, size_from, size_status};
 use gpui::{Context, prelude::*, *};
 use imageworker::{tr, *};
 use inputs::Pick;
@@ -198,6 +198,7 @@ pub(super) struct Studio {
     open_choice: Option<&'static str>,
     mp_synced: String,
     ratio_synced: String,
+    resolution_mode: bool,
     /// 동영상 길이(초) 필드. 프레임·FPS와 서로 맞춘다.
     duration: Field,
     duration_synced: String,
@@ -306,12 +307,21 @@ impl Studio {
             if text == s.ratio_synced {
                 return;
             }
-            s.ratio_synced = text.clone();
-            if let Some(aspect) = parse_ratio(&text) {
-                s.aspect = aspect;
-                let value = s.mp.read(cx).text().trim().parse::<f32>().unwrap_or(1.);
-                s.sync_size(value.max(0.05), cx);
-                cx.notify()
+            s.ratio_synced = text;
+            match parse_size_input(&s.ratio_synced) {
+                Some(SizeInput::Resolution(w, h)) => {
+                    s.resolution_mode = true;
+                    s.preview_resolution(w, h, cx);
+                }
+                Some(SizeInput::Ratio(rw, rh)) => {
+                    s.resolution_mode = false;
+                    s.aspect = (rw, rh);
+                    let value = parse_mp(&s.mp.read(cx).text()).unwrap_or(1.);
+                    s.sync_size(value.max(0.05), cx);
+                    cx.notify();
+                }
+                None if s.ratio_synced.is_empty() => s.resolution_mode = false,
+                None => {}
             }
         })
         .detach();
@@ -430,6 +440,7 @@ impl Studio {
             open_choice: None,
             mp_synced: String::new(),
             ratio_synced: String::new(),
+            resolution_mode: false,
             duration_synced: String::new(),
             frames_synced: String::new(),
             fps_synced: String::new(),

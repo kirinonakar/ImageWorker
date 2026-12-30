@@ -20,6 +20,36 @@ fn video_model(family: Family, spatial: bool) -> Model {
 }
 
 #[core::prelude::v1::test]
+fn size_input_switches_at_one_hundred() {
+    use SizeInput::*;
+    for (name, w, h) in [
+        ("sd", 720, 480),
+        ("HD", 1280, 720),
+        (" FhD ", 1920, 1080),
+        ("qhd", 2560, 1440),
+        ("UHD", 3840, 2160),
+        ("4k", 3840, 2160),
+        ("UHD/4K", 3840, 2160),
+    ] {
+        assert_eq!(parse_size_input(name), Some(Resolution(w, h)));
+    }
+    assert_eq!(parse_size_input("2.35"), Some(Ratio(2.35, 1.)));
+    assert_eq!(parse_size_input("99:99"), Some(Ratio(99., 99.)));
+    assert_eq!(parse_size_input("100:90"), Some(Resolution(100, 90)));
+    assert_eq!(parse_size_input("80 × 100"), Some(Resolution(80, 100)));
+    assert_eq!(parse_size_input("512"), Some(Resolution(512, 512)));
+    for text in ["1920 1080", "1920   1080", "1920,1080", "1920 , 1080"] {
+        assert_eq!(parse_size_input(text), Some(Resolution(1920, 1080)));
+    }
+    for text in ["16 9", "16, 9"] {
+        assert_eq!(parse_size_input(text), Some(Ratio(16., 9.)));
+    }
+    for text in ["1920x", "1920,", "16 9 1", "16,,9"] {
+        assert_eq!(parse_size_input(text), None);
+    }
+}
+
+#[core::prelude::v1::test]
 fn resize_preserves_unsnapped_aspect() {
     assert_eq!(size_from(1., 16., 9.), (1365, 768));
     assert_eq!(size_from(1., 9., 16.), (768, 1365));
@@ -263,6 +293,57 @@ fn video_match_button_keeps_mp_uses_primary_oriented_aspect_and_freezes_queue() 
         assert_eq!(s.match_input_label(), "Match Input Aspect Ratio");
         cx.notify();
     })?;
+    handle.update(&mut app, |s, _, cx| {
+        s.ratio.update(cx, |f, cx| f.set_text("4K", cx));
+    })?;
+    app.run_until_parked();
+    handle.update(&mut app, |s, _, cx| {
+        let model = &s.cat.models[s.current];
+        let expected = video_size_from(model, 3840. * 2160. / 1048576., (3840, 2160), 124);
+        assert_eq!(s.pixel_size(cx), expected);
+        assert_eq!(s.mp.read(cx).text(), mp_text(expected.0, expected.1));
+        s.ratio.update(cx, |f, cx| f.set_text("1279 × 719", cx));
+    })?;
+    app.run_until_parked();
+    handle.update(&mut app, |s, _, cx| {
+        assert_eq!(s.pixel_size(cx), (1280, 720));
+        assert_eq!(s.aspect, (16., 9.));
+        assert_eq!(s.mp.read(cx).text(), "0.88");
+        assert_eq!(s.ratio.read(cx).text(), "1279 × 719");
+        s.sync_resolution_text(cx);
+        assert_eq!(s.ratio.read(cx).text(), "1280x720");
+        s.current = 1;
+        s.load_fields(s.cat.models[1].defaults(), cx);
+        s.ratio.update(cx, |f, cx| f.set_text("31X5000", cx));
+    })?;
+    app.run_until_parked();
+    handle.update(&mut app, |s, _, cx| {
+        assert_eq!(s.pixel_size(cx), (64, 4096));
+        assert!(!s.landscape);
+        s.ratio.update(cx, |f, cx| f.set_text("1365x767", cx));
+    })?;
+    app.run_until_parked();
+    handle.update(&mut app, |s, _, cx| {
+        s.apply_saved_size(cx);
+        let settings = s.read(cx).unwrap();
+        assert_eq!((settings.width, settings.height), (1365, 767));
+        assert_eq!(s.mp.read(cx).text(), "1");
+        assert!(s.landscape);
+        s.select_ratio(1, 1, cx);
+        assert_eq!(s.ratio.read(cx).text(), "1024x1024");
+        s.mp.update(cx, |f, cx| f.set_text("4", cx));
+    })?;
+    app.run_until_parked();
+    handle.update(&mut app, |s, _, cx| {
+        assert_eq!(s.ratio.read(cx).text(), "2048x2048");
+        s.select_ratio(16, 9, cx);
+        assert_eq!(s.ratio.read(cx).text(), "2731x1536");
+        s.toggle_orientation(cx);
+        assert_eq!(s.ratio.read(cx).text(), "1536x2731");
+        s.ratio.update(cx, |f, cx| f.set_text("3:4", cx));
+    })?;
+    app.run_until_parked();
+    assert_eq!(handle.update(&mut app, |s, _, _| s.aspect)?, (3., 4.));
     assert!(before != after);
     Ok(())
 }

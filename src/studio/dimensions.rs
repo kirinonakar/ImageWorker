@@ -17,7 +17,11 @@ pub(super) const RATIOS: [(&str, u32, u32); 13] = [
 ];
 const MEGAPIXEL: f32 = 1024. * 1024.;
 pub(super) fn size_from(mp: f32, rw: f32, rh: f32) -> (u32, u32) {
-    let area = f64::from(mp.clamp(0.05, 16.) * MEGAPIXEL);
+    dimensions_for_area(mp.max(0.05), rw, rh)
+}
+
+fn dimensions_for_area(mp: f32, rw: f32, rh: f32) -> (u32, u32) {
+    let area = f64::from(mp.min(16.) * MEGAPIXEL);
     let ratio = f64::from(rw) / f64::from(rh);
     let long = (area * ratio.max(1. / ratio)).sqrt().min(4096.);
     let short = (long * ratio.min(1. / ratio)).round().max(1.) as u32;
@@ -68,7 +72,14 @@ pub(super) fn fmt_num(v: f32) -> String {
     }
 }
 pub(super) fn mp_text(w: u32, h: u32) -> String {
-    fmt_num(w as f32 * h as f32 / MEGAPIXEL)
+    format_mp(w as f32 * h as f32 / MEGAPIXEL)
+}
+fn format_mp(mp: f32) -> String {
+    if mp > 0. && mp < 0.05 {
+        format!("{mp:.4}").trim_end_matches('0').to_owned()
+    } else {
+        fmt_num(mp)
+    }
 }
 /// "2", "2mp", "2 MP" 같은 리사이즈 크기 입력을 메가픽셀로 읽는다.
 pub(super) fn parse_mp(text: &str) -> Option<f32> {
@@ -87,19 +98,49 @@ pub(super) fn size_status(prefix: &str, path: &std::path::Path) -> String {
         Err(e) => format!("{prefix}{name}   ·   {e}"),
     }
 }
-pub(super) fn parse_ratio(text: &str) -> Option<(f32, f32)> {
-    let t = text
-        .trim()
-        .to_lowercase()
-        .replace(['x', '×', ':', '/'], ":");
-    let mut parts = t.split(':').map(str::trim).filter(|s| !s.is_empty());
-    let a: f32 = parts.next()?.parse().ok()?;
-    let b: f32 = match parts.next() {
-        Some(s) => s.parse().ok()?,
+#[derive(Debug, PartialEq)]
+pub(super) enum SizeInput {
+    Ratio(f32, f32),
+    Resolution(u32, u32),
+}
+
+pub(super) fn parse_size_input(text: &str) -> Option<SizeInput> {
+    let separators = ['x', 'X', '×', ':', '/', ','];
+    let text = text.trim();
+    match text.to_ascii_lowercase().as_str() {
+        "sd" => return Some(SizeInput::Resolution(720, 480)),
+        "hd" => return Some(SizeInput::Resolution(1280, 720)),
+        "fhd" => return Some(SizeInput::Resolution(1920, 1080)),
+        "qhd" => return Some(SizeInput::Resolution(2560, 1440)),
+        "uhd" | "4k" | "uhd/4k" => return Some(SizeInput::Resolution(3840, 2160)),
+        _ => {}
+    }
+    let parts = if text.contains(separators) {
+        text.split_once(separators)
+    } else {
+        text.split_once(char::is_whitespace)
+    };
+    let (width, height) = match parts {
+        Some((w, h)) => (w.trim(), Some(h.trim())),
+        None => (text, None),
+    };
+    let w = width.parse::<f64>().ok()?;
+    let h = match height {
+        Some(value) => value.parse::<f64>().ok()?,
+        None if w >= 100. => w,
         None => 1.,
     };
-    (parts.next().is_none() && a > 0. && b > 0. && a <= 64. && b <= 64.).then_some((a, b))
+    if !w.is_finite() || !h.is_finite() {
+        return None;
+    }
+    if w >= 100. || h >= 100. {
+        let side = |n: f64| n.round().clamp(64., 4096.) as u32;
+        Some(SizeInput::Resolution(side(w), side(h)))
+    } else {
+        (w > 0. && h > 0.).then_some(SizeInput::Ratio(w as f32, h as f32))
+    }
 }
+
 fn ratio_name(rw: f32, rh: f32) -> String {
     match RATIOS
         .iter()
@@ -252,6 +293,11 @@ impl Studio {
     }
 
     fn set_dims(&mut self, w: u32, h: u32, cx: &mut Context<Self>) {
+        self.write_dims(w, h, cx);
+        self.sync_resolution_text(cx);
+    }
+
+    fn write_dims(&mut self, w: u32, h: u32, cx: &mut Context<Self>) {
         self.sync_orientation(w, h);
         for (k, v) in [("width", w), ("height", h)] {
             let updated = self
@@ -263,12 +309,47 @@ impl Studio {
             }
         }
     }
+    pub(super) fn sync_resolution_text(&mut self, cx: &mut Context<Self>) {
+        if !self.resolution_mode {
+            return;
+        }
+        let (w, h) = self.pixel_size(cx);
+        let text = format!("{w}x{h}");
+        if self.ratio.read(cx).text() != text {
+            self.ratio_synced = text.clone();
+            self.ratio.update(cx, |f, cx| f.set_text(text, cx));
+        }
+    }
+
+    pub(super) fn preview_resolution(&mut self, mut w: u32, mut h: u32, cx: &mut Context<Self>) {
+        if self.is_video() {
+            w = w.next_multiple_of(2);
+            h = h.next_multiple_of(2);
+            let mp = (w * h) as f32 / MEGAPIXEL;
+            (w, h) = self.generation_size(mp, w as f32, h as f32, cx);
+        }
+        // Keep the draft and cursor intact while the user edits either side.
+        self.update_size(w, h, cx);
+        cx.notify();
+    }
+
+    pub(super) fn refit_resolution(&mut self, cx: &mut Context<Self>) {
+        if self.resolution_mode && self.is_video() {
+            let (w, h) = self.pixel_size(cx);
+            let mp = (w * h) as f32 / MEGAPIXEL;
+            let size = self.generation_size(mp, w as f32, h as f32, cx);
+            if size != (w, h) {
+                self.set_size(size.0, size.1, cx);
+            }
+        }
+    }
+
     fn generation_size(&self, mp: f32, rw: f32, rh: f32, cx: &App) -> (u32, u32) {
         if let Some(m) = self.cat.models.get(self.current).filter(|m| m.video()) {
             let frames = self.field_number("frames", cx).unwrap_or(self.settings.frames as f32);
             return video_size_from(m, mp, ((rw * 1024.) as u32, (rh * 1024.) as u32), frames as u32);
         }
-        let (w, h) = size_from(mp, rw, rh);
+        let (w, h) = dimensions_for_area(mp, rw, rh);
         (w.max(64), h.max(64))
     }
 
@@ -284,6 +365,9 @@ impl Studio {
         // A close preset can label the control, but must not change a custom
         // ratio on restore or when transposing it (notably near 1:1).
         self.aspect = (rw, rh);
+        if self.resolution_mode {
+            return;
+        }
         let custom = if preset.is_some() {
             String::new()
         } else {
@@ -293,14 +377,17 @@ impl Studio {
         self.ratio.update(cx, |f, cx| f.set_text(custom, cx));
     }
     fn set_size(&mut self, w: u32, h: u32, cx: &mut Context<Self>) {
+        self.update_size(w, h, cx);
+        self.sync_resolution_text(cx);
+    }
+    fn update_size(&mut self, w: u32, h: u32, cx: &mut Context<Self>) {
         let g = gcd(w, h).max(1);
         self.set_aspect((w / g) as f32, (h / g) as f32, cx);
         let text = mp_text(w, h);
         self.mp_synced = text.clone();
         self.mp.update(cx, |f, cx| f.set_text(text, cx));
-        self.set_dims(w, h, cx);
-        let mp = self.mp_synced.parse().unwrap_or(1.);
-        self.remember_size(mp, cx);
+        self.write_dims(w, h, cx);
+        self.remember_size((w * h) as f32 / MEGAPIXEL, cx);
     }
     fn remember_size(&mut self, mp: f32, cx: &mut Context<Self>) {
         if self
@@ -331,7 +418,7 @@ impl Studio {
             return;
         }
         self.set_aspect(rw, rh, cx);
-        let text = fmt_num(mp);
+        let text = format_mp(mp);
         self.mp_synced = text.clone();
         self.mp.update(cx, |f, cx| f.set_text(text, cx));
         let (w, h) = self.generation_size(mp, self.aspect.0, self.aspect.1, cx);
@@ -339,7 +426,15 @@ impl Studio {
         self.set_dims(w, h, cx);
     }
 
-    fn toggle_orientation(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn select_ratio(&mut self, rw: u32, rh: u32, cx: &mut Context<Self>) {
+        self.set_aspect(rw as f32, rh as f32, cx);
+        self.open_choice = None;
+        let mp = parse_mp(&self.mp.read(cx).text()).unwrap_or(1.);
+        self.sync_size(mp, cx);
+        cx.notify();
+    }
+
+    pub(super) fn toggle_orientation(&mut self, cx: &mut Context<Self>) {
         let (w, h) = self.pixel_size(cx);
         if w == h {
             self.landscape = !self.landscape;
@@ -348,8 +443,7 @@ impl Studio {
             self.set_dims(h, w, cx); // avoid re-rounding the two axes
         }
         self.open_choice = None;
-        let mp = self.mp.read(cx).text().trim().parse::<f32>().unwrap_or(1.);
-        self.remember_size(mp.max(0.05), cx);
+        self.remember_size((w * h) as f32 / MEGAPIXEL, cx);
         cx.notify();
     }
 
@@ -405,8 +499,7 @@ impl Studio {
                                 .gap(px(1.))
                                 .child(div().text_size(px(13.)).child(current))
                                 .child(label(format!(
-                                    "{w} × {h}  ·  {:.2} MP",
-                                    w as f32 * h as f32 / MEGAPIXEL
+                                    "{w} × {h}  ·  {} MP", mp_text(w, h)
                                 ))),
                         ),
                 )
@@ -452,13 +545,7 @@ impl Studio {
                             pw as f32 * ph as f32 / MEGAPIXEL
                         )))
                         .on_click(cx.listener(move |s, _, _, cx| {
-                            s.aspect = (rw as f32, rh as f32);
-                            s.open_choice = None;
-                            s.ratio_synced.clear();
-                            s.ratio.update(cx, |f, cx| f.set_text("", cx));
-                            let mp = s.mp.read(cx).text().trim().parse::<f32>().unwrap_or(1.);
-                            s.sync_size(mp.max(0.05), cx);
-                            cx.notify()
+                            s.select_ratio(rw, rh, cx);
                         })),
                 );
             }
@@ -466,14 +553,23 @@ impl Studio {
             anchor = anchor.child(deferred(list));
         }
         block = block.child(anchor);
+        let input = div()
+            .child(self.ratio.clone())
+            .on_mouse_down_out(cx.listener(|s, _, _, cx| s.sync_resolution_text(cx)))
+            .capture_key_down(cx.listener(|s, event: &KeyDownEvent, _, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "tab") {
+                    cx.stop_propagation();
+                    s.sync_resolution_text(cx);
+                }
+            }));
         block.child(
             column()
                 .gap(px(3.))
                 .child(label(t(
-                    "사용자 비율  ·  예: 16:9, 2.35",
-                    "Custom ratio  ·  e.g. 16:9, 2.35",
+                    "사용자 비율 / 해상도  ·  16:9, 2.35, 1920x1080, hd",
+                    "Ratio / resolution  ·  16:9, 2.35, 1920x1080, hd",
                 )))
-                .child(self.ratio.clone()),
+                .child(input),
         )
     }
 }

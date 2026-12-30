@@ -153,6 +153,7 @@ impl Studio {
         self.mp.update(cx, |f, cx| f.set_text(text, cx));
         self.open_choice = None;
         self.settings = s;
+        self.sync_resolution_text(cx);
         self.sync_video_fields(cx);
     }
     pub(super) fn read(&self, cx: &App) -> Result<Settings> {
@@ -238,6 +239,7 @@ impl Studio {
         {
             f.update(cx, |f, cx| f.set_text(text, cx));
         }
+        self.refit_resolution(cx);
     }
     /// 프레임·FPS 필드 값으로 길이(초) 필드를 갱신한다.
     fn sync_duration(&mut self, cx: &mut Context<Self>) {
@@ -292,6 +294,9 @@ impl Studio {
                     return;
                 }
                 *synced = text;
+                if frames_field {
+                    s.refit_resolution(cx);
+                }
                 s.sync_duration(cx);
                 cx.notify()
             })
