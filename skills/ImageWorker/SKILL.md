@@ -15,7 +15,7 @@ Run PowerShell in the folder containing `iw.exe`. Use `.\iw.exe generate --help`
 
 ## Generate
 
-`-m / --model` and `-p / --prompt` are required. From `models`, choose an exact ID with an empty `missing` list, the desired `output` (image or video), and the needed mode in `inputs`. Check `model-details` for saved settings and defaults before overriding them.
+Specify `-m / --model` and either `-p / --prompt` for text or `--prompt-file` for a UTF-8 `.txt` or `.md` file (up to 1 MiB). In batch JSON, use `prompt_file` instead of `prompt` for a file path. From `models`, choose an exact ID with an empty `missing` list, the desired `output` (image or video), and the needed mode in `inputs`. Check `model-details` for saved settings and defaults before overriding them.
 
 ```powershell
 $models = .\iw.exe models | ConvertFrom-Json

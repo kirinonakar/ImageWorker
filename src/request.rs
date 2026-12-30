@@ -1,19 +1,54 @@
 use crate::{
-    Catalog, Config, DEFAULT_NEGATIVE, Job, Settings, Upscale, file_stamp, tr, unique_path,
+    Catalog, Config, DEFAULT_NEGATIVE, Job, Settings, Upscale, file_stamp, t, tr, unique_path,
 };
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
+
+pub fn is_prompt_file(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| {
+        ext.eq_ignore_ascii_case("txt") || ext.eq_ignore_ascii_case("md")
+    })
+}
+
+pub fn read_prompt(path: &Path) -> Result<String> {
+    use std::io::Read;
+    const LIMIT: u64 = 1024 * 1024;
+    ensure!(
+        is_prompt_file(path),
+        "{}",
+        t("프롬프트 파일은 .txt 또는 .md여야 합니다", "Expected a .txt or .md prompt file")
+    );
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .with_context(|| path.display().to_string())?
+        .take(LIMIT + 1)
+        .read_to_string(&mut text)
+        .with_context(|| format!("{} (UTF-8)", path.display()))?;
+    ensure!(
+        text.len() as u64 <= LIMIT,
+        "{}",
+        t("프롬프트 파일은 1 MB까지 지원합니다", "Prompt files must be 1 MB or smaller")
+    );
+    let text = text.trim_start_matches('\u{feff}').replace("\r\n", "\n");
+    ensure!(
+        !text.trim().is_empty(),
+        "{}",
+        t("빈 프롬프트 파일입니다", "Empty prompt file")
+    );
+    Ok(text)
+}
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Request {
     pub model: String,
     pub prompt: String,
+    pub prompt_file: Option<PathBuf>,
     pub negative: String,
     pub input: Option<PathBuf>,
     pub refs: Vec<PathBuf>,
@@ -33,6 +68,16 @@ impl Request {
                 "Specify either output or output_dir"
             )
         );
+        let prompt = if let Some(path) = self.prompt_file {
+            ensure!(
+                self.prompt.is_empty(),
+                "{}",
+                t("prompt와 prompt_file 중 하나만 지정하세요", "Specify either prompt or prompt_file")
+            );
+            read_prompt(&path)?
+        } else {
+            self.prompt
+        };
         let m = cat.find(&self.model)?;
         let mut v = serde_json::to_value(cfg.settings(m))?;
         // CLI·MCP는 요청에서 업스케일을 명시한 경우에만 업스케일한다.
@@ -112,7 +157,7 @@ impl Request {
         let job = Job {
             model: m.clone(),
             settings: s,
-            prompt: self.prompt,
+            prompt,
             negative: if self.negative.trim().is_empty() {
                 DEFAULT_NEGATIVE.to_string()
             } else {

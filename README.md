@@ -34,8 +34,8 @@ Editing works on the whole image, a rectangle, or a painted mask. For edit model
 
 ### Input
 
-- **Open image or video** loads PNG, JPEG, WebP, or AVIF, or drag a file onto the window.
-- Drop a UTF-8 `.txt` or `.md` file anywhere in the window to replace the main prompt with its contents.
+- Use **Open file** or drag an image (PNG, JPEG, WebP, AVIF, or GIF) or video onto the window.
+- Open or drop a UTF-8 `.txt` or `.md` file to replace the main prompt with its contents.
 - Open a single video such as MP4, MOV, MKV or WebM, or Ctrl-click an MP4 result thumbnail to use it as input. FL2VA and LTX 2.5 take the first and last frames. Wan I2V takes the first frame. The same rules apply to CLI `--input` and MCP `input`.
 - Pika/MiniMax-H3 REF2VA samples `<Video 1>` evenly across the full clip, including both endpoints. The smaller of the output frame count and the clip length at 24 fps is rounded down to 5 + 17n frames. The first embedded audio track, if present, is automatically supplied as `<Audio 1>` at 32 kHz stereo, with tempo adjusted to the sampled reference duration. The model generates new audio. Requires FFmpeg and ffprobe. The worker checks H.264/HEVC packet timestamps for a uniform presentation grid and falls back to decoded frame timestamps when it cannot verify one. It caches the most recent clip’s timeline and decodes audio alongside video.
 - For image models, **Match Input Size** applies the closest supported resolution to the source image. For video models, **Match Input Aspect Ratio** keeps the selected MP and fits the primary input's aspect ratio, subject to model alignment and video size limits.
@@ -146,6 +146,7 @@ Run from the distribution folder in PowerShell. `--root` temporarily overrides t
 .\iw.exe video-upscale -i clip.mp4 -m realesr-animevideov3 --scale 2 -o clip-esrgan.mp4
 .\iw.exe video-interpolate -i clip.mp4 -o clip-smooth.mp4
 .\iw.exe generate -m z_image_turbo -p "A red lighthouse by the sea" --seed 99 --count 2
+.\iw.exe generate -m z_image_turbo --prompt-file .\prompt.md
 .\iw.exe generate -m juggernaut -p "A yellow sailboat" -i input.png --region 150,300,680,500 --strength 0.8 -o edit.png
 .\iw.exe generate -m sdxl-inpaint -p "A yellow sailboat" -i input.png --mask mask.png -o detail.webp
 .\iw.exe generate -m juggernaut -p "A seaside village" --lora "Hyper-SDXL-8steps-CFG-lora.safetensors:0.8" --steps 8 -o village.jpg
@@ -153,6 +154,8 @@ Run from the distribution folder in PowerShell. `--root` temporarily overrides t
 .\iw.exe generate -m wan2.2_i2v -p "Clouds drifting" -i input.png -o clouds.webp
 .\iw.exe generate -m ref2va -p "A lighthouse in the wind" -i input.png -o coast.avif
 ```
+
+Use `--prompt-file` instead of `-p` to read a UTF-8 `.txt` or `.md` file (up to 1 MiB). Batch and MCP `generate` requests accept `"prompt_file":"D:/prompts/scene.md"` instead of `"prompt"`. The file is read when the job is submitted.
 
 Model names can be a full ID or any unique substring. Existing files are never overwritten. Without `-o`, a unique filename is generated. When a path has no format, its extension decides the format. With `--count`, the first image resolves the seed (saved setting, `--seed`, or random for `-1`) and each following image increments it by 1, like the GUI. `--sage`, `--batched-cfg`, `--tile`, and `--vram 12` are also supported.
 

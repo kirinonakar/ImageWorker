@@ -84,11 +84,11 @@ impl Studio {
                             .child(t("새 이미지 만들기", "Create a new image")),
                     )
                     .child(label(t(
-                        "아래에 프롬프트를 입력하거나 이미지나 동영상을 열어 주세요.",
-                        "Type a prompt below or open an image or video.",
+                        "아래에 프롬프트를 입력하거나 이미지, 동영상, 프롬프트 파일을 열어 주세요.",
+                        "Type a prompt below or open an image, video, or prompt file.",
                     )))
                     .child(
-                        button("open-center", t("이미지·동영상 열기", "Open image or video"), false)
+                        button("open-center", t("파일 열기", "Open file"), false)
                             .on_click(cx.listener(|s, _, _, cx| s.open(false, cx))),
                     ),
             );

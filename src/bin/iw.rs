@@ -47,8 +47,12 @@ enum Cmd {
     Generate {
         #[arg(short, long)]
         model: String,
-        #[arg(short, long)]
-        prompt: String,
+        /// Literal prompt text
+        #[arg(short, long, required_unless_present = "prompt_file", conflicts_with = "prompt_file")]
+        prompt: Option<String>,
+        /// Read the prompt from a UTF-8 .txt or .md file instead of --prompt
+        #[arg(long)]
+        prompt_file: Option<PathBuf>,
         #[arg(long, default_value = "")]
         negative: String,
         /// Image or video file. REF2VA uses a clip, FL2VA/LTX both endpoints, Wan I2V the first frame.
@@ -273,6 +277,7 @@ fn main() -> Result<()> {
         Cmd::Generate {
             model,
             prompt,
+            prompt_file,
             negative,
             input,
             end_image,
@@ -363,7 +368,8 @@ fn main() -> Result<()> {
             }
             let first = Request {
                 model,
-                prompt,
+                prompt: prompt.unwrap_or_default(),
+                prompt_file,
                 negative,
                 input,
                 refs: end_image.into_iter().collect(),
@@ -1103,8 +1109,9 @@ fn tools() -> Value {
             }
         }},
         {"name":"generate","description":generate_description,"inputSchema":{
-            "type":"object","required":["model","prompt"],"additionalProperties":false,"properties":{
-                "model":{"type":"string"},"prompt":{"type":"string","minLength":1},
+            "type":"object","required":["model"],"additionalProperties":false,"properties":{
+                "model":{"type":"string"},"prompt":{"type":"string","minLength":1,"description":"Literal text. Provide either prompt or prompt_file."},
+                "prompt_file":{"type":"string","minLength":1,"description":"Absolute local UTF-8 .txt or .md file (up to 1 MiB) instead of prompt."},
                 "negative":{"type":"string","description":"Blank uses default negative prompt."},
                 "input":{"type":"string","description":"Local image for edits, first reference (<Picture 1>) or first frame. A video alone supplies REF2VA <Video 1> and optional <Audio 1>, FL2VA/LTX endpoints or Wan I2V first frame. Required for Wan I2V, omit for T2V."},
                 "refs":{"type":"array","items":{"type":"string"},"description":"Extra image paths after input. REF2VA takes up to 8 starting at <Picture 2>. FL2VA/LTX take one last frame."},
@@ -1443,7 +1450,11 @@ mod queue_tests {
         let details = call("model_details", json!({"model":"wan_t2v"}))?;
         assert!(details["settings"].is_object() && details["defaults"].is_object());
         let generate = || call("generate", json!({"model":"wan_t2v","prompt":"waves"}));
-        let first = generate()?;
+        let file = temp.path().join("prompt.MD");
+        std::fs::write(&file, "\u{feff}# 파도\r\nwaves")?;
+        assert!(call("generate", json!({"model":"wan_t2v","prompt":"other","prompt_file":file})).is_err());
+        let first = call("generate", json!({"model":"wan_t2v","prompt_file":file}))?;
+        std::fs::remove_file(&file)?;
         let second = call("video_upscale", json!({"input":first["job_id"]}))?;
         let third = call("video_interpolate", json!({"input":second["job_id"]}))?;
         assert_eq!(
@@ -1456,6 +1467,8 @@ mod queue_tests {
         assert!(call("job_status", json!({"job_id":"job1","wait_seconds":-1})).is_err());
         let next = || shared.jobs.lock().unwrap().start_next().unwrap();
         let producer = next();
+        let Task::Generate(job) = &producer.task else { unreachable!() };
+        assert_eq!(job.prompt, "# 파도\nwaves");
         let path = temp.path().join("render.mp4");
         std::fs::write(&path, [])?;
         shared.complete(&producer, Ok(json!({"path":path})));

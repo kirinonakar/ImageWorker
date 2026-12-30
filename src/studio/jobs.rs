@@ -148,6 +148,7 @@ impl Studio {
         let req = Request {
             model: model.id.clone(),
             prompt,
+            prompt_file: None,
             negative: self.negative.read(cx).text(),
             input,
             refs,

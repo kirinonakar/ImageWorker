@@ -31,28 +31,6 @@ impl List {
     }
 }
 
-pub(super) fn read_prompt(path: &std::path::Path) -> Result<String> {
-    use std::io::Read;
-    const LIMIT: u64 = 1024 * 1024;
-    let mut text = String::new();
-    std::fs::File::open(path)?
-        .take(LIMIT + 1)
-        .read_to_string(&mut text)
-        .with_context(|| format!("{} (UTF-8)", path.display()))?;
-    ensure!(
-        text.len() as u64 <= LIMIT,
-        "{}",
-        t("프롬프트 파일은 1 MB까지 지원합니다", "Prompt files must be 1 MB or smaller")
-    );
-    let text = text.trim_start_matches('\u{feff}').replace("\r\n", "\n");
-    ensure!(
-        !text.trim().is_empty(),
-        "{}",
-        t("빈 프롬프트 파일입니다", "Empty prompt file")
-    );
-    Ok(text)
-}
-
 impl Studio {
     pub(super) fn remember_prompt(&mut self, text: &str, cx: &mut Context<Self>) {
         if !self.cfg_ready

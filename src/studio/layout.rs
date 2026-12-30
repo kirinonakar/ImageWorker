@@ -49,24 +49,7 @@ impl Studio {
             .bg(rgb(BG))
             .text_color(rgb(TEXT))
             .on_drop(cx.listener(|s, paths: &ExternalPaths, _, cx| {
-                let media: Vec<_> = paths.paths().iter()
-                    .filter(|p| film::is_video(p) || Self::validate_image(p).is_ok())
-                    .cloned()
-                    .collect();
-                if let Err(e) = s.open_media(&media, cx) {
-                    s.fail(e)
-                }
-                if let Some(path) = paths.paths().iter().find(|p| {
-                    p.extension().is_some_and(|ext| {
-                        ext.eq_ignore_ascii_case("txt") || ext.eq_ignore_ascii_case("md")
-                    })
-                }) {
-                    match prompts::read_prompt(path) {
-                        Ok(text) => s.set_prompt(text, cx),
-                        Err(e) => s.fail(e),
-                    }
-                }
-                cx.notify()
+                s.open_files(paths.paths(), cx)
             }))
             .capture_key_down(cx.listener(|s, event: &KeyDownEvent, window, cx| {
                 if s.recent_open || s.prompt_list.is_some() {

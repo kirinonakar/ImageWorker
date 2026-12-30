@@ -156,6 +156,28 @@ impl Studio {
         );
         Ok(())
     }
+    pub(super) fn open_files(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        let mut media = Vec::new();
+        let mut prompt = None;
+        for path in paths {
+            if is_prompt_file(path) {
+                prompt.get_or_insert(path);
+            } else if film::is_video(path) || Self::validate_image(path).is_ok() {
+                media.push(path.clone());
+            }
+        }
+        if let Err(e) = self.open_media(&media, cx) {
+            self.fail(e);
+        }
+        if let Some(path) = prompt {
+            match read_prompt(path) {
+                Ok(text) => self.set_prompt(text, cx),
+                Err(e) => self.fail(e),
+            }
+        }
+        cx.notify();
+    }
+
     pub(super) fn open_media(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) -> Result<()> {
         let Some((first, rest)) = paths.split_first() else {
             return Ok(());
@@ -344,10 +366,7 @@ impl Studio {
             };
             let _ = this.update(cx, |s, cx| {
                 if matches!(kind, Pick::Image(false)) {
-                    if let Err(e) = s.open_media(&picked, cx) {
-                        s.fail(e)
-                    }
-                    cx.notify();
+                    s.open_files(&picked, cx);
                     return;
                 }
                 let path = picked.pop().unwrap();
