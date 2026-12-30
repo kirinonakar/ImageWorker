@@ -35,6 +35,7 @@ Editing works on the whole image, a rectangle, or a painted mask. For edit model
 ### Input
 
 - **Open image or video** loads PNG, JPEG, WebP, or AVIF, or drag a file onto the window.
+- Drop a UTF-8 `.txt` or `.md` file anywhere in the window to replace the main prompt with its contents.
 - Open a single video such as MP4, MOV, MKV or WebM, or Ctrl-click an MP4 result thumbnail to use it as input. FL2VA and LTX 2.5 take the first and last frames. Wan I2V takes the first frame. The same rules apply to CLI `--input` and MCP `input`.
 - Pika/MiniMax-H3 REF2VA samples `<Video 1>` evenly across the full clip, including both endpoints. The smaller of the output frame count and the clip length at 24 fps is rounded down to 5 + 17n frames. The first embedded audio track, if present, is automatically supplied as `<Audio 1>` at 32 kHz stereo, with tempo adjusted to the sampled reference duration. The model generates new audio. Requires FFmpeg and ffprobe. The worker checks H.264/HEVC packet timestamps for a uniform presentation grid and falls back to decoded frame timestamps when it cannot verify one. It caches the most recent clip’s timeline and decodes audio alongside video.
 - For image models, **Match Input Size** applies the closest supported resolution to the source image. For video models, **Match Input Aspect Ratio** keeps the selected MP and fits the primary input's aspect ratio, subject to model alignment and video size limits.

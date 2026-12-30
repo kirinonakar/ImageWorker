@@ -21,6 +21,32 @@ fn prompt_buttons_and_saved_lists() -> Result<()> {
         s.negative.update(cx, |e, cx| e.set_text("blur", cx));
         s.remember_prompt(text, cx);
     })?;
+    let dir = tempfile::tempdir()?;
+    let position = point(px(600.), px(300.));
+    for (name, raw, expected) in [
+        ("prompt.MD", "\u{feff}# 하늘\r\n**sky**", "# 하늘\n**sky**"),
+        ("empty.txt", "  ", "# 하늘\n**sky**"),
+        ("prompt.txt", text, text),
+    ] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, raw)?;
+        for event in [
+            FileDropEvent::Entered {
+                position,
+                paths: ExternalPaths([path].into_iter().collect()),
+            },
+            FileDropEvent::Submit { position },
+        ] {
+            app.update_window(handle.into(), |_, w, cx| {
+                w.draw(cx).clear(cx);
+                w.dispatch_event(PlatformInput::FileDrop(event), cx);
+            })?;
+        }
+        handle.update(&mut app, |s, _, cx| {
+            assert_eq!(s.prompt.read(cx).text(), expected);
+            assert_eq!(s.negative.read(cx).text(), "blur");
+        })?;
+    }
     let buttons = |app: &mut HeadlessAppContext, width: f32, height: f32| {
         app.run_until_parked();
         app.update_window(handle.into(), |_, w, cx| {

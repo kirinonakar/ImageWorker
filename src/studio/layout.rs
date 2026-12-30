@@ -56,6 +56,16 @@ impl Studio {
                 if let Err(e) = s.open_media(&media, cx) {
                     s.fail(e)
                 }
+                if let Some(path) = paths.paths().iter().find(|p| {
+                    p.extension().is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("txt") || ext.eq_ignore_ascii_case("md")
+                    })
+                }) {
+                    match prompts::read_prompt(path) {
+                        Ok(text) => s.set_prompt(text, cx),
+                        Err(e) => s.fail(e),
+                    }
+                }
                 cx.notify()
             }))
             .capture_key_down(cx.listener(|s, event: &KeyDownEvent, window, cx| {
