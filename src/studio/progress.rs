@@ -30,6 +30,7 @@ pub(super) struct Generation {
     index: usize,
     since: f64,
     fraction: f64,
+    sample_steps: Option<(u32, u32)>,
     first_step: Option<f64>,
 }
 
@@ -111,6 +112,7 @@ impl Generation {
             index: 0,
             since: 0.,
             fraction: 0.,
+            sample_steps: None,
             first_step: None,
         }
     }
@@ -142,14 +144,19 @@ impl Generation {
             self.index = i;
             self.since = now;
             self.fraction = 0.;
+            self.sample_steps = None;
             self.first_step = None;
         }
         let active = &mut self.stages[self.index];
-        if stage == "sampling"
-            && matches!(active.phase, Sample | LowNoise | Refine)
-            && total > 0
-            && done > 0
-        {
+        if stage == "sampling" && matches!(active.phase, Sample | LowNoise | Refine) && total > 0 {
+            // Loading and preparation callbacks have their own counters.
+            // Keep the sampler's count until the next pass or phase.
+            if done as f64 / total as f64 >= self.fraction {
+                self.sample_steps = Some((done, total));
+            }
+            if done == 0 {
+                return;
+            }
             let elapsed = now - self.since;
             self.fraction = self.fraction.max(done as f64 / total as f64);
             // The first step can include lazy model loading. Charge it once.
@@ -200,36 +207,31 @@ impl Generation {
     }
 
     pub(super) fn caption(&self, stage: &str, done: u32, total: u32, model: &str) -> String {
-        let loading = || {
-            let label = t("모델 로딩", "Loading model");
-            if total > 0 {
-                format!(
-                    "{label} {}%",
-                    100 * u64::from(done.min(total)) / u64::from(total)
-                )
-            } else {
-                label.to_owned()
+        let phase = self.stages[self.index].phase;
+        // Short loads can emit hundreds of start/end pairs during encoding
+        // and sampling. Only show a load with visible intermediate progress.
+        if stage == "loading" && total > 0 {
+            let percent = 100 * u64::from(done) / u64::from(total);
+            if (1..100).contains(&percent) {
+                let label = t("모델 로딩", "Loading model");
+                match phase {
+                    Encode => return format!("{label} {percent}% · {model}"),
+                    Sample | LowNoise | Refine if self.fraction == 0. => {
+                        return format!("{} · {label} {percent}%", self.sample_caption(phase));
+                    }
+                    _ => {}
+                }
             }
-        };
-        let label = match self.stages[self.index].phase {
+        }
+        let label = match phase {
             Prepare => t("준비 중", "Preparing"),
-            Encode if stage == "loading" => {
-                return format!("{} · {model}", loading());
-            }
             Encode if stage == "vae_encode" => t("이미지 인코딩", "Encoding image"),
             Encode => t("모델 준비 및 인코딩", "Preparing model and encoding"),
-            // begin_sample precedes lazy weight loading. Keep these nested
-            // tensor counts separate from the step counter and ETA.
-            phase @ (Sample | LowNoise | Refine)
-                if self.fraction < 1. && stage == "loading" && (total == 0 || done < total) =>
-            {
-                return format!("{} · {}", self.sample_label(phase), loading());
-            }
             phase @ (Sample | LowNoise | Refine) if self.fraction == 0. => {
                 return tr!(
                     "{} · 첫 스텝 준비 및 계산 중",
                     "{} · Preparing and running first step",
-                    self.sample_label(phase)
+                    self.sample_caption(phase)
                 );
             }
             // The native graph emits generic preparation and loading events
@@ -244,27 +246,31 @@ impl Generation {
                     t("잠재 공간 업스케일", "Latent upscaling")
                 }
             }
-            phase @ (Sample | LowNoise | Refine) => self.sample_label(phase),
+            phase @ (Sample | LowNoise | Refine) => return self.sample_caption(phase),
             Decode if stage == "audio_decode" => t("오디오 디코딩", "Decoding audio"),
             Decode => t("디코딩", "Decoding"),
             Upscale => t("업스케일 중", "Upscaling"),
             Save => t("저장 중", "Saving"),
         };
-        if total > 0 && matches!(stage, "sampling" | "tiling") {
+        if total > 0 && stage == "tiling" {
             format!("{label}   {done} / {total}")
         } else {
             label.into()
         }
     }
 
-    fn sample_label(&self, phase: Phase) -> &'static str {
-        match phase {
+    fn sample_caption(&self, phase: Phase) -> String {
+        let label = match phase {
             LowNoise => t("저노이즈 샘플링", "Low-noise sampling"),
             Refine => t("고해상도 샘플링", "High-resolution sampling"),
             Sample if self.stages[self.index + 1].phase == LowNoise => {
                 t("고노이즈 샘플링", "High-noise sampling")
             }
             _ => t("샘플링", "Sampling"),
+        };
+        match self.sample_steps {
+            Some((done, total)) => format!("{label}   {done} / {total}"),
+            None => label.into(),
         }
     }
 }
@@ -320,6 +326,54 @@ fn wan_handoff_keeps_progress_and_restarts_first_step_timing() {
 }
 
 #[test]
+fn pika_ref_keeps_sampler_counts_across_model_events() {
+    let mut job = progress_fixture(imageworker::Family::MiniMaxH3);
+    job.model.id = "pika_h3_flex_ref2va".into();
+    let mut g = Generation::new(&job, false, None);
+    g.update("sampling", 0, 6, 1.);
+    for (stage, done, total) in [
+        ("preparing", 0, 0),
+        ("loading", 0, 732),
+        ("loading", 560, 732),
+        ("loading", 732, 732),
+    ] {
+        g.update(stage, done, total, 2.);
+        assert!(g.caption(stage, done, total, "").contains("0 / 6"));
+    }
+    for step in 1..=6 {
+        g.update("sampling", step, 6, 3. + step as f64);
+        let caption = g.caption("sampling", step, 6, "");
+        assert!(caption.ends_with(&format!("{step} / 6")));
+        for (stage, done, total) in [
+            ("loading", 0, 732),
+            ("loading", 560, 732),
+            ("preparing", 0, 0),
+        ] {
+            g.update(stage, done, total, 3. + step as f64);
+            assert_eq!(g.caption(stage, done, total, ""), caption);
+        }
+    }
+    g.update("vae_decode", 0, 0, 10.);
+    assert!(!g.caption("vae_decode", 0, 0, "").contains("/ 6"));
+}
+
+#[test]
+fn encoding_caption_stays_stable_across_short_loads() {
+    let job = progress_fixture(imageworker::Family::Sdxl);
+    let mut g = Generation::new(&job, false, None);
+    g.update("conditioning", 0, 0, 1.);
+    let preparing = g.caption("conditioning", 0, 0, "fixture");
+    for (done, total) in [(0, 0), (0, 1), (1, 1), (0, 1000), (1, 1000), (1000, 1000)] {
+        g.update("loading", done, total, 2.);
+        assert_eq!(g.caption("loading", done, total, "fixture"), preparing);
+    }
+    assert!(
+        g.caption("loading", 1, 100, "fixture")
+            .ends_with("1% · fixture")
+    );
+}
+
+#[test]
 fn first_step_shows_nested_loading_without_counting_tensors_as_steps() {
     let mut job = progress_fixture(imageworker::Family::Sdxl);
     job.settings.hires_fix = true;
@@ -327,8 +381,12 @@ fn first_step_shows_nested_loading_without_counting_tensors_as_steps() {
     for (start, steps) in [(1., 4), (5., 20)] {
         g.update("sampling", 0, steps, start);
         let first = g.caption("sampling", 0, steps, "");
-        assert!(!first.contains("0 /"));
+        assert!(first.contains(&format!("0 / {steps}")));
         let percent = g.percent(start);
+        for (done, total) in [(0, 0), (0, 1), (1, 1), (0, 1000), (1, 1000)] {
+            g.update("loading", done, total, start + 0.5);
+            assert_eq!(g.caption("loading", done, total, ""), first);
+        }
         g.update("loading", 25, 100, start + 1.);
         assert!(g.caption("loading", 25, 100, "").ends_with("25%"));
         assert_eq!(g.percent(start + 1.), percent);

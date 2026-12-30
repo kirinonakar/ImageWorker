@@ -204,33 +204,7 @@ To use another model folder, set `"args": ["--root", "D:/ComfyUI/models", "mcp"]
 
 ## Memory and Speed
 
-### RMBG 3.0 benchmark
-
-Use the [Alpha Matting low-resolution training set](https://static.alphamatting.com/datasets.html) with the matching ground-truth archive. After building, put CUDA and cuDNN on PATH. The benchmark uses Python, Pillow and NumPy for evaluation. ImageWorker performs inference in the native background worker.
-
-```powershell
-python tests/benchmark-rmbg.py D:/models input_training_lowres.zip gt_training_lowres.zip > rmbg.csv
-```
-
-Each model runs the first image once to measure startup, then processes all 27 images with the same worker. Times include input decoding and PNG saving. The CSV records mean absolute alpha error on a 0–1 scale across the whole image and across pixels with fractional ground-truth alpha. Foreground IoU uses a 0.5 threshold.
-
-### VAE acceleration
-
-On Windows, the AutoEncoderKL, Wan and LTX video VAE runners use cuDNN 9 from `iw-sr.dll` for eligible direct 3×3 and 3×3×3 convolutions. The graph uses FP16 operands with FP32 accumulation and output. The first run of a new shape may take longer to compile plans. Repeated runs reuse them on the same worker thread. The extra layout conversions need GPU memory. Small maps, low available VRAM, missing cuDNN and unsupported plans fall back to GGML. Set `IW_VAE_CUDNN=0` before starting a worker to use GGML throughout. Set `IW_VAE_TRACE=1` to log the first successful execution of each plan.
-
-To compare backends after building, put CUDA 13 and cuDNN 9 on PATH and run the following from the project root with Python, NumPy, Pillow and the corresponding models under the configured model folder.
-
-```powershell
-python tests/benchmark-vae.py flux 1024 1024 1 7
-python tests/benchmark-vae.py sdxl 1024 1024 1 7
-python tests/benchmark-vae.py wan2 640 368 9 7
-python tests/benchmark-vae.py ltxav 512 320 9 7
-```
-
-Each process times deterministic encoding and decoding of the same reference latent. The first timing includes setup and is excluded from the median. The round-trip comparison decodes each backend's own latent. The input is the repository screenshot with a horizontal shift per video frame. SDXL uses the engine's 1/32 convolution scale in both runs. Set `IW_BIN` to select a directory other than `target/release` or `IW_BASELINE_BIN` to compare with a previous DLL.
-
 - Within a session, contexts and prompt caches are reused when the model, LoRAs, memory limit, and attention settings match. The inference process exits after 10 minutes without requests. **Release Memory** in the GUI takes effect after the current job finishes; **Stop** sends cancellation independently of progress events. If an upscale does not stop within 300 ms, the worker is terminated and the next task starts a fresh worker.
-- **Enhance** and **Kandinsky ImageSR** share the active generation context when the VRAM setting is unchanged. This keeps generation weights available across prompt rewrites and both standalone and automatic upscaling. Idle components can still be evicted under memory pressure.
 - VRAM values are in GiB. For videos, the default `0` caps managed memory at the available CUDA VRAM minus one eighth (at most 2 GiB is reserved). This leaves room for the display and CUDA workspace so the engine can stream layers from RAM rather than rely on slow Windows GPU paging. Image defaults are unchanged. A negative value reserves the specified amount, and a positive value sets your own cap. Usage may differ from Task Manager due to drivers and temporary buffers. If the workspace itself is insufficient, lower the resolution or frame count and enable VAE tiling.
 - Wan 2.2 with two GGUF experts can reuse the loaded weights when changing LoRA strengths or switching between Turbo and base presets with the same component paths, VRAM limit and attention settings. LoRAs and sampling options are bound again for each request. Switching input modes with different weights still loads a new pair.
 - After a model or workflow stays selected for 0.8 seconds, the GUI asks Windows to read its checkpoint, encoders, diffusion weights, VAE and selected LoRAs into reclaimable RAM. It leaves a 6 GiB margin in the initial memory budget and creates no disk cache. Changing models, starting a job or clearing memory cancels the selection hints. On a new Wan 2.2 context, the worker immediately requests file pages in generation order, including high-noise LoRAs before the low-noise model. This also works with queued jobs, CLI and MCP. Set `$env:IW_READ_AHEAD='0'` before launch to disable these hints.
