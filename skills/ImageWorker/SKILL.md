@@ -1,9 +1,9 @@
 ---
-name: ImageWorker CLI
+name: ImageWorker
 description: Use iw.exe to generate or edit local images and video, inpaint, remove backgrounds, upscale, and interpolate frames.
 ---
 
-# ImageWorker CLI
+# ImageWorker
 
 Run PowerShell in the folder containing `iw.exe`. Use `.\iw.exe generate --help` to check flags. Quote paths containing spaces. Use local files. Read JSON from stdout and progress from stderr. Check `$LASTEXITCODE` and report the actual returned `path`.
 
