@@ -96,6 +96,21 @@ fn relative(root: &Path, p: &Path) -> String {
 }
 
 impl Config {
+    /// Only the upscaler group changes. None restores the scanned defaults.
+    pub fn change_upscale_list(&mut self, remove: Option<&str>) {
+        let Some(id) = remove else {
+            self.model_files.remove(Catalog::UPSCALE_FILES);
+            return;
+        };
+        let files = self
+            .model_files
+            .entry(Catalog::UPSCALE_FILES.into())
+            .or_default();
+        files.remove(&format!("model/{id}"));
+        files.remove(&format!("ae/{id}"));
+        files.insert(format!("hidden/{id}"), "1".into());
+    }
+
     pub fn missing_count(&self, cat: &Catalog, id: &str) -> usize {
         let missing = cat.combinations.get(id).map_or_else(
             || {
@@ -164,6 +179,11 @@ impl Config {
                 if name.is_empty() {
                     map.remove(key);
                 } else {
+                    if id == Catalog::UPSCALE_FILES
+                        && let Some(slot) = key.strip_prefix("model/")
+                    {
+                        map.remove(&format!("hidden/{slot}"));
+                    }
                     map.insert(key.clone(), name.clone());
                 }
             }
@@ -196,14 +216,19 @@ impl Config {
                     cat.combinations.get(id)
                 };
                 let row = rows.and_then(|rows| rows.iter().find(|r| r.key == *key));
-                if id == Catalog::UPSCALE_FILES && key.starts_with("model/")
-                    && row.is_some_and(|r| r.missing) && next.root.join(name).is_file()
+                if id == Catalog::UPSCALE_FILES
+                    && key.starts_with("model/")
+                    && row.is_some_and(|r| r.missing)
+                    && next.root.join(name).is_file()
                 {
-                    anyhow::bail!("{}", tr!(
-                        "지원하지 않거나 읽을 수 없는 업스케일 모델입니다: {}",
-                        "Unsupported or unreadable upscale model: {}",
-                        name
-                    ));
+                    anyhow::bail!(
+                        "{}",
+                        tr!(
+                            "지원하지 않거나 읽을 수 없는 업스케일 모델입니다: {}",
+                            "Unsupported or unreadable upscale model: {}",
+                            name
+                        )
+                    );
                 }
                 ensure!(
                     row.is_some_and(|r| !r.missing),
@@ -252,6 +277,9 @@ impl Catalog {
             .collect();
         let sr = std::cell::OnceCell::new();
         for id in ids {
+            if overrides.is_some_and(|map| map.contains_key(&format!("hidden/{id}"))) {
+                continue;
+            }
             let key = format!("model/{id}");
             let custom = overrides.and_then(|m| m.get(&key));
             let default = models.remove(&id);
@@ -367,6 +395,51 @@ mod tests {
             ..Default::default()
         })
     }
+    #[test]
+    fn remove_readd_and_reset_upscalers() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let id = "upscale_models/kandinsky-imagesr.safetensors";
+        let custom = "custom/manual.pth";
+        let mut cfg = fixture(
+            root,
+            &[id, custom, "vae/ae.safetensors", "vae/other.safetensors"],
+        )?;
+        cfg.model_files.insert(
+            "other".into(),
+            BTreeMap::from([("vae_path".into(), "vae/other.safetensors".into())]),
+        );
+        let edits = BTreeMap::from([(
+            Catalog::UPSCALE_FILES.into(),
+            BTreeMap::from([
+                (format!("model/{custom}"), custom.into()),
+                (format!("ae/{id}"), "vae/other.safetensors".into()),
+            ]),
+        )]);
+        let (mut cfg, cat) = cfg.edit_files(&cfg.catalog()?, &edits)?;
+        assert_eq!(cat.upscalers.len(), 2);
+        cfg.change_upscale_list(Some(id));
+        cfg.change_upscale_list(Some(custom));
+        cfg.save_to(root)?;
+        let cfg = Config::read_from(root)?;
+        let cat = cfg.catalog()?;
+        assert!(cat.upscale_files.is_empty() && cat.upscalers.is_empty());
+        assert!(root.join(id).is_file() && root.join(custom).is_file());
+        let add = BTreeMap::from([(
+            Catalog::UPSCALE_FILES.into(),
+            BTreeMap::from([(format!("model/{custom}"), custom.into())]),
+        )]);
+        let (mut cfg, cat) = cfg.edit_files(&cat, &add)?;
+        assert_eq!(cat.upscalers.len(), 1);
+        assert!(cat.upscalers.contains_key(custom));
+        cfg.change_upscale_list(None);
+        let cat = cfg.catalog()?;
+        assert_eq!(cat.upscalers.len(), 1);
+        assert_eq!(cat.upscalers[id].vae, Some(root.join("vae/ae.safetensors")));
+        assert!(cfg.model_files.contains_key("other"));
+        Ok(())
+    }
+
     #[test]
     fn add_first_upscaler_outside_scanned_folders() -> Result<()> {
         let dir = tempfile::tempdir()?;

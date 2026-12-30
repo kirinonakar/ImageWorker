@@ -9,12 +9,19 @@ pub(super) struct Editor {
     search: Field,
     selected: String,
     edits: BTreeMap<String, BTreeMap<String, String>>,
+    upscale_preview: Option<(Config, Catalog)>,
     picking: bool,
     package: Option<Package>,
     weights: [Vec<Weight>; Package::ALL.len()],
 }
 
 impl Editor {
+    fn upscale_catalog<'a>(&'a self, original: &'a Catalog) -> &'a Catalog {
+        self.upscale_preview
+            .as_ref()
+            .map_or(original, |(_, cat)| cat)
+    }
+
     fn file_group(&self) -> &str {
         if self.package == Some(Package::Upscalers) {
             Catalog::UPSCALE_FILES
@@ -90,6 +97,7 @@ impl Studio {
             package: id.is_none().then_some(Package::Vsr),
             weights: Package::ALL.map(|p| p.files(&self.cfg.root)),
             edits: BTreeMap::new(),
+            upscale_preview: None,
             picking: false,
         });
     }
@@ -142,7 +150,8 @@ impl Studio {
                 }
                 let key = if key == ADD_UPSCALER {
                     let key = format!("model/{value}");
-                    if s.cat
+                    if editor
+                        .upscale_catalog(&s.cat)
                         .upscale_files
                         .iter()
                         .any(|r| r.key == key || r.value == value)
@@ -166,6 +175,34 @@ impl Studio {
         .detach();
     }
 
+    fn change_upscale_list(&mut self, remove: Option<&str>, cx: &mut Context<Self>) {
+        let editor = self.model_editor.as_mut().unwrap();
+        let mut cfg = editor
+            .upscale_preview
+            .as_ref()
+            .map_or(&self.cfg, |(cfg, _)| cfg)
+            .clone();
+        cfg.change_upscale_list(remove);
+        let cat = match cfg.catalog() {
+            Ok(cat) => cat,
+            Err(err) => {
+                self.fail(err);
+                return;
+            }
+        };
+        if let Some(slot) = remove {
+            if let Some(changes) = editor.edits.get_mut(Catalog::UPSCALE_FILES) {
+                changes.remove(&format!("model/{slot}"));
+                changes.remove(&format!("ae/{slot}"));
+            }
+        } else {
+            editor.edits.remove(Catalog::UPSCALE_FILES);
+            editor.form_scroll = ListScroll::default();
+        }
+        editor.upscale_preview = Some((cfg, cat));
+        cx.notify();
+    }
+
     fn save_model_files(&mut self, cx: &mut Context<Self>) -> Result<()> {
         let editor = self.model_editor.as_ref().unwrap();
         if editor.picking {
@@ -174,7 +211,25 @@ impl Studio {
         let selected = editor.selected.clone();
         let package_open = editor.package.is_some();
         let edits = &editor.edits;
-        let (cfg, cat) = self.cfg.edit_files(&self.cat, edits)?;
+        let mut base = self.cfg.clone();
+        if let Some((preview, _)) = &editor.upscale_preview {
+            base.model_files.remove(Catalog::UPSCALE_FILES);
+            if let Some(files) = preview.model_files.get(Catalog::UPSCALE_FILES) {
+                base.model_files
+                    .insert(Catalog::UPSCALE_FILES.into(), files.clone());
+            }
+        }
+        let (mut cfg, cat) = base.edit_files(&self.cat, edits)?;
+        let changed =
+            editor.upscale_preview.is_some() || edits.contains_key(Catalog::UPSCALE_FILES);
+        if changed {
+            if !cat.upscalers.contains_key(&cfg.upscale) {
+                cfg.upscale.clear();
+            }
+            if !cat.upscalers.contains_key(&cfg.video_upscale) {
+                cfg.video_upscale.clear();
+            }
+        }
         self.pending_save.save(&cfg)?;
         let current = self.cat.models.get(self.current).map(|m| &m.id);
         let index = cat.models.iter().position(|m| Some(&m.id) == current);
@@ -182,6 +237,9 @@ impl Studio {
             && let Some(changes) = edits.get(id)
         {
             cat.update_loras(&self.cat, id, &mut self.settings, changes);
+        }
+        if changed && !cat.upscalers.contains_key(&self.settings.upscale) {
+            self.settings.upscale.clear();
         }
         self.cat = cat;
         self.cfg = cfg;
@@ -192,7 +250,9 @@ impl Studio {
             self.prefetch_selected();
         }
         if package_open || self.cat.combinations.contains_key(&selected) {
-            self.model_editor.as_mut().unwrap().edits.clear();
+            let editor = self.model_editor.as_mut().unwrap();
+            editor.edits.clear();
+            editor.upscale_preview = None;
         } else {
             self.model_editor = None;
             self.open_model_editor(cx);
@@ -217,7 +277,9 @@ impl Studio {
                     .child(
                         row()
                             .when(
-                                !self.cat.combinations.is_empty() || !editor.edits.is_empty(),
+                                !self.cat.combinations.is_empty()
+                                    || !editor.edits.is_empty()
+                                    || editor.upscale_preview.is_some(),
                                 |r| {
                                     r.child(button("combo-save", t("저장", "Save"), true).on_click(
                                         cx.listener(|s, _, _, cx| {
@@ -243,6 +305,7 @@ impl Studio {
     fn combinations_panel(&self, editor: &Editor, cx: &mut Context<Self>) -> Div {
         let query = editor.search.read(cx).text().to_lowercase();
         let terms: Vec<_> = query.split_whitespace().collect();
+        let upscale_cat = editor.upscale_catalog(&self.cat);
         let models: HashMap<_, _> = self.cat.models.iter().map(|m| (m.id.as_str(), m)).collect();
         let mut found = false;
         let mut list = column().id("combos").flex_1().min_h_0().overflow_y_scroll();
@@ -253,10 +316,10 @@ impl Studio {
                 Some(Package::Upscalers) => {
                     let aliases = "업스케일 업스케일러 upscale upscalers";
                     sidebar::matches_search([id, aliases], &terms)
-                        || self.cat.upscale_files.iter().any(|r| {
+                        || upscale_cat.upscale_files.iter().any(|r| {
                             sidebar::matches_search([id, aliases, &r.value, &r.expected], &terms)
                         })
-                        || self.cat.upscalers.iter().any(|(name, model)| {
+                        || upscale_cat.upscalers.iter().any(|(name, model)| {
                             sidebar::matches_search([id, aliases, name, &model.arch], &terms)
                         })
                 }
@@ -288,8 +351,12 @@ impl Studio {
             let name = id.to_owned();
             let missing = match package {
                 Some(Package::Upscalers) => {
-                    self.cat.upscale_files.iter().filter(|r| r.missing).count()
-                        + usize::from(self.cat.upscale_files.is_empty())
+                    upscale_cat
+                        .upscale_files
+                        .iter()
+                        .filter(|r| r.missing)
+                        .count()
+                        + usize::from(upscale_cat.upscale_files.is_empty())
                 }
                 Some(p) => self.video_installs[p as usize]
                     .missing(&self.cfg.root, &editor.weights[p as usize]),
@@ -382,12 +449,28 @@ impl Studio {
                     button(ADD_UPSCALER, t("파일 추가…", "Add file…"), true).on_click(
                         cx.listener(|s, _, _, cx| s.pick_component(ADD_UPSCALER.into(), cx)),
                     ),
-                ));
+                ).child(
+                    button("reset-upscalers", t("초기화", "Reset"), false)
+                        .on_click(cx.listener(|s, _, _, cx| s.change_upscale_list(None, cx))),
+                ))
+                .child(label(t(
+                    "제거해도 파일은 유지됩니다. 초기화하면 자동 검색 목록과 기본 파일로 돌아갑니다.",
+                    "Removing a model keeps its file. Reset restores detected models and default files.",
+                )));
+            if editor.upscale_preview.is_some() {
+                form = form.child(
+                    label(t(
+                        "목록 변경됨 · 저장하면 적용됩니다",
+                        "List changed · Save to apply",
+                    ))
+                    .text_color(rgb(ACCENT)),
+                );
+            }
             if let Some(edits) = editor.edits.get(id) {
                 for (key, value) in edits {
                     if key.starts_with("model/")
                         && !value.is_empty()
-                        && !self.cat.upscale_files.iter().any(|r| &r.key == key)
+                        && !upscale_cat.upscale_files.iter().any(|r| &r.key == key)
                     {
                         extra.push(ModelFile {
                             key: key.clone(),
@@ -399,7 +482,7 @@ impl Studio {
                     }
                 }
             }
-            if self.cat.upscale_files.is_empty() && extra.is_empty() {
+            if upscale_cat.upscale_files.is_empty() && extra.is_empty() {
                 form = form.child(label(t(
                     "모델 폴더에서 파일을 선택한 후 저장하세요.",
                     "Choose a file in the model folder and save.",
@@ -409,7 +492,7 @@ impl Studio {
             extra = self.cfg.extra_loras(&self.cat, id);
         }
         let rows = if upscale {
-            display_order(&extra, &self.cat.upscale_files)
+            display_order(&extra, &upscale_cat.upscale_files)
         } else {
             display_order(&self.cat.combinations[id], &extra)
         };
@@ -419,7 +502,7 @@ impl Studio {
             let missing = r.missing && edited.is_none();
             let mut name = title(&r.key).to_owned();
             if let Some(slot) = r.key.strip_prefix("model/") {
-                if let Some(model) = self.cat.upscalers.get(slot) {
+                if let Some(model) = upscale_cat.upscalers.get(slot) {
                     let usage = if model.video() {
                         t("이미지 · 동영상", "Image · Video")
                     } else {
@@ -500,7 +583,19 @@ impl Studio {
                     .child(
                         row()
                             .child(pick)
-                            .when(!r.key.starts_with("preset/"), |d| d.child(automatic)),
+                            .when(!r.key.starts_with("preset/"), |d| d.child(automatic))
+                            .when_some(
+                                r.key.strip_prefix("model/").filter(|_| !added),
+                                |d, slot| {
+                                    let slot = slot.to_owned();
+                                    d.child(
+                                        button(("remove-upscaler", i), t("제거", "Remove"), false)
+                                            .on_click(cx.listener(move |s, _, _, cx| {
+                                                s.change_upscale_list(Some(&slot), cx)
+                                            })),
+                                    )
+                                },
+                            ),
                     ),
             );
         }
