@@ -15,6 +15,22 @@ pub fn is_prompt_file(path: &Path) -> bool {
     })
 }
 
+// Only unwrap a single text block spanning the entire file.
+fn unwrap_text_block(text: &str) -> Option<&str> {
+    let (opening, rest) = text.trim().split_once('\n')?;
+    if !opening.trim_end().eq_ignore_ascii_case("```text") {
+        return None;
+    }
+    if rest.trim() == "```" {
+        return Some("");
+    }
+    let (body, closing) = rest.rsplit_once('\n')?;
+    if closing.trim() != "```" || body.lines().any(|line| line.trim() == "```") {
+        return None;
+    }
+    Some(body)
+}
+
 pub fn read_prompt(path: &Path) -> Result<String> {
     use std::io::Read;
     const LIMIT: u64 = 1024 * 1024;
@@ -35,6 +51,7 @@ pub fn read_prompt(path: &Path) -> Result<String> {
         t("프롬프트 파일은 1 MB까지 지원합니다", "Prompt files must be 1 MB or smaller")
     );
     let text = text.trim_start_matches('\u{feff}').replace("\r\n", "\n");
+    let text = unwrap_text_block(&text).map(str::to_owned).unwrap_or(text);
     ensure!(
         !text.trim().is_empty(),
         "{}",

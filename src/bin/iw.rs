@@ -1451,7 +1451,7 @@ mod queue_tests {
         assert!(details["settings"].is_object() && details["defaults"].is_object());
         let generate = || call("generate", json!({"model":"wan_t2v","prompt":"waves"}));
         let file = temp.path().join("prompt.MD");
-        std::fs::write(&file, "\u{feff}# 파도\r\nwaves")?;
+        std::fs::write(&file, "\u{feff}```text\r\n# 파도\r\nwaves\r\n```\r\n")?;
         assert!(call("generate", json!({"model":"wan_t2v","prompt":"other","prompt_file":file})).is_err());
         let first = call("generate", json!({"model":"wan_t2v","prompt_file":file}))?;
         std::fs::remove_file(&file)?;

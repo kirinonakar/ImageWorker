@@ -26,6 +26,8 @@ fn prompt_buttons_and_saved_lists() -> Result<()> {
     for (name, raw, expected) in [
         ("prompt.MD", "\u{feff}# 하늘\r\n**sky**", "# 하늘\n**sky**"),
         ("empty.txt", "  ", "# 하늘\n**sky**"),
+        ("wrapped.txt", "```text\n  하늘\nblue sky  \n```", "  하늘\nblue sky  "),
+        ("empty.md", "```text\n```", "  하늘\nblue sky  "),
         ("prompt.txt", text, text),
     ] {
         let path = dir.path().join(name);
