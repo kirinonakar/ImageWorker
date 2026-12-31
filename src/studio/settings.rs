@@ -100,6 +100,17 @@ impl Studio {
 
     pub(super) fn activate_model(&mut self, i: usize) {
         self.current = i;
+        if self.mixed_references() && !self.preview_group.is_empty() {
+            let primary = self.source_video.as_ref().or(self.input.as_ref());
+            self.refs = std::mem::take(&mut self.preview_group).into_iter()
+                .filter(|p| Some(p) != primary).collect();
+        }
+        if !self.mixed_references() {
+            self.refs.retain(|p| !film::is_audio(p) && !film::is_video(p));
+            if self.source_video.is_some() || self.input.as_deref().is_some_and(film::is_audio) {
+                self.refs.clear();
+            }
+        }
         if self.cat.models[i].accepts_end_frame() {
             // A REF2VA selection may have more images than there are endpoints.
             self.refs.truncate(1);
@@ -210,7 +221,10 @@ impl Studio {
     pub(super) fn is_video(&self) -> bool {
         self.cat.models.get(self.current).is_some_and(Model::video)
     }
-    /// 현재 모델이 레퍼런스 이미지를 받는지.
+    /// 이미지와 동영상, 오디오를 함께 참조할 수 있는지.
+    pub(super) fn mixed_references(&self) -> bool {
+        self.cat.models.get(self.current).is_some_and(|m| m.capabilities().accepts_reference_audio)
+    }
     pub(super) fn reference(&self) -> bool {
         self.cat
             .models
@@ -219,11 +233,12 @@ impl Studio {
     }
     /// 여러 레퍼런스가 선택되어 원본 화면에 모두 표시 중인지.
     pub(super) fn showing_references(&self) -> bool {
-        self.source && !self.painting && self.reference() && !self.refs.is_empty()
+        self.source && !self.painting && (!self.preview_group.is_empty() || (self.reference() && !self.refs.is_empty()))
     }
     /// 히스토리에서 선택된 입력인지. 레퍼런스 모델은 추가 레퍼런스도 포함한다.
     pub(super) fn selected_input(&self, path: &std::path::Path) -> bool {
         self.input.as_deref() == Some(path)
+            || (self.mixed_references() && self.source_video.as_deref() == Some(path))
             || (self.reference() && self.refs.iter().any(|p| p == path))
     }
     /// 숫자 필드 값을 읽는다.

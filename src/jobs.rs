@@ -192,13 +192,16 @@ impl Job {
         s.validate(m)?;
         let caps = m.capabilities();
         let has_input = pending_frame || self.input.is_some();
-        if self.input.as_deref().is_some_and(crate::film::is_video) {
+        let mixed = caps.accepts_reference_audio;
+        ensure!(mixed || !self.input.iter().chain(&self.refs).any(|p| crate::film::is_audio(p)),
+            "{}", tr!("오디오 참조는 REF2VA에서만 지원합니다", "Audio references require REF2VA"));
+        if !mixed && self.input.as_deref().is_some_and(crate::film::is_video) {
             ensure!(m.video() && self.refs.is_empty(), "{}", tr!(
                 "동영상 입력은 동영상 모델에서 단독으로 사용하세요",
                 "Use a video input alone with a video model"
             ));
         }
-        ensure!(!self.refs.iter().any(|p| crate::film::is_video(p)), "{}", tr!(
+        ensure!(mixed || !self.refs.iter().any(|p| crate::film::is_video(p)), "{}", tr!(
             "동영상은 기본 입력으로 지정하세요", "Specify the video as the primary input"
         ));
         ensure!(
@@ -220,8 +223,8 @@ impl Job {
         ensure!(
             caps.allows_references(self.refs.len()),
             "{}",
-            tr!("추가 입력 이미지는 최대 {}장입니다", "At most {} additional images allowed",
-                caps.max_references.unwrap_or_default())
+            tr!("입력 파일은 총 {}개까지 가능합니다", "At most {} input files allowed",
+                caps.max_references.unwrap_or_default() + 1)
         );
         let edit = self.mask.is_some() || self.region.is_some();
         ensure!(

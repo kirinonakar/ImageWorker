@@ -64,6 +64,7 @@ use worker::{Command, Event, spawn_monitor, spawn_worker};
 
 #[derive(Clone, Copy, PartialEq)]
 enum HistoryKind {
+    Audio,
     Image,
     Video,
     VideoResult,
@@ -121,6 +122,8 @@ pub(super) struct Studio {
     poster: Option<Arc<RenderImage>>,
     /// 동영상 재생 상태. 결과가 바뀌면 버린다.
     player: Option<Player>,
+    gallery: HashMap<PathBuf, playback::GalleryItem>,
+    preview_group: Vec<PathBuf>,
     /// 재생 세션 번호.
     player_seq: u64,
     /// 타이머 번호. 일시정지/재개가 겹쳐 타이머가 둘로 늘지 않게 한다.
@@ -394,6 +397,8 @@ impl Studio {
             video_frames: None,
             poster: None,
             player: None,
+            gallery: HashMap::new(),
+            preview_group: Vec::new(),
             player_seq: 0,
             tick_seq: 0,
             loop_play: false,

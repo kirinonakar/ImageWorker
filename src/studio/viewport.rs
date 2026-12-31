@@ -2,7 +2,7 @@ use super::*;
 
 const ZOOM_BUTTON: f32 = 30.;
 const ZOOM_BUTTON_GAP: f32 = 4.;
-const ZOOM_TRACK: f32 = 150.;
+const ZOOM_TRACK: f32 = 130.;
 const ZOOM_RESET: f32 = 58.;
 const ZOOM_GAP: f32 = 6.;
 pub(super) const ZOOM_WIDTH: f32 =

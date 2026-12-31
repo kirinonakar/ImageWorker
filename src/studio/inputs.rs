@@ -17,6 +17,9 @@ impl Studio {
     }
 
     pub(super) fn input_status(&self, path: &std::path::Path) -> String {
+        if film::is_audio(path) {
+            return path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        }
         if !media::is_avif(path) {
             return size_status("", path);
         }
@@ -37,6 +40,8 @@ impl Studio {
         self.history.splice(0..0, paths.iter().map(|path| {
             let kind = if video_result {
                 HistoryKind::VideoResult
+            } else if film::is_audio(path) {
+                HistoryKind::Audio
             } else if film::is_video(path) {
                 HistoryKind::Video
             } else {
@@ -49,10 +54,11 @@ impl Studio {
         self.history.retain(|(p, _)| {
             recent += 1;
             recent <= paths.len().max(12) || self.merge_inputs.contains(p)
-                || self.input.as_ref() == Some(p) || self.refs.contains(p)
+                || self.source_video.as_ref() == Some(p) || self.input.as_ref() == Some(p) || self.refs.contains(p)
         });
         self.cut_marks.retain(|p, _| self.history.iter().any(|(h, _)| h == p));
         // 목록에서 밀려난 동영상 썸네일은 버린다.
+        self.gallery.retain(|p, _| self.history.iter().any(|(h, _)| h == p));
         self.thumbs
             .retain(|p, _| self.history.iter().any(|(h, _)| h == p));
     }
@@ -80,7 +86,9 @@ impl Studio {
             return;
         }
         if source {
-            if let Some(path) = &self.source_video {
+            if self.showing_references() && self.preview_group.is_empty() {
+                self.show_reference_status();
+            } else if let Some(path) = &self.source_video {
                 self.status = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
             } else if self.showing_references() {
                 self.show_reference_status();
@@ -98,6 +106,7 @@ impl Studio {
         self.source_frame = None;
         self.avif_size = None;
         self.refs.clear();
+        self.preview_group.clear();
         self.source_paint = None;
         self.paint_snapshot = None;
         self.painting = false;
@@ -130,7 +139,7 @@ impl Studio {
         self.start = None;
         self.brush = None;
         self.reset_view();
-        if let Some(p) = self.input.clone() {
+        if let Some(p) = self.input.clone().filter(|p| !film::is_audio(p)) {
             if media::is_avif(&p) {
                 let send = self.events.clone();
                 let seq = self.source_seq;
@@ -173,7 +182,7 @@ impl Studio {
         for path in paths {
             if is_prompt_file(path) {
                 prompt.get_or_insert(path);
-            } else if film::is_video(path) || Self::validate_image(path).is_ok() {
+            } else if film::is_audio(path) || film::is_video(path) || Self::validate_image(path).is_ok() {
                 media.push(path.clone());
             }
         }
@@ -190,37 +199,62 @@ impl Studio {
     }
 
     pub(super) fn open_media(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) -> Result<()> {
+        let mixed = self.mixed_references();
+        // Opening another clip individually should produce the same gallery as
+        // selecting all of the clips together, in the original selection order.
+        let mut combined = Vec::new();
+        if let [next] = paths && film::is_video(next) && self.source
+            && let Some(current) = &self.source_video
+        {
+            if mixed {
+                combined.push(current.clone());
+                combined.extend_from_slice(&self.refs);
+            } else if !self.preview_group.is_empty() {
+                combined.clone_from(&self.preview_group);
+            } else {
+                combined.push(current.clone());
+            }
+            if !combined.contains(next) {
+                combined.push(next.clone());
+            }
+        }
+        let paths = if combined.is_empty() { paths } else { &combined };
         let Some((first, rest)) = paths.split_first() else {
             return Ok(());
         };
         let videos: Vec<_> = paths.iter().filter(|p| film::is_video(p)).cloned().collect();
-        if videos.is_empty() && !rest.is_empty() && self.reference()
+        if mixed {
+            ensure!(self.cat.models[self.current].capabilities().allows_references(rest.len()),
+                "{}", t("참조 파일은 총 12개까지 가능합니다", "Select up to 12 reference files"));
+        }
+        if videos.is_empty() && !paths.iter().any(|p| film::is_audio(p)) && !rest.is_empty() && self.reference()
             && self.cat.models[self.current].capabilities().allows_references(rest.len())
         {
             self.set_references(paths.to_vec(), cx)?;
             self.merge_inputs.clear();
         } else {
-            if rest.is_empty() && !videos.is_empty()
-                && self.source_video.as_ref().is_some_and(|p| self.merge_inputs.contains(p))
-            {
-                let mut inputs = std::mem::take(&mut self.merge_inputs);
-                if !inputs.contains(first) {
-                    inputs.push(first.clone());
-                }
-                self.remember_files(&inputs, false);
-                self.merge_inputs = inputs;
-            } else {
-                self.merge_inputs = videos;
-                self.remember_files(paths, false);
-            }
+            self.merge_inputs = videos;
+            self.remember_files(paths, false);
             let posters: Vec<_> = rest.iter()
                 .filter(|p| film::is_video(p) && !self.thumbs.contains_key(*p))
                 .cloned().collect();
             if self.merge_inputs.contains(first) {
-                self.select_source_video(first.clone(), cx);
+                if combined.is_empty() || self.source_video.as_ref() != Some(first) {
+                    self.select_source_video(first.clone(), cx);
+                }
             } else {
-                Self::validate_image(first)?;
+                if !film::is_audio(first) {
+                    Self::validate_image(first)?;
+                }
                 self.input(Some(first.clone()), cx);
+            }
+            if !rest.is_empty() {
+                if mixed {
+                    self.refs = rest.to_vec();
+                } else {
+                    self.preview_group = paths.to_vec();
+                }
+                self.show_reference_status();
             }
             if !posters.is_empty() {
                 let send = self.events.clone();
@@ -244,19 +278,40 @@ impl Studio {
         let item = self.history.remove(a);
         self.history.insert(b, item);
         self.sort_merge_inputs();
+        if !self.preview_group.is_empty() {
+            self.preview_group.sort_by_key(|p| self.history.iter().position(|(item, _)| item == p));
+        }
         if !self.refs.is_empty() && self.selected_input(from) {
             let mut paths: Vec<_> = self.history.iter()
                 .filter(|(p, _)| self.selected_input(p)).map(|(p, _)| p.clone()).collect();
             if paths.len() == self.refs.len() + 1 {
                 let first = paths.remove(0);
-                if self.input.as_ref() != Some(&first) {
-                    self.input(Some(first), cx);
+                if self.source_video.as_ref().or(self.input.as_ref()) != Some(&first) {
+                    self.select_primary(first, cx);
                 }
                 self.refs = paths;
                 if self.source { self.show_reference_status(); }
             }
         }
         cx.notify();
+    }
+
+    pub(super) fn select_merge_input(&mut self, path: &PathBuf, cx: &mut Context<Self>) {
+        self.toggle_merge_input(path);
+        let Some(first) = self.merge_inputs.first().cloned() else {
+            self.preview_group.clear();
+            return;
+        };
+        if self.merge_inputs.len() == 1 {
+            self.select_source_video(first, cx);
+            return;
+        }
+        if !self.source || self.source_video.as_ref().is_none_or(|p| !self.merge_inputs.contains(p)) {
+            self.select_source_video(first, cx);
+        }
+        self.preview_group.clone_from(&self.merge_inputs);
+        self.stop_unselected_player();
+        self.show_reference_status();
     }
 
     pub(super) fn toggle_merge_input(&mut self, path: &PathBuf) {
@@ -294,6 +349,14 @@ impl Studio {
         self.switch_view(true);
     }
 
+    fn select_primary(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if film::is_video(&path) {
+            self.select_source_video(path, cx);
+        } else {
+            self.input(Some(path), cx);
+        }
+    }
+
     pub(super) fn set_image(
         &mut self,
         path: PathBuf,
@@ -306,7 +369,9 @@ impl Studio {
             self.select_source_video(path, cx);
             return Ok(());
         }
-        Self::validate_image(&path)?;
+        if mask || !film::is_audio(&path) {
+            Self::validate_image(&path)?;
+        }
         if mask {
             self.status = size_status(t("마스크  ·  ", "Mask  ·  "), &path);
             self.mask = Some(path);
@@ -348,20 +413,22 @@ impl Studio {
     }
     /// 여러 레퍼런스 선택 상태를 상태 표시줄에 반영한다.
     fn show_reference_status(&mut self) {
+        if !self.preview_group.is_empty() {
+            self.status = tr!("파일 {}개", "{} files", self.preview_group.len());
+            return;
+        }
         if self.accepts_end_frame() {
             self.status = self.preview_note();
             return;
         }
-        let names = self
-            .input
-            .iter()
+        let names = self.source_video.iter().chain(&self.input)
             .chain(self.refs.iter())
             .filter_map(|p| p.file_name())
             .map(|n| n.to_string_lossy())
             .collect::<Vec<_>>()
             .join(", ");
         self.status = tr!(
-            "레퍼런스 {}장  ·  {}",
+            "참조 파일 {}개  ·  {}",
             "{} references  ·  {}",
             self.refs.len() + 1,
             names
@@ -369,21 +436,29 @@ impl Studio {
     }
     /// 레퍼런스 이미지 한 장을 선택에 추가하거나 선택에서 해제한다.
     pub(super) fn toggle_reference(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.change_reference(path, cx);
+        if self.mixed_references() {
+            self.merge_inputs = self.source_video.iter().chain(&self.refs)
+                .filter(|p| film::is_video(p)).cloned().collect();
+        }
+    }
+
+    fn change_reference(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if self.selected_input(&path) {
             if self.refs.is_empty() {
                 self.input(None, cx);
                 return;
             }
-            if self.input.as_ref() == Some(&path) {
+            if self.source_video.as_ref().or(self.input.as_ref()) == Some(&path) {
                 let mut remaining = std::mem::take(&mut self.refs);
                 let first = remaining.remove(0);
-                self.input(Some(first), cx);
+                self.select_primary(first, cx);
                 self.refs = remaining;
             } else {
                 self.refs.retain(|p| p != &path);
             }
-        } else if self.input.is_none() {
-            self.input(Some(path), cx);
+        } else if self.input.is_none() && self.source_video.is_none() {
+            self.select_primary(path, cx);
             return;
         } else {
             if self.accepts_end_frame() {
@@ -391,11 +466,12 @@ impl Studio {
             } else if let Some(model) = self.cat.models.get(self.current)
                 && !model.capabilities().allows_references(self.refs.len() + 1)
             {
-                self.status = t("추가 입력 이미지 수 한도에 도달했습니다", "Reference image limit reached").into();
+                self.status = t("참조 파일 수 한도에 도달했습니다", "Reference file limit reached").into();
                 return;
             }
             self.refs.push(path);
         }
+        self.stop_unselected_player();
         self.switch_view(true);
         self.brush_end();
         self.painting = false;
@@ -405,7 +481,9 @@ impl Studio {
         self.start = None;
         self.reset_view();
         if self.refs.is_empty() {
-            if let Some(p) = &self.input {
+            if let Some(p) = &self.source_video {
+                self.status = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            } else if let Some(p) = &self.input {
                 self.status = self.input_status(p);
             }
         } else {

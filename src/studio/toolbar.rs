@@ -112,10 +112,11 @@ impl Studio {
         let has_src = self.input.is_some() || self.source_video.is_some();
         // 동영상 재생 화면도 닫기 버튼으로 닫을 수 있게 한다.
         let video_open = self.active_video().is_some();
-        let zoomable = !video_open
+        let single = !self.showing_references();
+        let image_tools = single && !video_open && !(self.source && self.input.as_deref().is_some_and(film::is_audio));
+        let zoomable = image_tools
             && (self.input.is_some() || self.result.is_some())
-            && (self.source || !self.video_result)
-            && !self.showing_references();
+            && (self.source || !self.video_result);
         let style = TextStyle {
             font_family: FONT.into(),
             ..Default::default()
@@ -209,7 +210,7 @@ impl Studio {
                         cx.notify();
                     })))
             })
-            .when(!video_open && self.brush_available(), |r| {
+            .when(image_tools && self.brush_available(), |r| {
                 r.item(
                     ICON,
                     widgets::brush_button(self.active_brush().is_some()).on_click(cx.listener(
@@ -259,7 +260,7 @@ impl Studio {
                     })
                 },
             )
-            .when(video_open, |r| {
+            .when(video_open && single, |r| {
                 let marks = self.active_video().and_then(|p| self.cut_marks.get(p)).copied().unwrap_or_default();
                 let mut r = r;
                 for (i, name) in ["A", "B"].into_iter().enumerate() {
@@ -354,7 +355,7 @@ impl Studio {
                         })),
                 )
             })
-            .when(self.input.is_some() && !video_open, |r| {
+            .when(self.input.is_some() && image_tools, |r| {
                 let scale_field = self.fields.get("upscale_scale").cloned();
                 let full = if self.settings.upscale.is_empty() {
                     String::from(t("업스케일 모델", "Upscale model"))
@@ -400,7 +401,7 @@ impl Studio {
                 .item(upscale_width, upscale)
             })
             .when(
-                !video_open && self.input.is_some() && (self.source || !self.video_result),
+                image_tools && self.input.is_some() && (self.source || !self.video_result),
                 |r| {
                     let title = t("리사이즈", "Resize");
                     let run = button("resize-run", title, false).on_click(cx.listener(|s, _, _, cx| {
@@ -490,6 +491,8 @@ impl Studio {
                 "Editing the selected region only",
             )
             .into()
+        } else if self.mixed_references() && (!self.refs.is_empty() || self.input.is_some()) {
+            tr!("참조 파일 {}/12  ·  이미지, 동영상, 오디오", "References {}/12  ·  Images, videos and audio", self.refs.len()+1)
         } else if video && self.source_video.is_some() {
             let model = &self.cat.models[self.current];
             if model.reference() {

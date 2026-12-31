@@ -36,8 +36,8 @@ $model = ($models | Where-Object { !$_.missing.Count -and $_.output -eq 'image' 
 | `first_frame`, `video_first_frame` | Wan I2V needs `-i first.png` or `-i clip.mp4` to extract its first frame. Wan T2V takes neither. |
 | `video_last_frame` | Use `-i clip.mp4 --video-last-frame` to continue from the final frame. Add `--count N` to feed each result into the next. For different prompts in batch, use `"input":"previous","video_last_frame":true` after a video job. |
 | `first_last_frames`, `video_endpoints` | FL2VA and LTX accept `-i first.png --end-image last.png`, just the first image, or `-i clip.mp4` for both endpoints. |
-| `references` | `-i person.png` supplies the first reference. Add more through `batch` using `refs`. REF2VA uses these for content, without fixing the endpoints. |
-| `reference_video` | REF2VA uses `-i clip.mp4` as `<Video 1>` with optional `<Audio 1>`. |
+| `references` | `-i person.png` supplies the first reference. Repeat `--ref` for additional files. REF2VA uses these for content, without fixing the endpoints. |
+| `reference_video` | REF2VA accepts up to 12 mixed files, e.g. `-i scene.png --ref clip.mp4 --ref second.mp4 --ref voice.wav --ref ambience.mp3`. |
 
 Inpainting requires exactly one of `--mask` and `--region` plus the source image. A video must be the only input file. Replace the example IDs below with compatible installed IDs.
 
@@ -90,7 +90,7 @@ Use `-o / --output` for a new file, `--output-dir` for automatic naming in a fol
 
 ## Batch
 
-Pipe one JSON request per line to `batch` to reuse the worker. Put file paths at the top level and generation overrides under `settings`. REF2VA accepts up to nine images. `input` is `<Picture 1>` and `refs` starts at `<Picture 2>`. For FL2VA/LTX a single `refs` entry is the last frame. Read one result or error per line.
+Pipe one JSON request per line to `batch` to reuse the worker. Put file paths at the top level and generation overrides under `settings`. REF2VA accepts 12 files total across `input` and `refs`. Number pictures and videos separately from 1. Embedded tracks precede standalone files in `<Audio N>` order. For FL2VA/LTX a single `refs` entry is the last frame. Read one result or error per line.
 
 ```powershell
 '{"model":"pika_h3_flex_ref2va","prompt":"<Picture 1> walks through <Picture 2>","input":"person.png","refs":["scene.png"],"settings":{"seed":42}}' | .\iw.exe batch

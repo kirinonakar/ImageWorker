@@ -75,10 +75,12 @@ impl Catalog {
     ) -> Result<TextJob> {
         let mut job = self.enhance_job(prompt, vram, model.enhance_mode(input.is_some()))?;
         if let Some(primary) = input {
-            job.images.push(primary.to_owned());
-            if model.multiple_inputs() {
-                job.images.extend_from_slice(refs);
-            }
+            job.images.extend(std::iter::once(primary)
+                .chain(refs.iter().filter(|_| model.multiple_inputs()).map(PathBuf::as_path))
+                .filter(|p| !crate::film::is_audio(p))
+                .map(Path::to_owned));
+        }
+        if !job.images.is_empty() {
             if !model.video() {
                 job.region = region;
             }

@@ -13,6 +13,13 @@ use std::{
 mod merge;
 pub use merge::{cut_video, merge_videos};
 
+pub fn is_audio(path: &Path) -> bool {
+    path.extension().and_then(|s| s.to_str()).is_some_and(|ext| matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "wav" | "mp3" | "flac" | "m4a" | "aac" | "ogg" | "oga" | "opus" | "wma" | "aif" | "aiff" | "ac3"
+    ))
+}
+
 pub fn is_video(path: &Path) -> bool {
     animated(path) || path.extension()
         .and_then(|x| x.to_str())

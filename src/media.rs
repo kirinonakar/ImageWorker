@@ -154,11 +154,14 @@ impl Inputs {
         // 레퍼런스(에디트) 모델은 레퍼런스 이미지 해상도를 출력 크기와 따로 관리한다.
         let reference = j.model.reference();
         let editing = (j.mask.is_some() || j.region.is_some()) && !j.model.video();
-        let clip = j.input.as_deref().filter(|p| crate::film::is_video(p));
+        let mixed = j.model.capabilities().accepts_reference_audio;
+        let mut pictures = j.input.iter().chain(&j.refs)
+            .filter(|p| !mixed || !(crate::film::is_video(p) || crate::film::is_audio(p)));
+        let first = pictures.next();
+        let clip = first.filter(|p| crate::film::is_video(p));
         let input = match clip {
-            Some(_) if reference => None, // Bound as a 4D ref_videos tensor by the engine.
             Some(path) => Some(ffmpeg_frame(path)?),
-            None => j.input.as_deref().map(load_image).transpose()?,
+            None => first.map(|p| load_image(p)).transpose()?,
         };
         if j.mask.is_none()
             && let Some([x, y, a, b]) = j.region
@@ -201,9 +204,7 @@ impl Inputs {
             rgb.as_ref().map_or(requested, RgbImage::dimensions)
         };
         let region = j.region.map(|r| scale_region(r, requested, (w, h)));
-        let mut refs = j
-            .refs
-            .iter()
+        let mut refs = pictures
             .map(|p| load_image(p).map(|im| fit(im, (w, h))))
             .collect::<Result<Vec<_>>>()?;
         if let Some(path) = clip && j.model.accepts_end_frame() {
@@ -998,6 +999,18 @@ pub fn video_metadata(path: &Path) -> Result<(VideoInfo, Option<u64>)> {
     }
     // Playback still works on installations with only ffmpeg on PATH.
     video_info(path).map(|info| (info, None))
+}
+
+pub fn audio_duration(path: &Path) -> Result<f32> {
+    let out = Command::new("ffprobe").creation_flags(0x08000000)
+        .args(["-v", "error", "-select_streams", "a:0", "-show_entries",
+            "stream=duration:format=duration", "-of", "json"])
+        .arg(path).stdin(Stdio::null()).output()?;
+    let data: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    let stream = data["streams"].get(0).context("Missing audio stream")?;
+    [&stream["duration"], &data["format"]["duration"]].into_iter()
+        .filter_map(|x| x.as_str()?.parse::<f32>().ok())
+        .find(|d| d.is_finite() && *d > 0.).context("Missing audio duration")
 }
 
 fn probe_video_metadata(path: &Path) -> Option<(VideoInfo, Option<u64>)> {

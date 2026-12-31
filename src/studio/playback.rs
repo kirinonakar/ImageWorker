@@ -1,8 +1,13 @@
 use super::*;
 pub(super) mod animation;
 mod capture;
+mod gallery;
+pub(super) use gallery::GalleryItem;
 
 pub(super) struct SeekDrag {
+    path: PathBuf,
+    info: media::VideoInfo,
+    bounds: Bounds<Pixels>,
     time: f32,
     resume: bool,
     requests: Sender<f32>,
@@ -203,6 +208,18 @@ fn stream_video(
     animated: bool,
     cached_audio: Option<tempfile::TempPath>,
 ) {
+    if film::is_audio(&path) {
+        let result = (|| -> Result<VideoData> {
+            let audio = cached_audio.or_else(|| media::video_audio(&path)).context("Cannot decode audio")?;
+            let duration = info.context("Missing audio duration")?.duration;
+            Ok(VideoData {
+                width: 0, height: 0, fps: 1000., duration, animation_frames: None,
+                frames: async_channel::bounded(1).1, audio: Some(audio),
+            })
+        })();
+        let _ = send.send_blocking(Event::Video(seq, path, result));
+        return;
+    }
     if animated {
         let result = (|| -> Result<()> {
             let animation = media::animation::Animation::open(&path, PLAY_MAX)?;
@@ -306,7 +323,7 @@ impl Studio {
                     player.height = data.height;
                     player.fps = data.fps;
                     player.duration = data.duration;
-                    if !self.source || self.source_video.is_some() {
+                    if !self.source || self.source_video.as_ref() == Some(&path) {
                         if let Some(count) = data.animation_frames {
                             self.video_info = Some(player.info());
                             self.video_frames = Some(count as u64);
@@ -317,7 +334,7 @@ impl Studio {
                     player.audio_file = data.audio;
                     if player.playing {
                         start = Some(player.seq);
-                    } else {
+                    } else if !film::is_audio(&path) {
                         still = Some(player.seq);
                     }
                 }
@@ -350,7 +367,14 @@ impl Studio {
             None => true,
         };
         if restart {
-            self.start_stream(path.clone(), self.video_info, 0., true);
+            let item = self.gallery.get(path).filter(|_| self.showing_references() || film::is_audio(path));
+            let start = if self.player.as_ref().is_some_and(|p| p.path == *path) {
+                0.
+            } else {
+                item.map_or(0., |g| g.position)
+            };
+            let info = item.and_then(|g| g.info).or(self.video_info);
+            self.start_stream(path.clone(), info, start, true);
             cx.notify();
             return;
         }
@@ -384,6 +408,7 @@ impl Studio {
         } else {
             start
         };
+        self.leave_other_player(&path);
         self.seek_drag = None;
         self.player_seq += 1;
         let seq = self.player_seq;
@@ -459,6 +484,25 @@ impl Studio {
             let info = player.info();
             if player.frames.is_none() {
                 return None;
+            }
+            if film::is_audio(&player.path) {
+                if player.clock.is_none() {
+                    player.start_clock(None);
+                    if player.audio.is_none() {
+                        player.playing = false;
+                        self.fail(anyhow::anyhow!(t("오디오를 재생할 수 없습니다", "Cannot play audio")));
+                        cx.notify();
+                        return None;
+                    }
+                }
+                player.position = player.clock_position().min(player.duration);
+                cx.notify();
+                if player.position >= player.duration {
+                    player.pause();
+                    player.ended = true;
+                    return None;
+                }
+                return Some(Duration::from_millis(33));
             }
             if !player.animation {
                 if player.clock.is_none() && player.displayed_frames > 0 {
@@ -650,6 +694,12 @@ impl Studio {
     fn begin_seek(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
         let Some(info) = self.video_info.filter(|info| info.duration > 0.) else { return };
         let Some(path) = self.active_video().cloned() else { return };
+        self.seek_media(path, info, self.seek_track.get(), position, cx);
+    }
+
+    fn seek_media(&mut self, path: PathBuf, info: media::VideoInfo, bounds: Bounds<Pixels>,
+                  position: Point<Pixels>, cx: &mut Context<Self>) {
+        self.leave_other_player(&path);
         let bounded = self.playback_range(&path).is_some();
         let mut resume = false;
         if let Some(player) = self.player.as_mut() {
@@ -661,7 +711,9 @@ impl Studio {
         let seq = self.player_seq;
         let send = self.events.clone();
         let (requests, rx) = async_channel::bounded(1);
+        let target = path.clone();
         thread::spawn(move || {
+            if film::is_audio(&path) { return; }
             while let Ok(time) = rx.recv_blocking() {
                 if media::animation::animated(&path) {
                     if let Ok(mut pixels) = media::animation::Animation::open(&path, PLAY_MAX)
@@ -683,15 +735,14 @@ impl Studio {
                 }
             }
         });
-        self.seek_drag = Some(SeekDrag { time: -1., resume, requests, preview: None });
+        self.seek_drag = Some(SeekDrag { path: target, info, bounds, time: -1., resume, requests, preview: None });
         self.drag_seek(position, false, cx);
     }
 
     // Keep full playback and audio stopped until the pointer is released.
     pub(super) fn drag_seek(&mut self, position: Point<Pixels>, finish: bool, cx: &mut Context<Self>) {
         let Some(mut drag) = self.seek_drag.take() else { return };
-        let (Some(info), Some(path)) = (self.video_info, self.active_video()) else { return };
-        let bounds = self.seek_track.get();
+        let (info, path, bounds) = (drag.info, &drag.path, drag.bounds);
         let width = f32::from(bounds.size.width).max(1.);
         let fraction = (f32::from(position.x - bounds.origin.x) / width).clamp(0., 1.);
         let mut time = fraction * info.duration;
@@ -749,6 +800,7 @@ impl Studio {
     }
 
     pub(super) fn autoplay(&mut self) {
+        self.remember_player();
         self.seek_drag = None;
         self.player = None;
         let path = if self.source {
@@ -823,8 +875,57 @@ impl Studio {
         });
     }
 
-    /// 동영상 재생 화면. 프레임을 클릭하면 재생/일시정지한다.
-    /// 컨트롤 아래에 영상을 비율에 맞춰 맞추고, 영역을 넘지 않게 한다.
+    /// 단일 재생 화면과 분할 화면이 같은 탐색 막대를 사용한다.
+    fn seek_bar(id: impl Into<ElementId>, track: Rc<Cell<Bounds<Pixels>>>,
+                fraction: f32, marks: [Option<f32>; 2]) -> Stateful<Div> {
+        div()
+            .id(id)
+            .relative()
+            .flex_1()
+            .h(px(24.))
+            .cursor_pointer()
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(px(10.))
+                    .h(px(4.))
+                    .rounded(px(2.))
+                    .bg(rgb(0x293240)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top(px(10.))
+                    .h(px(4.))
+                    .w(relative(fraction))
+                    .rounded(px(2.))
+                    .bg(rgb(ACCENT)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(relative(fraction))
+                    .top(px(5.))
+                    .ml(px(-6.))
+                    .size(px(12.))
+                    .rounded(px(6.))
+                    .bg(rgb(TEXT)),
+            )
+            .child(
+                canvas(move |b, _, _| track.set(b), |_, _, _, _| {})
+                    .absolute()
+                    .inset_0()
+                    .size_full(),
+            )
+            .children(marks.iter().flatten().map(|&time| {
+                div().absolute().left(relative(time.clamp(0., 1.)))
+                    .top(px(2.)).h(px(20.)).w(px(2.)).bg(rgb(GREEN))
+            }))
+    }
+
     pub(super) fn player_view(
         &self,
         path: &PathBuf,
@@ -880,52 +981,7 @@ impl Studio {
                 None => label(t("프레임을 불러오는 중…", "Loading frames…")).into_any_element(),
             });
         let marks = self.cut_marks.get(path).copied().unwrap_or_default();
-        let seek = div()
-            .id("seek")
-            .relative()
-            .flex_1()
-            .h(px(24.))
-            .cursor_pointer()
-            .child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .top(px(10.))
-                    .h(px(4.))
-                    .rounded(px(2.))
-                    .bg(rgb(0x293240)),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .top(px(10.))
-                    .h(px(4.))
-                    .w(relative(fraction))
-                    .rounded(px(2.))
-                    .bg(rgb(ACCENT)),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .left(relative(fraction))
-                    .top(px(5.))
-                    .ml(px(-6.))
-                    .size(px(12.))
-                    .rounded(px(6.))
-                    .bg(rgb(TEXT)),
-            )
-            .child(
-                canvas(move |b, _, _| track.set(b), |_, _, _, _| {})
-                    .absolute()
-                    .inset_0()
-                    .size_full(),
-            )
-            .children(marks.iter().flatten().filter(|_| duration > 0.).map(|&time| {
-                div().absolute().left(relative((time / duration).clamp(0., 1.)))
-                    .top(px(2.)).h(px(20.)).w(px(2.)).bg(rgb(GREEN))
-            }))
+        let seek = Self::seek_bar("seek", track, fraction, marks.map(|m| m.filter(|_| duration > 0.).map(|v| v / duration)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|s, e: &MouseDownEvent, _, cx| s.begin_seek(e.position, cx)),
@@ -1007,6 +1063,8 @@ fn video_source_and_result_tabs() -> Result<()> {
     let handle = app.open_window(size(px(1240.), px(850.)), |_, cx| cx.new(Studio::new))?;
     handle.update(&mut app, |s, _, cx| -> Result<()> {
         for ext in ["gif", "webp", "avif"] {
+            // Each format exercises the single-clip player independently.
+            s.input(None, cx);
             let animation = dir.path().join(format!("source.{ext}"));
             assert!(std::process::Command::new("ffmpeg")
                 .creation_flags(0x08000000)
@@ -1066,13 +1124,21 @@ fn video_source_and_result_tabs() -> Result<()> {
         s.open_media(std::slice::from_ref(&clip), cx)?;
         s.open_media(std::slice::from_ref(&output), cx)?;
         assert_eq!(s.merge_inputs, [clip.clone(), output.clone()]);
+        assert!(s.showing_references());
+        assert_eq!(s.preview_group, [clip.clone(), output.clone()]);
         s.open_media(&[clip.clone(), output.clone()], cx)?;
         assert_eq!(s.merge_inputs, [clip.clone(), output.clone()]);
+        assert_eq!(s.preview_group, s.merge_inputs);
+        assert!(s.showing_references());
         s.sort_inputs(&output, &clip, cx);
         assert_eq!(s.merge_inputs, [output.clone(), clip.clone()]);
-        s.toggle_merge_input(&output);
+        assert_eq!(s.preview_group, s.merge_inputs);
+        s.select_merge_input(&output, cx);
         assert_eq!(s.merge_inputs, [clip.clone()]);
-        s.toggle_merge_input(&output);
+        assert!(!s.showing_references());
+        s.select_merge_input(&output, cx);
+        assert!(s.showing_references());
+        assert_eq!(s.preview_group, s.merge_inputs);
         assert_eq!(s.merge_inputs, [clip.clone(), output.clone()]);
         assert_eq!(s.history[0].0, clip);
         assert_eq!(s.history[1].0, output);
@@ -1143,6 +1209,41 @@ fn video_source_and_result_tabs() -> Result<()> {
         s.sort_inputs(&second, &still, cx);
         assert_eq!(s.input.as_ref(), Some(&second));
         assert_eq!(s.refs, [still.clone()]);
+        s.cat.models[0].id = "pika_h3_flex_ref2va".into();
+        s.cat.models[0].family = Family::MiniMaxH3;
+        s.open_media(std::slice::from_ref(&clip), cx)?;
+        s.open_media(std::slice::from_ref(&output), cx)?;
+        assert!(s.showing_references());
+        assert_eq!(s.source_video.as_ref(), Some(&clip));
+        assert_eq!(s.refs, [output.clone()]);
+        assert_eq!(s.merge_inputs, [clip.clone(), output.clone()]);
+        let wav = dir.path().join("test.wav");
+        assert!(std::process::Command::new("ffmpeg").creation_flags(0x08000000)
+            .args(["-v", "error", "-f", "lavfi", "-i", "anullsrc=d=1"])
+            .arg(&wav).status()?.success());
+        assert!((media::audio_duration(&wav)? - 1.).abs() < 0.01);
+        let other = dir.path().join("second.wav");
+        std::fs::copy(&wav, &other)?;
+        s.open_files(&[clip.clone(), wav.clone(), output.clone(), still.clone(), other.clone()], cx);
+        assert!(s.showing_references());
+        assert_eq!(s.refs, [wav.clone(), output.clone(), still.clone(), other.clone()]);
+        assert!(s.open_media(&vec![clip.clone(); 13], cx).is_err());
+        s.sort_inputs(&wav, &clip, cx);
+        assert_eq!(s.input.as_ref(), Some(&wav));
+        assert_eq!(s.refs[0], clip);
+        s.toggle_reference(wav.clone(), cx);
+        assert_eq!(s.source_video.as_ref(), Some(&clip));
+        assert_eq!(s.merge_inputs, [clip.clone(), output.clone()]);
+        s.toggle_reference(output.clone(), cx);
+        assert_eq!(s.merge_inputs, [clip.clone()]);
+        s.toggle_reference(output.clone(), cx);
+        assert_eq!(s.merge_inputs, [clip.clone(), output.clone()]);
+        s.toggle_reference(other.clone(), cx);
+        assert_eq!(s.refs, [still.clone(), output.clone()]);
+        s.open_files(&[wav.clone(), other.clone()], cx);
+        assert!(s.showing_references());
+        assert_eq!(s.input.as_ref(), Some(&wav));
+        assert_eq!(s.refs, [other]);
         Ok(())
     })??;
     Ok(())

@@ -55,7 +55,7 @@ enum Cmd {
         prompt_file: Option<PathBuf>,
         #[arg(long, default_value = "")]
         negative: String,
-        /// Image or video file. REF2VA uses a clip, FL2VA/LTX both endpoints, Wan I2V the first frame.
+        /// First input file. REF2VA accepts images, videos and audio, FL2VA/LTX both endpoints, Wan I2V the first frame.
         #[arg(short, long)]
         input: Option<PathBuf>,
         /// Start from the last frame of --input video. With --count, continue each previous output.
@@ -64,6 +64,9 @@ enum Cmd {
         /// Last frame for Pika/MiniMax-H3 FL2VA or LTX 2.5 (use --input for the first frame)
         #[arg(long, requires = "input")]
         end_image: Option<PathBuf>,
+        /// Repeat for additional references. REF2VA accepts 12 files total including --input.
+        #[arg(long = "ref", requires = "input", conflicts_with = "end_image")]
+        refs: Vec<PathBuf>,
         #[arg(long)]
         mask: Option<PathBuf>,
         #[arg(
@@ -293,6 +296,7 @@ fn main() -> Result<()> {
             input,
             video_last_frame,
             end_image,
+            refs,
             mask,
             region,
             output,
@@ -384,7 +388,7 @@ fn main() -> Result<()> {
                 prompt_file,
                 negative,
                 input,
-                refs: end_image.into_iter().collect(),
+                refs: end_image.into_iter().chain(refs).collect(),
                 mask,
                 region,
                 output,
@@ -1162,9 +1166,9 @@ fn tools() -> Value {
                 "model":{"type":"string"},"prompt":{"type":"string","minLength":1,"description":"Literal text. Provide either prompt or prompt_file."},
                 "prompt_file":{"type":"string","minLength":1,"description":"Absolute local UTF-8 .txt or .md file (up to 1 MiB) instead of prompt."},
                 "negative":{"type":"string","description":"Blank uses default negative prompt."},
-                "input":{"type":"string","description":"Local path or video job_id. Local image for edits, first reference (<Picture 1>) or first frame. A video (including animated GIF, WebP or AVIF) alone supplies REF2VA <Video 1> and optional <Audio 1>, FL2VA/LTX endpoints or Wan I2V first frame. Required for Wan I2V, omit for T2V."},
+                "input":{"type":"string","description":"Local path or video job_id. Local image for edits, first reference (<Picture 1>) or first frame. REF2VA accepts an image, video or audio file. Other video inputs supply FL2VA/LTX endpoints or Wan I2V first frame. Required for Wan I2V, omit for T2V."},
                 "video_last_frame":{"type":"boolean","description":"Use the last frame of input video as the starting image. A session video job_id in input implies this mode, even while queued. Set input to 'previous' with true to use the immediately preceding job. Requires first_frame support."},
-                "refs":{"type":"array","items":{"type":"string"},"description":"Extra image paths after input. REF2VA takes up to 8 starting at <Picture 2>. FL2VA/LTX take one last frame."},
+                "refs":{"type":"array","items":{"type":"string"},"description":"Extra paths after input. REF2VA accepts 12 files total in any mix of images, videos and audio. Number <Picture N> and <Video N> separately. Embedded audio tracks precede standalone files in <Audio N> order. FL2VA/LTX take one last frame."},
                 "mask":{"type":"string","description":"Local mask path. White edits, black preserves, gray blends."},
                 "region":{"type":"array","items":{"type":"integer","minimum":0},"minItems":4,"maxItems":4,
                     "description":"[x,y,w,h] within output pixels, w,h > 0."},
@@ -1555,7 +1559,7 @@ mod queue_tests {
             let caps = &details["capabilities"];
             assert_eq!(caps["supports_mask"], model["output"] == "image");
             if model["id"] == "pika_h3_flex_ref2va" {
-                assert_eq!(caps["max_references"], 8);
+                assert_eq!(caps["max_references"], 11);
                 assert_eq!(caps["accepts_reference_audio"], true);
             }
         }

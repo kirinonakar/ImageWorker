@@ -61,6 +61,19 @@ fn video_generation_inputs() -> Result<()> {
     job.model = cat.find(PIKA_REF)?.clone();
     job.validate()?;
     assert!(media::Inputs::new(&job)?.rgb.is_none());
+    let audio = root.join("test.wav");
+    assert!(Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i", "anullsrc=d=1"])
+        .arg(&audio).status()?.success());
+    assert_eq!(media::ReferenceVideo::decode_audio(&audio, &cancel)?.len(), 32000 * 8);
+    let image = root.join("still.png");
+    image::RgbImage::new(96, 64).save(&image)?;
+    job.refs = vec![audio.clone(), image.clone(), path.clone(), audio, image];
+    job.validate()?;
+    let mixed = media::Inputs::new(&job)?;
+    assert!(mixed.rgb.is_some());
+    assert_eq!(mixed.refs.len(), 1);
+    job.refs = vec![path.clone(); 11];
+    job.validate()?;
     job.refs.push(path);
     assert!(job.validate().is_err());
     Ok(())

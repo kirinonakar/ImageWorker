@@ -328,28 +328,36 @@ impl Timeline {
         filter.push_str(&format!(
             ",atempo={tempo:.9},apad,atrim=end_sample={samples}"
         ));
-        ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
-        let mut child = Command::new("ffmpeg")
-            .creation_flags(0x08000000)
-            .args(["-nostdin", "-v", "error", "-copyts", "-i"])
-            .arg(path)
-            .args([
-                "-map", "0:a:0", "-af", &filter, "-ac", "2", "-f", "f32le", "pipe:1",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .spawn()?;
-        let mut out = child.stdout.take().context("audio stdout")?;
-        monitored(&mut child, cancel, || {
-            let mut bytes = Vec::with_capacity(samples * 8);
-            out.read_to_end(&mut bytes)?;
-            ensure!(bytes.len() == samples * 8, "Reference audio decode failed");
-            Ok(bytes)
-        })
+        decode_sound(path, &filter, Some(samples), cancel)
     }
 }
 
+fn decode_sound(path: &Path, filter: &str, samples: Option<usize>, cancel: &AtomicBool) -> Result<Vec<u8>> {
+    ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
+    let mut child = Command::new("ffmpeg")
+        .creation_flags(0x08000000)
+        .args(["-nostdin", "-v", "error", "-copyts", "-i"])
+        .arg(path)
+        .args([
+            "-map", "0:a:0", "-af", filter, "-ac", "2", "-f", "f32le", "pipe:1",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut out = child.stdout.take().context("audio stdout")?;
+    monitored(&mut child, cancel, || {
+        let mut bytes = Vec::with_capacity(samples.unwrap_or_default() * 8);
+        out.read_to_end(&mut bytes)?;
+        ensure!(!bytes.is_empty() && samples.is_none_or(|n| bytes.len() == n * 8), "Reference audio decode failed");
+        Ok(bytes)
+    })
+}
+
 impl ReferenceVideo {
+    pub fn decode_audio(path: &Path, cancel: &AtomicBool) -> Result<Vec<u8>> {
+        decode_sound(path, &format!("aresample={}", Self::RATE), None, cancel)
+    }
+
     pub const RATE: u32 = 32000;
 
     pub fn decode(path: &Path, frames: u32, cancel: &AtomicBool) -> Result<Self> {

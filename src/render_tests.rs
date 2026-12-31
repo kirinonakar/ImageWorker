@@ -236,7 +236,7 @@ fn narrow_toolbar_keeps_zoom_and_opens_more() -> Result<()> {
         handle.update(app, |s, _, _| s.zoom_track.get())
     };
     let track = draw(&mut app)?;
-    assert_eq!(track.size.width, px(150.));
+    assert_eq!(track.size.width, px(130.));
     assert_eq!(track.right(), px(980. - 18. - 58. - 6.));
     handle.update(&mut app, |s, _, cx| {
         s.region = Some([0.1, 0.1, 0.8, 0.8]);

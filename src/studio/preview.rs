@@ -1,7 +1,7 @@
 use super::*;
 
 impl Studio {
-    pub(super) fn preview(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+    pub(super) fn preview(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
         if let Some(editor) = &self.model_editor {
             return self.model_panel(editor, cx);
         }
@@ -106,10 +106,13 @@ impl Studio {
                 )
             }
         };
-        if self.active_video().is_some() {
+        if self.showing_references() && !self.preview_group.is_empty() {
+            return panel.child(self.reference_gallery(&self.preview_group.clone(), w, h, cx));
+        }
+        if self.active_video().is_some() && !self.showing_references() {
             return panel.child(self.player_view(path, w, h, cx));
         }
-        if self.showing_references() {
+        if self.showing_references() || film::is_audio(path) {
             let mut paths = Vec::with_capacity(1 + self.refs.len());
             paths.push(path.clone());
             paths.extend(self.refs.iter().cloned());
@@ -226,13 +229,15 @@ impl Studio {
         panel
     }
     /// 선택한 레퍼런스 이미지를 영역 크기에 맞춰 한 화면에 모두 표시한다.
-    fn reference_gallery(&self, paths: &[PathBuf], w: f32, h: f32, cx: &mut Context<Self>) -> Div {
+    fn reference_gallery(&mut self, paths: &[PathBuf], w: f32, h: f32, cx: &mut Context<Self>) -> Div {
         let cols = if paths.len() <= 1 {
             1
         } else if paths.len() <= 4 {
             2
-        } else {
+        } else if paths.len() <= 9 {
             3
+        } else {
+            4
         };
         let rows = paths.len().div_ceil(cols).max(1);
         let gap = 10.;
@@ -240,11 +245,11 @@ impl Studio {
         let cell_w = ((w - gap * cols.saturating_sub(1) as f32) / cols as f32).max(1.);
         let cell_h = (grid_h / rows as f32).max(1.);
         let caption = 18_f32.min((cell_h - 5.).max(0.));
-        let image_h = (cell_h - caption - 4.).max(1.);
+
         let radius = 8_f32;
         let border = 1_f32;
         let mut grid = column().w_full().gap(px(gap));
-        let endpoints = self.accepts_end_frame();
+        let endpoints = self.accepts_end_frame() && self.preview_group.is_empty();
         for (row_index, chunk) in paths.chunks(cols).enumerate() {
             let mut line = row().w_full().h(px(cell_h)).flex_none().gap(px(gap));
             for (column_index, path) in chunk.iter().enumerate() {
@@ -260,9 +265,21 @@ impl Studio {
                             .filter(|(p, _)| p == path)
                             .map(|(_, frame)| frame.clone())
                     });
-                let dims = self.preview_size(path);
+                let audio = film::is_audio(path);
+                let video = film::is_video(path);
+                let playable = video || audio;
+                let image_h = (cell_h - caption - if playable { 32. } else { 4. }).max(1.);
+                let frame = self.gallery_frame(path).or(frame).or_else(|| self.thumbs.get(path).cloned());
+                let dims = if video || audio {
+                    frame.as_ref().map(|f| {
+                        let size = f.size(0);
+                        (size.width.0 as u32, size.height.0 as u32)
+                    })
+                } else {
+                    self.preview_size(path).ok()
+                };
                 let (iw, ih) = dims.as_ref().map(|(w, h)| (*w, *h)).unwrap_or((1, 1));
-                let size = dims.map(|(w, h)| format!("{w} × {h}")).unwrap_or_default();
+                let size = dims.filter(|_| !playable).map(|(w, h)| format!("{w} × {h}")).unwrap_or_default();
                 let name = path
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
@@ -275,7 +292,7 @@ impl Studio {
                     };
                     format!("{role}  ·  {name}  ·  {size}")
                 } else {
-                    format!("{name}  ·  {size}")
+                    if size.is_empty() { name } else { format!("{name}  ·  {size}") }
                 };
                 let inner_w = cell_w - 2. * border;
                 let inner_h = image_h - 2. * border;
@@ -285,18 +302,25 @@ impl Studio {
                 // GPUI clips children to a rectangle. Keep inset images square when clear of the corners.
                 let inset = (inner_w - draw_w).max(inner_h - draw_h).max(0.) / 2.;
                 let image_radius = (radius - border - inset).max(0.);
-                let image = match frame {
-                    Some(frame) => img(frame),
-                    None => img(path.clone()),
+                let index = row_index * cols + column_index;
+                let image = if audio {
+                    div().text_size(px(image_h.min(42.))).text_color(rgb(ACCENT))
+                        .child("♫").into_any_element()
+                } else if video && frame.is_none() {
+                    label("▶").into_any_element()
+                } else {
+                    frame.map(img).unwrap_or_else(|| img(path.clone()))
+                        .w(px(draw_w)).h(px(draw_h)).rounded(px(image_radius))
+                        .object_fit(ObjectFit::Contain).into_any_element()
                 };
                 line = line.child(
-                    footer::draggable(column().id(("ref", row_index * cols + column_index)), path, cx)
+                    column()
                         .w(px(cell_w))
                         .h(px(cell_h))
                         .flex_none()
                         .gap(px(4.))
                         .child(
-                            div()
+                            footer::draggable(div().id(("ref", index)), path, cx)
                                 .w_full()
                                 .h(px(image_h))
                                 .flex()
@@ -307,14 +331,9 @@ impl Studio {
                                 .border(px(border))
                                 .border_color(rgb(BORDER))
                                 .bg(rgb(PANEL))
-                                .child(
-                                    image
-                                        .w(px(draw_w))
-                                        .h(px(draw_h))
-                                        .rounded(px(image_radius))
-                                        .object_fit(ObjectFit::Contain),
-                                ),
+                                .child(image),
                         )
+                        .when(playable, |tile| tile.child(self.gallery_controls(path, index, cell_w, cx)))
                         .child(
                             label(title)
                                 .h(px(caption))

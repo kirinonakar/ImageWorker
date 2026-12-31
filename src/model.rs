@@ -48,7 +48,7 @@ pub enum InputMode {
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct ModelCapabilities {
     pub input_mode: InputMode,
-    /// Additional images after the primary input. None means no fixed model limit.
+    /// Additional files after the primary input. None means no fixed model limit.
     pub max_references: Option<usize>,
     pub requires_edit: bool,
     pub supports_mask: bool,
@@ -102,7 +102,7 @@ impl Model {
         ModelCapabilities {
             input_mode,
             max_references: match input_mode {
-                ReferenceVideo => Some(8),
+                ReferenceVideo => Some(11),
                 Endpoints => Some(1),
                 References => None,
                 _ => Some(0),

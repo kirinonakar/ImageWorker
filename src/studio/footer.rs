@@ -139,6 +139,8 @@ impl Studio {
                             .or_else(|| self.thumbs.get(p));
                         match frame {
                             Some(frame) => style(img(frame.clone())).into_any_element(),
+                            None if film::is_audio(p) => row().justify_center().size_full()
+                                .text_size(px(22.)).child("♫").into_any_element(),
                             None if media::is_avif(p) && self.input.as_ref() == Some(p) => div().into_any_element(),
                             None if video || self.loading_animation(p) => row()
                                 .justify_center()
@@ -153,7 +155,7 @@ impl Studio {
                         d.child(div().absolute().top_0().left_0().bg(rgb(ACCENT)).px_1()
                             .text_color(rgb(BG)).text_size(px(11.)).child((n+1).to_string()))
                     })
-                    .when(*kind != HistoryKind::Image, |d| {
+                    .when(video, |d| {
                         d.child(
                             div()
                                 .absolute()
@@ -165,11 +167,12 @@ impl Studio {
                         )
                     })
                     .on_click(cx.listener(move |s, e: &ClickEvent, _, cx| {
-                        if video && e.modifiers().control {
-                            if video_result && s.is_video() && s.active_video().is_none() {
-                                s.select_source_video(path.clone(), cx);
-                            }
-                            s.toggle_merge_input(&path);
+                        if s.mixed_references() && (e.modifiers().control || s.selected_input(&path)) {
+                            s.toggle_reference(path.clone(), cx);
+                        } else if film::is_audio(&path) {
+                            s.input(Some(path.clone()), cx);
+                        } else if video && e.modifiers().control {
+                            s.select_merge_input(&path, cx);
                         } else if video_result {
                             s.show_video(path.clone(), "");
                         } else if video {
@@ -182,6 +185,9 @@ impl Studio {
                             s.input(None, cx);
                         } else {
                             s.input(Some(path.clone()), cx);
+                        }
+                        if s.mixed_references() && s.source && s.refs.is_empty() {
+                            s.merge_inputs = s.source_video.iter().cloned().collect();
                         }
                         cx.notify()
                     }))

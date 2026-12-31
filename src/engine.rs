@@ -141,6 +141,7 @@ api! {
  sd_opt_set_floats(Ptr,Str,*const f32,usize)->i32;
  sd_opt_set_tensor(Ptr,Str,Ptr)->i32;
  sd_opt_set_tensors(Ptr,Str,*const Ptr,usize)->i32;
+ sd_opt_set_audios(Ptr,Str,*const Audio,usize)->i32;
  sd_opt_set_videos(Ptr,Str,*const Video,usize)->i32;
  sd_opt_set_loras(Ptr,Str,*const Adapter,usize)->i32;
  sd_tensor_create(i32,usize,*const i64,*const u8,usize)->Ptr;
@@ -262,38 +263,66 @@ impl Opts<'_> {
             a.check((a.sd_opt_set_tensor)(self.1.0, k.as_ptr(), t.0))
         }
     }
-    fn reference_video(&self, clip: media::ReferenceVideo) -> Result<()> {
-        let (w, h) = (clip.width as i64, clip.height as i64);
-        let frames = clip.pixels.len() as i64 / (3 * w * h);
+    fn reference_media(&self, job: &Job, cancel: &AtomicBool) -> Result<()> {
         let a = self.0;
-        unsafe {
-            let tensor = Owned(
-                (a.sd_tensor_create)(1, 4, [3, w, h, frames].as_ptr(), clip.pixels.as_ptr(), clip.pixels.len()),
-                a.sd_tensor_free,
-            );
-            ensure!(!tensor.0.is_null(), "reference video tensor");
-            // SD_TENSOR_F32, contiguous stereo samples [channels, samples].
-            let sound = if let Some(bytes) = &clip.audio {
-                let shape = [2, (bytes.len() / 8) as i64];
-                let data = Owned(
-                    (a.sd_tensor_create)(4, 2, shape.as_ptr(), bytes.as_ptr(), bytes.len()),
-                    a.sd_tensor_free,
-                );
-                ensure!(!data.0.is_null(), "reference audio tensor");
-                Some(data)
-            } else {
+        let mut tensors = Vec::new();
+        let mut videos = Vec::new();
+        let mut audios = Vec::new();
+        // Keep every tensor alive until the native setters copy the arrays.
+        let mut tensor = |kind, shape: &[i64], bytes: &[u8]| -> Result<Ptr> {
+            let ptr = unsafe {
+                (a.sd_tensor_create)(kind, shape.len() as _, shape.as_ptr(), bytes.as_ptr(), bytes.len())
+            };
+            ensure!(!ptr.is_null(), "reference media tensor");
+            tensors.push(Owned(ptr, a.sd_tensor_free));
+            Ok(ptr)
+        };
+        for path in job.input.iter().chain(&job.refs) {
+            let clip = if crate::film::is_video(path) {
+                Some(media::ReferenceVideo::decode(path, job.settings.frames, cancel)
+                    .with_context(|| path.display().to_string())?)
+            } else if crate::film::is_audio(path) {
                 None
+            } else {
+                continue;
             };
-            let video = Video {
-                data: tensor.0,
-                fps: 24,
-                audio: match &sound {
-                    Some(data) => Audio { rate: media::ReferenceVideo::RATE, data: data.0 },
-                    None => Audio { rate: 0, data: null_mut() },
+            let standalone;
+            let samples = match &clip {
+                Some(video) => video.audio.as_deref(),
+                None => {
+                    standalone = media::ReferenceVideo::decode_audio(path, cancel)
+                        .with_context(|| path.display().to_string())?;
+                    Some(standalone.as_slice())
+                }
+            };
+            let audio = match samples {
+                Some(bytes) => Audio {
+                    rate: media::ReferenceVideo::RATE,
+                    data: tensor(4, &[2, (bytes.len() / 8) as i64], bytes)?,
                 },
+                None => Audio { rate: 0, data: null_mut() },
             };
-            a.check((a.sd_opt_set_videos)(self.1.0, c"ref_videos".as_ptr(), &video, 1))
+            if let Some(clip) = clip {
+                let (w, h) = (clip.width as i64, clip.height as i64);
+                let frames = clip.pixels.len() as i64 / (3 * w * h);
+                videos.push(Video {
+                    data: tensor(1, &[3, w, h, frames], &clip.pixels)?,
+                    fps: 24,
+                    audio,
+                });
+            } else {
+                audios.push(audio);
+            }
         }
+        unsafe {
+            if !videos.is_empty() {
+                a.check((a.sd_opt_set_videos)(self.1.0, c"ref_videos".as_ptr(), videos.as_ptr(), videos.len()))?;
+            }
+            if !audios.is_empty() {
+                a.check((a.sd_opt_set_audios)(self.1.0, c"ref_audios".as_ptr(), audios.as_ptr(), audios.len()))?;
+            }
+        }
+        Ok(())
     }
     fn tensors(
         &self,
@@ -528,10 +557,6 @@ impl Engine {
         let inputs = media::Inputs::prepare(j, cancel)?;
         let s = &j.settings;
         let video = j.model.video();
-        let reference_video = j.input.as_deref()
-            .filter(|p| video && j.model.reference() && crate::film::is_video(p))
-            .map(|p| media::ReferenceVideo::decode(p, s.frames, cancel))
-            .transpose()?;
         let warm = self.context(&j.model, s, &j.adapters)?;
         let _read_ahead = if !warm && matches!(j.model.family, Family::Wan22 | Family::MiniMaxH3) {
             prefetch::start_video(j)
@@ -643,9 +668,10 @@ impl Engine {
             opts.set("video_frames", s.frames)?;
             opts.set("fps", s.fps)?
         }
-        if let Some(clip) = reference_video {
-            opts.reference_video(clip)?;
-        } else if let Some(rgb) = &inputs.rgb {
+        if j.model.capabilities().accepts_reference_audio {
+            opts.reference_media(j, cancel)?;
+        }
+        if let Some(rgb) = &inputs.rgb {
             if j.model.reference() {
                 let padded: Vec<_> = std::iter::once(rgb).chain(&inputs.refs)
                     .map(|im| media::pad_rgb(im, j.model.canvas(im.dimensions())))
