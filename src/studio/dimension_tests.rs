@@ -568,16 +568,16 @@ fn dragging_video_preserves_sidebar_and_preview() -> Result<()> {
 }
 
 #[core::prelude::v1::test]
-fn thumbnail_strip_keeps_twenty_recent_files() -> Result<()> {
+fn thumbnail_strip_keeps_thirty_recent_files() -> Result<()> {
     let mut app = HeadlessAppContext::new(gpui_platform::current_platform(true).text_system());
     let handle = app.open_window(size(px(1240.), px(850.)), |_, cx| cx.new(Studio::new))?;
     handle.update(&mut app, |s, _, _| {
-        for i in 0..21 {
+        for i in 0..31 {
             s.remember(format!("{i}.png").into(), false);
         }
-        assert_eq!(s.history.len(), 20);
-        assert_eq!(s.history[0].0, PathBuf::from("20.png"));
-        assert_eq!(s.history[19].0, PathBuf::from("1.png"));
+        assert_eq!(s.history.len(), 30);
+        assert_eq!(s.history[0].0, PathBuf::from("30.png"));
+        assert_eq!(s.history[29].0, PathBuf::from("1.png"));
     })?;
     Ok(())
 }

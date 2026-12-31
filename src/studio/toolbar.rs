@@ -138,7 +138,7 @@ impl Studio {
                 ICON,
                 icon_button("recent-files", "\u{E81C}", t("최근에 연 파일", "Recent files")).on_click(
                     cx.listener(|s, _, window, cx| {
-                        s.recent_open = true;
+                        s.open_recent(cx);
                         s.overlay_scroll = ListScroll::default();
                         s.window_focus.focus(window, cx);
                         cx.notify();
