@@ -416,3 +416,56 @@ fn output_formats_collapse_and_filter_selection() -> Result<()> {
     })?;
     Ok(())
 }
+
+#[core::prelude::v1::test]
+fn append_mixed_panels_and_deselect_by_click() -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    let dir = tempfile::tempdir()?;
+    let picture = dir.path().join("still.png");
+    let clip = dir.path().join("one.mp4");
+    let audio = dir.path().join("sound.wav");
+    let second = dir.path().join("two.mp4");
+    image::RgbImage::new(96, 64).save(&picture)?;
+    assert!(std::process::Command::new("ffmpeg").creation_flags(0x08000000)
+        .args(["-v", "error", "-f", "lavfi", "-i", "color=s=96x64:d=1",
+               "-f", "lavfi", "-i", "anullsrc=d=1", "-map", "0:v"])
+        .arg(&clip).args(["-map", "1:a"]).arg(&audio).status()?.success());
+    std::fs::copy(&clip, &second)?;
+    let mut app = HeadlessAppContext::new(gpui_platform::current_platform(true).text_system());
+    let handle = app.open_window(size(px(1240.), px(850.)), |_, cx| cx.new(Studio::new))?;
+    handle.update(&mut app, |s, _, cx| {
+        s.cfg_ready = false;
+        s.cat.models.clear();
+        for path in [&picture, &clip, &audio, &second, &picture] {
+            s.open_files(std::slice::from_ref(path), cx);
+        }
+        assert_eq!(s.selected_media(), [picture.clone(), clip.clone(), audio.clone(), second.clone()]);
+        assert_eq!(s.merge_inputs, [clip.clone(), second.clone()]);
+    })?;
+    app.run_until_parked();
+    for (count, index) in [(4, 2), (3, 0), (2, 1), (1, 0)] {
+        let buttons = app.update_window(handle.into(), |_, w, cx| {
+            w.draw(cx).clear(cx);
+            let scale = w.scale_factor();
+            let mut points: Vec<_> = w.painted_quads().into_iter()
+                .filter(|q| [0x253040, 0x3b475a].iter().any(|&c| q.background == solid_background(rgb(c)))
+                    && (q.bounds.size.width.0 - 24. * scale).abs() < 1.
+                    && (q.bounds.size.height.0 - 24. * scale).abs() < 1.)
+                .map(|q| point(px(q.bounds.center().x.0 / scale), px(q.bounds.center().y.0 / scale)))
+                .collect();
+            points.sort_by(|a,b| a.y.partial_cmp(&b.y).unwrap().then(a.x.partial_cmp(&b.x).unwrap()));
+            points.dedup();
+            points
+        })?;
+        assert_eq!(buttons.len(), count, "{buttons:?}");
+        click(&mut app, handle, buttons[index])?;
+        handle.update(&mut app, |s, _, _| {
+            assert_eq!(s.selected_media().len(), count - 1);
+            assert_eq!(s.history.len(), 4);
+            if count == 4 { assert_eq!(s.selected_media(), [picture.clone(), clip.clone(), second.clone()]); }
+            if count == 3 { assert_eq!(s.source_video.as_ref(), Some(&clip)); }
+            if count == 2 { assert_eq!(s.merge_inputs, [clip.clone()]); }
+        })?;
+    }
+    Ok(())
+}

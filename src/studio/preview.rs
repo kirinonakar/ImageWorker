@@ -106,17 +106,12 @@ impl Studio {
                 )
             }
         };
-        if self.showing_references() && !self.preview_group.is_empty() {
-            return panel.child(self.reference_gallery(&self.preview_group.clone(), w, h, cx));
-        }
-        if self.active_video().is_some() && !self.showing_references() {
-            return panel.child(self.player_view(path, w, h, cx));
-        }
         if self.showing_references() || film::is_audio(path) {
-            let mut paths = Vec::with_capacity(1 + self.refs.len());
-            paths.push(path.clone());
-            paths.extend(self.refs.iter().cloned());
-            return panel.child(self.reference_gallery(&paths, w, h, cx));
+            return panel.child(self.reference_gallery(&self.selected_media(), w, h, cx));
+        }
+        if self.active_video().is_some() {
+            return panel.child(self.player_view(path, w, h, cx))
+                .when(self.source, |d| d.child(Self::panel_close(path, 0, cx)));
         }
         // 브러시를 켜도 이미지 영역 크기는 그대로 두고 조절 막대와 마스크를 위에 겹쳐 보여 준다.
         // 두 오버레이는 손잡이를 끌어 미리보기 안에서 위치를 옮길 수 있다.
@@ -226,8 +221,20 @@ impl Studio {
                     )
                 });
         }
-        panel
+        panel.when(self.source && !editing, |d| d.child(Self::panel_close(path, 0, cx)))
     }
+
+    fn panel_close(path: &PathBuf, index: usize, cx: &mut Context<Self>) -> Stateful<Div> {
+        let file = path.clone();
+        icon_button(format!("deselect-panel-{index}"), widgets::X_ICON, t("선택 해제", "Deselect"))
+            .absolute().top(px(5.)).right(px(5.)).size(px(24.)).text_size(px(12.))
+            .bg(rgb(0x253040)).rounded(px(6.)).occlude()
+            .on_click(cx.listener(move |s, _, _, cx| {
+                cx.stop_propagation();
+                s.deselect_panel(&file, cx);
+            }))
+    }
+
     /// 선택한 레퍼런스 이미지를 영역 크기에 맞춰 한 화면에 모두 표시한다.
     fn reference_gallery(&mut self, paths: &[PathBuf], w: f32, h: f32, cx: &mut Context<Self>) -> Div {
         let cols = if paths.len() <= 1 {
@@ -314,7 +321,7 @@ impl Studio {
                         .object_fit(ObjectFit::Contain).into_any_element()
                 };
                 line = line.child(
-                    column()
+                    column().relative()
                         .w(px(cell_w))
                         .h(px(cell_h))
                         .flex_none()
@@ -339,7 +346,8 @@ impl Studio {
                                 .h(px(caption))
                                 .w_full()
                                 .truncate(),
-                        ),
+                        )
+                        .child(Self::panel_close(path, index, cx)),
                 );
             }
             grid = grid.child(line);

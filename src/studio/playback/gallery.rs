@@ -13,7 +13,7 @@ impl Studio {
             && self
                 .player
                 .as_ref()
-                .is_some_and(|p| !self.preview_group.contains(&p.path) && !self.selected_input(&p.path))
+                .is_some_and(|p| self.source_video.as_ref() != Some(&p.path) && !self.preview_group.contains(&p.path) && !self.selected_input(&p.path))
         {
             self.remember_player();
             self.player = None;
@@ -21,7 +21,7 @@ impl Studio {
         }
     }
 
-    pub(super) fn remember_player(&mut self) {
+    pub(in crate::studio) fn remember_player(&mut self) {
         if let Some(p) = &self.player
             && let Some(item) = self.gallery.get_mut(&p.path)
         {

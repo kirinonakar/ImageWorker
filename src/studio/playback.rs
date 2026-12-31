@@ -1209,6 +1209,7 @@ fn video_source_and_result_tabs() -> Result<()> {
         s.sort_inputs(&second, &still, cx);
         assert_eq!(s.input.as_ref(), Some(&second));
         assert_eq!(s.refs, [still.clone()]);
+        s.input(None, cx);
         s.cat.models[0].id = "pika_h3_flex_ref2va".into();
         s.cat.models[0].family = Family::MiniMaxH3;
         s.open_media(std::slice::from_ref(&clip), cx)?;
@@ -1243,7 +1244,16 @@ fn video_source_and_result_tabs() -> Result<()> {
         s.open_files(&[wav.clone(), other.clone()], cx);
         assert!(s.showing_references());
         assert_eq!(s.input.as_ref(), Some(&wav));
-        assert_eq!(s.refs, [other]);
+        assert_eq!(s.refs, [other.clone()]);
+        s.open_files(std::slice::from_ref(&still), cx);
+        s.open_files(std::slice::from_ref(&clip), cx);
+        assert_eq!(s.selected_media(), [wav.clone(), other.clone(), still.clone(), clip.clone()]);
+        s.deselect_panel(&wav, cx);
+        assert_eq!(s.input.as_ref(), Some(&other));
+        assert_eq!(s.refs, [still.clone(), clip.clone()]);
+        s.deselect_panel(&clip, cx);
+        assert!(s.merge_inputs.is_empty());
+        assert_eq!(s.refs, [still.clone()]);
         Ok(())
     })??;
     Ok(())

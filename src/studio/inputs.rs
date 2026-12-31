@@ -53,7 +53,7 @@ impl Studio {
         let mut recent = 0;
         self.history.retain(|(p, _)| {
             recent += 1;
-            recent <= paths.len().max(12) || self.merge_inputs.contains(p)
+            recent <= paths.len().max(12) || self.merge_inputs.contains(p) || self.preview_group.contains(p)
                 || self.source_video.as_ref() == Some(p) || self.input.as_ref() == Some(p) || self.refs.contains(p)
         });
         self.cut_marks.retain(|p, _| self.history.iter().any(|(h, _)| h == p));
@@ -101,6 +101,7 @@ impl Studio {
     }
 
     pub(super) fn input(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
+        self.remember_player();
         self.source_video = None;
         self.source_seq += 1;
         self.source_frame = None;
@@ -198,64 +199,66 @@ impl Studio {
         cx.notify();
     }
 
+    pub(super) fn selected_media(&self) -> Vec<PathBuf> {
+        if !self.preview_group.is_empty() {
+            return self.preview_group.clone();
+        }
+        self.source_video.iter().chain(&self.input)
+            .chain(self.refs.iter().filter(|_| self.reference())).cloned().collect()
+    }
+
     pub(super) fn open_media(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) -> Result<()> {
-        let mixed = self.mixed_references();
-        // Opening another clip individually should produce the same gallery as
-        // selecting all of the clips together, in the original selection order.
-        let mut combined = Vec::new();
-        if let [next] = paths && film::is_video(next) && self.source
-            && let Some(current) = &self.source_video
-        {
-            if mixed {
-                combined.push(current.clone());
-                combined.extend_from_slice(&self.refs);
-            } else if !self.preview_group.is_empty() {
-                combined.clone_from(&self.preview_group);
-            } else {
-                combined.push(current.clone());
+        if paths.is_empty() { return Ok(()); }
+        let mut selection = if paths.len() == 1 { self.selected_media() } else { Vec::new() };
+        for path in paths {
+            if !film::is_audio(path) && !film::is_video(path) {
+                Self::validate_image(path)?;
             }
-            if !combined.contains(next) {
-                combined.push(next.clone());
+            if paths.len() > 1 || !selection.contains(path) {
+                selection.push(path.clone());
             }
         }
-        let paths = if combined.is_empty() { paths } else { &combined };
-        let Some((first, rest)) = paths.split_first() else {
-            return Ok(());
-        };
-        let videos: Vec<_> = paths.iter().filter(|p| film::is_video(p)).cloned().collect();
-        if mixed {
-            ensure!(self.cat.models[self.current].capabilities().allows_references(rest.len()),
+        if self.mixed_references() {
+            ensure!(self.cat.models[self.current].capabilities().allows_references(selection.len() - 1),
                 "{}", t("참조 파일은 총 12개까지 가능합니다", "Select up to 12 reference files"));
         }
-        if videos.is_empty() && !paths.iter().any(|p| film::is_audio(p)) && !rest.is_empty() && self.reference()
-            && self.cat.models[self.current].capabilities().allows_references(rest.len())
-        {
-            self.set_references(paths.to_vec(), cx)?;
-            self.merge_inputs.clear();
+        self.remember_files(&selection, false);
+        self.apply_media_selection(selection, cx);
+        self.record_files(paths, cx);
+        Ok(())
+    }
+
+    pub(super) fn deselect_panel(&mut self, path: &PathBuf, cx: &mut Context<Self>) {
+        let mut selection = self.selected_media();
+        selection.retain(|p| p != path);
+        self.apply_media_selection(selection, cx);
+        cx.notify();
+    }
+
+    fn apply_media_selection(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.merge_inputs = paths.iter().filter(|p| film::is_video(p)).cloned().collect();
+        let Some((first, rest)) = paths.split_first() else {
+            self.input(None, cx);
+            return;
+        };
+        if self.source_video.as_ref().or(self.input.as_ref()) != Some(first) {
+            self.select_primary(first.clone(), cx);
         } else {
-            self.merge_inputs = videos;
-            self.remember_files(paths, false);
-            let posters: Vec<_> = rest.iter()
-                .filter(|p| film::is_video(p) && !self.thumbs.contains_key(*p))
-                .cloned().collect();
-            if self.merge_inputs.contains(first) {
-                if combined.is_empty() || self.source_video.as_ref() != Some(first) {
-                    self.select_source_video(first.clone(), cx);
-                }
+            self.switch_view(true);
+            self.brush_end();
+            self.painting = false;
+        }
+        self.refs.clear();
+        self.preview_group.clear();
+        if rest.is_empty() {
+            self.status = if self.source_video.is_some() {
+                first.file_name().unwrap_or_default().to_string_lossy().into_owned()
             } else {
-                if !film::is_audio(first) {
-                    Self::validate_image(first)?;
-                }
-                self.input(Some(first.clone()), cx);
-            }
-            if !rest.is_empty() {
-                if mixed {
-                    self.refs = rest.to_vec();
-                } else {
-                    self.preview_group = paths.to_vec();
-                }
-                self.show_reference_status();
-            }
+                self.input_status(first)
+            };
+        } else {
+            let posters: Vec<_> = self.merge_inputs.iter()
+                .filter(|p| *p != first && !self.thumbs.contains_key(*p)).cloned().collect();
             if !posters.is_empty() {
                 let send = self.events.clone();
                 thread::spawn(move || {
@@ -266,9 +269,16 @@ impl Studio {
                     }
                 });
             }
+            let image_refs = self.merge_inputs.is_empty() && !paths.iter().any(|p| film::is_audio(p))
+                && self.reference() && self.cat.models[self.current].capabilities().allows_references(rest.len());
+            if self.mixed_references() || image_refs {
+                self.refs.extend_from_slice(rest);
+            } else {
+                self.preview_group = paths;
+            }
+            self.show_reference_status();
         }
-        self.record_files(paths, cx);
-        Ok(())
+        self.stop_unselected_player();
     }
 
     pub(super) fn sort_inputs(&mut self, from: &PathBuf, to: &PathBuf, cx: &mut Context<Self>) {
@@ -384,33 +394,6 @@ impl Studio {
         }
         Ok(())
     }
-    /// 여러 레퍼런스 이미지를 한 번에 선택했을 때 첫 장을 입력으로 두고 나머지를 보관한다.
-    pub(super) fn set_references(
-        &mut self,
-        paths: Vec<PathBuf>,
-        cx: &mut Context<Self>,
-    ) -> Result<()> {
-        ensure!(
-            !paths.is_empty(),
-            t("이미지를 선택하세요", "Select an image")
-        );
-        if let Some(model) = self.cat.models.get(self.current) {
-            let caps = model.capabilities();
-            ensure!(caps.allows_references(paths.len() - 1), "{}",
-                tr!("추가 입력 이미지는 최대 {}장입니다", "At most {} additional images allowed",
-                    caps.max_references.unwrap_or_default()));
-        }
-        for path in &paths {
-            Self::validate_image(path)?;
-        }
-        self.remember_files(&paths, false);
-        let mut paths = paths.into_iter();
-        let first = paths.next().unwrap();
-        self.input(Some(first), cx);
-        self.refs.extend(paths);
-        self.show_reference_status();
-        Ok(())
-    }
     /// 여러 레퍼런스 선택 상태를 상태 표시줄에 반영한다.
     fn show_reference_status(&mut self) {
         if !self.preview_group.is_empty() {
@@ -444,6 +427,14 @@ impl Studio {
     }
 
     fn change_reference(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if !self.preview_group.is_empty() {
+            if self.preview_group.contains(&path) {
+                self.deselect_panel(&path, cx);
+            } else if let Err(e) = self.open_media(&[path], cx) {
+                self.fail(e);
+            }
+            return;
+        }
         if self.selected_input(&path) {
             if self.refs.is_empty() {
                 self.input(None, cx);

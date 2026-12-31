@@ -110,7 +110,7 @@ impl Studio {
                 let video_result = *kind == HistoryKind::VideoResult;
                 let video = video_result || *kind == HistoryKind::Video;
                 // 선택한 입력과 레퍼런스 이미지 썸네일을 모두 강조한다.
-                let active = self.selected_input(p) || self.active_video() == Some(p);
+                let active = self.selected_input(p) || self.preview_group.contains(p) || self.active_video() == Some(p);
                 let radius = px(6.);
                 let border = px(if active { 3. } else { 1. });
                 let number = self.merge_inputs.iter().position(|v| v == p);
