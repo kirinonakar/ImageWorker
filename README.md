@@ -30,12 +30,6 @@ Open **Settings → Diagnostics** or run `iw doctor` to check the local files, G
 
 ## Image Edit
 
-Choose a model under **Model Settings → Background Removal**. The selection is saved automatically and defaults to RMBG 2.0 when available. Open an image and click **Remove BG** next to **Resize** to save a transparent PNG at the original resolution. Existing transparency is preserved.
-
-- **RMBG 2.0** and **BiRefNet** use the native CUDA backend in iw-sr.dll with cuDNN 9 for CUDA 13. Install either `RMBG/RMBG2.safetensors` or `RMBG/BiRefNet-general-epoch_244.pth`.
-- **RMBG 3.0** uses the native Fibo2 CUDA engine in stable-diffusion.dll. NVFP4 weights stay packed in ggml blocks for native Blackwell W4A4 matrix multiplication. The first image loads the models, and subsequent images reuse them until the worker exits or switches models.
-- Install one of `RMBG/RMBG-3.0-fp8.safetensors`, `RMBG/RMBG-3.0-nvfp4.safetensors`, or `RMBG/rmbg3_int8_convrot.safetensors` together with both `text_encoders/qwen3vl_4b_int8_convrot.safetensors` and `vae/flux2-vae.safetensors` under the model folder.
-
 Editing works on the whole image, a rectangle, or a painted mask.
 
 ### Input
@@ -125,6 +119,10 @@ In **Kandinsky VSR**, **FILM**, and **Background Removal**, click any weight fil
 - Enable **Hires fix 1.5×** in the SDXL or SD 1.5 settings. The second pass uses nearest-exact latent upscaling, 20 steps, CFG 5 and denoising strength 0.6 with the selected sampler and scheduler.
 
 - The CUDA backend in `iw-sr.dll` also supports FP32 x4 safetensors and PyTorch ZIP PTH checkpoints (bare weights, `params_ema`, `params`, or `state_dict`) for 4xNomos8kDAT (8×32 windows) and Real_HAT_GAN_sharper / Real_HAT_GAN_SRx4 (16×16 windows). These 180-channel, six-group models use cuBLAS and require the CUDA/cuDNN build. Images and individual video frames use overlapping tiles when needed. A custom scale resizes the 4× result with Lanczos. No Python runtime or weight conversion is required.
+
+### Background removal
+
+Choose **RMBG 2.0**, **RMBG 3.0**, or **BiRefNet** under **Model Settings → Background Removal**. Open an image and click **Remove BG** next to **Resize** to save a transparent PNG at the original resolution. Existing transparency is preserved.
 
 ### Video upscaling
 

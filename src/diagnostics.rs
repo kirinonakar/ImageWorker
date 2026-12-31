@@ -54,7 +54,8 @@ pub fn report_with_config(cfg: &Config, error: Option<&anyhow::Error>) -> String
             check(path.is_file(), path.display().to_string());
         }
     }
-    let cuda = crate::cuda::runtime_dir(&cfg.cuda);
+    let dirs = crate::cuda::runtime_dirs(&cfg.cuda);
+    let cuda = &dirs[0];
     match crate::sysmon::available_vram() {
         Some(bytes) => check(
             true,
@@ -91,6 +92,17 @@ pub fn report_with_config(cfg: &Config, error: Option<&anyhow::Error>) -> String
         result.is_ok(),
         format!("{detail} · {} + PATH", cuda.display()),
     );
+    let cudnn = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.to_owned()))
+        .into_iter()
+        .chain(dirs)
+        .map(|dir| dir.join("cudnn64_9.dll"))
+        .find(|path| path.is_file());
+    match cudnn {
+        Some(path) => check(true, format!("cuDNN · {}", path.display())),
+        None => check(false, format!("cuDNN · cudnn64_9.dll {}", t("찾을 수 없음", "not found"))),
+    }
     for tool in ["ffmpeg", "ffprobe"] {
         let result = probe(Command::new(tool).arg("-version"));
         let note = result
