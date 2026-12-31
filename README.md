@@ -34,17 +34,11 @@ Editing works on the whole image, a rectangle, or a painted mask.
 
 ### Input
 
-- Use **Open file** or drag an image (PNG, JPEG, WebP, AVIF, or GIF) or video onto the window. Animated GIF, WebP and AVIF files open as videos for video editing, upscaling and interpolation. Still images keep their usual image controls. Video filters process one loop and use the average frame rate for variable delays.
-- Opening or dropping files replaces the selection. Hold **Ctrl** when clicking **Open file** or dropping files to add them to the current selection.
-- Open or drop a UTF-8 `.txt` or `.md` file to replace the main prompt with its contents.
-- In the sidebar, **Output format** has independent **Image** and **Video** rows. Collapse the section to see both choices in the header. The app remembers the selections and collapsed state. A saved model preset or workflow can restore its own format.
-- For video generation, open a video such as MP4, MOV, MKV or WebM as input. FL2VA and LTX 2.5 take the first and last frames. Wan I2V takes the first frame. The same rules apply to CLI `--input` and MCP `input`.
-- Pika/MiniMax-H3 REF2VA accepts up to **12 files total**. Open images, videos and audio together or Ctrl-click thumbnails to change the selection. Drag to reorder. Each video and audio tile has a play button and seek bar. Starting another tile pauses the previous one. **Merge** combines only the selected videos in order.
-- Use `-i scene.png --ref first.mp4 --ref second.mp4 --ref voice.wav --ref ambience.flac` in the CLI. In Batch or MCP use `input` and the ordered `refs` array. Number images and videos separately as `<Picture 1>`, `<Video 1>`, etc. Audio numbering starts at `<Audio 1>` with embedded tracks in video order, followed by standalone audio files. Embedded tracks do not count against the file limit.
-- REF2VA samples each video evenly across the full clip, including both endpoints. The smaller of the output frame count and the clip length at 24 fps is rounded down to 5 + 17n frames. The first embedded audio track, if present, is automatically supplied at 32 kHz stereo, with tempo adjusted to the sampled reference duration. The model generates new audio. Requires FFmpeg and ffprobe. The worker checks H.264/HEVC packet timestamps for a uniform presentation grid and falls back to decoded frame timestamps when it cannot verify one. It caches the most recent clip’s timeline and decodes audio alongside video.
-- For image models, **Match Input Size** applies the closest supported resolution to the source image. For video models, **Match Input Aspect Ratio** keeps the selected MP and fits the primary input's aspect ratio, subject to model alignment and video size limits.
-- **Source** and **Result** keep the same zoom level and pan position when you switch. **☑ Frame** hides or shows the selection rectangle.
-- Right-click drag pans the image, and the mouse wheel zooms around the cursor.
+- Click **Open file** or drag files onto the window. This replaces the selection. Hold **Ctrl** to add files.
+- Ctrl-click thumbnails to select or deselect files. Drag thumbnails to reorder them.
+- **Load a prompt** by opening or dropping a UTF-8 `.txt` or `.md` file. Its contents replace the main prompt.
+- **Video input** includes animated GIF, WebP and AVIF files. FL2VA and LTX 2.5 use the first and last frames. Wan I2V uses the first frame.
+- **Pika/MiniMax-H3 REF2VA** accepts up to **12 images, videos and audio files combined**. It samples each full clip and includes its first audio track automatically. Requires FFmpeg and ffprobe.
 
 ### Merge and cut videos
 
@@ -52,6 +46,10 @@ Editing works on the whole image, a rectangle, or a painted mask.
 - **Cut** — Set **A** and **B** at the start and end positions. Playback stays within that range. Click **Cut** to save it as a new MP4.
 
 ### Canvas and resolution
+
+- Right-drag to pan and scroll to zoom. **Source** and **Result** share the same view. Toggle **Frame** to show or hide the selection.
+- **Match Input Size** picks the closest supported image size. **Match Input Aspect Ratio** fits video to the primary input's aspect ratio at the selected megapixel setting, within model limits.
+- Set image and video formats separately under **Output format**.
 
 Rectangle coordinates refer to the requested size. Image-to-image generation fits the source inside that size, extends its edges to the model grid, and removes the padding before compositing or upscaling. The saved dimensions can be smaller when the aspect ratios differ. Region and mask edits are composited back onto the source image at its original resolution, so the saved file keeps the source pixel size and aspect ratio. Matching the output size to the input keeps the canvas aligned with it.
 
@@ -145,6 +143,8 @@ Open or drop a video (MP4, MOV, MKV, WebM, AVI and others), or select a generate
 Select **Options → Model settings → FILM 2×** to verify or download the weights (138 MB). New installations use `etcs/film_net_fp32.pt`. When cuDNN 9 and `iw-sr.dll` are available, FILM reuses each frame’s GPU feature pyramid for the next pair and uses FP16 convolutions with FP32 flow accumulation. Midpoints may differ slightly from GGML. Original RGB frames are passed through unchanged before encoding. The worker falls back to GGML CUDA in `stable-diffusion.dll` if initialization fails, the padded input exceeds 4,194,304 pixels, or available VRAM is insufficient. Set `IW_FILM_CUDNN=0` to force GGML. It requires FFmpeg and ffprobe on PATH and the original [`film_net_fp32.pt`](https://github.com/dajes/frame-interpolation-pytorch/releases/download/v1.0.0/film_net_fp32.pt). ImageWorker searches the selected **Model Folder**, checking `etcs`, `vfi`, `film`, `checkpoints/film` and the root first, then all subfolders.
 
 ## CLI
+
+For REF2VA, use `-i scene.png --ref first.mp4 --ref voice.wav` or pass `input` and ordered `refs` in Batch or MCP. Number each media type separately starting at `<Picture 1>`, `<Video 1>` and `<Audio 1>`. Embedded audio tracks come first in video order and do not count toward the 12-file limit.
 
 Run from the distribution folder in PowerShell. `--root` temporarily overrides the model folder and `--output-dir` the output folder for that invocation. The `IMAGEWORKER_HOME` environment variable changes where settings and default outputs are stored.
 
