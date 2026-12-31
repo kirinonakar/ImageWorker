@@ -80,6 +80,31 @@ fn video_generation_inputs() -> Result<()> {
 }
 
 #[test]
+fn enhance_video_sound_and_reference_tags() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let mut cat = h3_workflow_catalog(root)?;
+    cat.moss_llm = Some(root.join("encoder"));
+    cat.moss_tokenizer = Some(root.join("tokenizer"));
+    let model = cat.find(PIKA_REF)?;
+    let mixed = cat.enhance_with_input(
+        "use <Audio 1>", 0., model, Some(&root.join("voice.wav")),
+        &[root.join("a.mp4"), root.join("b.png"), root.join("c.mp4")], None,
+    )?;
+    assert!(mixed.prompt.starts_with("use <Audio 1>"));
+    assert!(mixed.prompt.contains("<Video 1>, <Picture 1>, <Video 2>"));
+    assert!(mixed.system.contains("Preserve supplied dialogue"));
+    let mut video = model.clone();
+    for family in [crate::Family::Ltx25, crate::Family::Wan22] {
+        video.family = family;
+        let job = cat.enhance_with_input("rain", 0., &video, None, &[], None)?;
+        assert_eq!(job.system.contains("Sound and speech"), family == crate::Family::Ltx25);
+        assert_eq!(job.system.contains("silent video"), family == crate::Family::Wan22);
+    }
+    Ok(())
+}
+
+#[test]
 fn h3_endpoints_and_references_are_distinct() -> Result<()> {
     use image::{Rgb, RgbImage};
     let dir = tempfile::tempdir()?;
@@ -163,10 +188,35 @@ fn h3_endpoints_and_references_are_distinct() -> Result<()> {
         let enhance = cat.enhance_with_input("transition", 0., m, Some(&first), end, None)?;
         assert_eq!(enhance.images, [first.clone(), last.clone()]);
         assert_eq!(
-            enhance.system.contains("opening frame and the second"),
+            enhance.system.contains("ending frame in image 2"),
             endpoints
         );
+        assert!(enhance.system.contains("Sound and speech"));
+        if endpoints {
+            assert!(enhance.prompt.contains("image 1, image 2."));
+        } else {
+            assert!(enhance.prompt.contains("<Picture 1>, <Picture 2>"));
+        }
     }
-    assert!(!cat.find(PH3)?.accepts_end_frame());
+    let edit = cat.find(PH3)?;
+    assert!(!edit.accepts_end_frame());
+    let plain = cat.enhance_with_input("draw", 0., edit, None, &[], None)?;
+    assert_eq!(plain.prompt, "draw");
+    assert_eq!(plain.system, EnhanceMode::Generate.system_prompt());
+    let single = cat.enhance_with_input("edit", 0., edit, Some(&first), &[], None)?;
+    assert!(single.prompt.contains("image 1."));
+    assert!(!single.prompt.contains("image 2"));
+    let selected = cat.enhance_with_input(
+        "edit", 0., edit, Some(&first), &[root.join("audio.wav"), last],
+        Some([0.25, 0., 0.5, 1.]),
+    )?;
+    assert!(selected.prompt.contains("image 1, image 2."));
+    assert!(!selected.prompt.contains("image 3"));
+    assert!(selected.system.contains("close-up"));
+    let pictures = media::enhance_pixels(&selected)?;
+    assert_eq!(pictures.len(), 3);
+    assert_eq!(pictures[0][(64, 32)], red);
+    assert_eq!(pictures[1][(32, 64)], blue);
+    assert_eq!(pictures[2][(0, 0)], red);
     Ok(())
 }

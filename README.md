@@ -212,7 +212,7 @@ Supports image and video generation, editing, upscaling, frame interpolation, an
 
 `models` lists each model's ID, family, missing files, output type and input modes. The `edit` flag matches the studio's edit badge for reference-image and inpaint models. Check `inputs` for supported input modes. Call `model_details` with `{"model":"<id>"}` for one model's defaults, current settings and capabilities. `max_references` counts additional files after `input` (null means no fixed limit). `dimension_multiple` is the required alignment and `preferred_dimension_multiple` is the suggested grid.
 
-When MCP and the GUI share an ImageWorker home, new requests use the latest saved presets, model folder, output folder and CUDA path. Model queries and generation rescan the catalog for new files. Passing `--root` or `--output-dir` pins the corresponding folder. Queued jobs keep their submitted settings and paths. If a generation worker fails to respond within 30 seconds of cancellation, ImageWorker terminates it.
+When MCP and the GUI share an ImageWorker home, new requests use the latest saved presets, model folder, output folder and CUDA path. Model queries and generation rescan the catalog for new files. Passing `--root` or `--output-dir` pins the corresponding folder. Queued jobs keep their submitted settings and paths. If a generation worker fails to respond within 60 seconds of cancellation, ImageWorker terminates it.
 
 Video generation returns a background job ID by default. Images and filters on local paths run synchronously by default. An explicit `background` overrides these defaults. To queue a pipeline without waiting between stages, use the actual IDs returned in the same MCP session in place of the examples below.
 

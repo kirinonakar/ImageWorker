@@ -154,7 +154,7 @@ fn forward_cancel(
                 let grace = if upscaling.load(Ordering::Relaxed) {
                     Duration::from_millis(300)
                 } else {
-                    Duration::from_secs(30)
+                    Duration::from_secs(60)
                 };
                 if start.elapsed() >= grace {
                     let _ = child.kill();
@@ -418,7 +418,7 @@ fn cancel_generation_without_progress() -> Result<()> {
 fn cancel_silent_worker(upscale: bool, test: &str) -> Result<()> {
     const CHILD: &str = "IW_SILENT_UPSCALE_TEST";
     if std::env::var_os(CHILD).is_some() {
-        thread::sleep(Duration::from_secs(45));
+        thread::sleep(Duration::from_secs(75));
         return Ok(());
     }
     let mut child = Command::new(std::env::current_exe()?)
@@ -447,9 +447,9 @@ fn cancel_silent_worker(upscale: bool, test: &str) -> Result<()> {
     });
     assert_eq!(error.to_string(), crate::tr!("취소됨", "Cancelled"));
     if !upscale {
-        assert!(start.elapsed() >= Duration::from_secs(30));
+        assert!(start.elapsed() >= Duration::from_secs(60));
     }
-    assert!(start.elapsed() < Duration::from_secs(if upscale { 3 } else { 35 }));
+    assert!(start.elapsed() < Duration::from_secs(if upscale { 3 } else { 65 }));
     assert!(!session.active());
     Ok(())
 }

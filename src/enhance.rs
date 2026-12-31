@@ -69,7 +69,7 @@ pub const ENHANCE_T2V_PROMPT: &str = r#"You turn a user's idea into one detailed
 Keep the request
 - Keep everything the user specified: character name, subjects, counts, actions, relationships, medium, style, mood, colors and anything they excluded. Never contradict or drop it.
 - Fill in what they left open with concrete visual choices: setting, composition and framing, viewpoint, lighting, materials and textures, color palette, and the artistic medium.
-- Describe only what can be seen in the clip. Leave out smells, backstory and intentions, and include sounds only when the user asked for them.
+- Describe the scene and action directly. Leave out smells, backstory and intentions.
 - Do not invent real-world facts the user did not give, such as specific dates, prices, names or specifications.
 
 Motion
@@ -97,7 +97,7 @@ Keep the request
 - Keep everything the user specified: character name, subjects, counts, actions, relationships, medium, style, mood, colors and anything they excluded. Never contradict or drop it.
 - The supplied image is the first frame. Describe the subject as it already appears there and keep its identity, clothing, colors, framing and background consistent across the clip.
 - Fill in what they left open with concrete choices of movement, camera motion, lighting changes and atmosphere.
-- Describe only what can be seen in the clip. Leave out smells, backstory and intentions, and include sounds only when the user asked for them.
+- Describe the scene and action directly. Leave out smells, backstory and intentions.
 - Do not invent real-world facts the user did not give, such as specific dates, prices, names or specifications.
 
 Motion
@@ -126,7 +126,7 @@ Keep the request
 - Treat the reference images as the source for each subject's identity, appearance, outfit and props. Describe those subjects consistently and never swap or merge their features.
 - Name which reference supplies which subject, object or style when the user provided several.
 - Fill in what they left open with concrete visual choices: setting, composition and framing, viewpoint, lighting, materials and textures, color palette, and the artistic medium.
-- Describe only what can be seen in the clip. Leave out smells, backstory and intentions, and include sounds only when the user asked for them.
+- Describe the scene and action directly. Leave out smells, backstory and intentions.
 - Do not invent real-world facts the user did not give, such as specific dates, prices, names or specifications.
 
 Motion
@@ -159,6 +159,58 @@ pub enum EnhanceMode {
     ReferenceToVideo,
 }
 impl EnhanceMode {
+    pub(crate) fn append_audio_guidance(self, job: &mut crate::TextJob) {
+        job.system.push_str(r#"
+
+Sound and speech
+- Unless silence is requested, weave specific ambient sound and synchronized effects into the action. Respect exclusions. Do not add music unless requested.
+- When speech is requested or clearly implied, identify the speaker, language, delivery and timing. Match visible lips to the line. Preserve supplied dialogue verbatim in double quotes in its original language, even in English prose. If no words are supplied, write one short natural line in the requested language or the user's language. Never invent speech for a quiet scene.
+- Keep speech audible over background sound. Spoken words are audio only. Do not add subtitles, captions or on-screen dialogue unless requested."#);
+        if self == Self::ReferenceToVideo {
+            job.system.push_str(" Preserve the user's exact <Audio N> tags and their assigned voices or sounds. You cannot hear the tracks. Do not invent a transcript or reference numbers.");
+        }
+        job.prompt.push_str("\n\nInclude scene-appropriate sound unless silence is requested. For speech, have the person performing the speaking action (including a greeting) say the line to the intended listener. Keep their exact words and language, or supply a short line in the user's language if unspecified.");
+    }
+
+    pub(crate) fn append_image_guidance(self, job: &mut crate::TextJob) {
+        let count = job.images.len();
+        let labels = (1..=count)
+            .map(|i| format!("image {i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        job.system.push_str("\n\nGround the caption in the supplied pictures. Attach each image label directly to the visible subject, feature or frame it supplies. Preserve the user's assignments and numbering. Never render labels as artwork text or give a separate list.");
+        if self == Self::ReferenceToVideo {
+            let (mut videos, mut stills) = (0, 0);
+            let tags = job.images.iter().map(|path| {
+                if crate::film::is_video(path) {
+                    videos += 1;
+                    format!("<Video {videos}>")
+                } else {
+                    stills += 1;
+                    format!("<Picture {stills}>")
+                }
+            }).collect::<Vec<_>>().join(", ");
+            job.prompt.push_str(&format!(
+                "\n\nIdentify each subject or style by its exact source tag. The visual inputs in display order correspond to these tags, respectively: {tags}. Video previews show only the first frame."
+            ));
+            return;
+        }
+        job.system.push_str(match self {
+            Self::Edit => " Identify the edit target in the opening sentence. By default image 1 is the base. Attribute any borrowed details to their source and preserve unrelated details.",
+            Self::ImageToVideo if count == 2 => " Start from the opening frame in image 1 and describe the requested transition to the ending frame in image 2.",
+            Self::ImageToVideo => " Describe the motion starting from the first frame in image 1.",
+            _ => return,
+        });
+        if job.region.is_some() {
+            job.system.push_str(" The final picture is a close-up of the selected area in image 1. Apply the edit there without mentioning or numbering the close-up.");
+        }
+        // The vision encoder prefixes each attachment with "Picture N". Remind
+        // the model of the output spelling after those prefixes and the request.
+        job.prompt.push_str(&format!(
+            "\n\nIn your opening sentence explicitly name the source of each element using all of these exact lowercase labels: {labels}. Use the pattern 'the [specific visible element] from image 1' for each source, changing the number to match its Picture number. Keep additions distinct from replacements. Use no other image numbers."
+        ));
+    }
+
     pub fn system_prompt(self) -> &'static str {
         match self {
             Self::Generate => ENHANCE_SYSTEM_PROMPT,

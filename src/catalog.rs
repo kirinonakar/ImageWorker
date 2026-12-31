@@ -73,7 +73,8 @@ impl Catalog {
         refs: &[PathBuf],
         region: Option<[f32; 4]>,
     ) -> Result<TextJob> {
-        let mut job = self.enhance_job(prompt, vram, model.enhance_mode(input.is_some()))?;
+        let mode = model.enhance_mode(input.is_some());
+        let mut job = self.enhance_job(prompt, vram, mode)?;
         if let Some(primary) = input {
             job.images.extend(std::iter::once(primary)
                 .chain(refs.iter().filter(|_| model.multiple_inputs()).map(PathBuf::as_path))
@@ -84,14 +85,12 @@ impl Catalog {
             if !model.video() {
                 job.region = region;
             }
-            if model.accepts_end_frame() && job.images.len() == 2 {
-                job.system.push_str("\nThe first image is the opening frame and the second is the ending frame. Describe the requested transition in that order, grounded in the visible images.");
-            } else {
-                job.system.push_str("\nThe supplied images are the visual references, in order. Ground your caption in what is actually visible and prioritize the user's requested change; don't invent unrequested differences.");
-            }
-            if job.region.is_some() {
-                job.system.push_str(" The last image is a close-up of the selected area in the first image, not another reference: apply the requested edit there.");
-            }
+            mode.append_image_guidance(&mut job);
+        }
+        if model.capabilities().supports_audio {
+            mode.append_audio_guidance(&mut job);
+        } else if model.video() {
+            job.system.push_str("\nThis model produces silent video. Show visible actions and lip movements without adding soundtrack cues or subtitles unless requested.");
         }
         job.validate_images()?;
         Ok(job)
