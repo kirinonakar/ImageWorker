@@ -530,6 +530,7 @@ impl Studio {
                             ))),
                     ),
             )
+            .child(label(self.cfg.root.display().to_string()).flex_none())
             .child(self.combinations_panel(editor, cx))
     }
 
@@ -788,6 +789,13 @@ impl Studio {
                 )
             })
             .child(editor.list_scroll.wrap(list));
+        let layout = |form| {
+            row()
+                .flex_1()
+                .min_h_0()
+                .child(list)
+                .child(editor.form_scroll.wrap(form).h_full())
+        };
         let upscale = editor.package == Some(Package::Upscalers);
         let special_form = if editor.show_enhance {
             Some(self.enhance_form(editor, cat, cx))
@@ -797,17 +805,7 @@ impl Studio {
             })
         };
         if let Some(form) = special_form {
-            return column()
-                .flex_1()
-                .min_h_0()
-                .child(label(self.cfg.root.display().to_string()))
-                .child(
-                    row()
-                        .flex_1()
-                        .min_h_0()
-                        .child(list)
-                        .child(editor.form_scroll.wrap(form).h_full()),
-                );
+            return layout(form);
         }
         let id = editor.file_group();
         let heading = if upscale {
@@ -829,11 +827,14 @@ impl Studio {
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(heading.to_owned()),
-            );
+            )
+            .child(label(t(
+                "파일명을 눌러 모델 폴더에서 선택하세요. 자동을 누르면 기본 조합으로 돌아갑니다.",
+                "Click a filename to browse the model folder. Auto restores default matching.",
+            )));
         let mut extra = Vec::new();
         if upscale {
             form = form
-                .child(label(self.cfg.root.display().to_string()))
                 .child(row().flex_none().child(
                     button(ADD_UPSCALER, t("파일 추가…", "Add file…"), true).on_click(
                         cx.listener(|s, _, _, cx| s.pick_component(ADD_UPSCALER.into(), cx)),
@@ -955,20 +956,7 @@ impl Studio {
                 }
             }
         }
-        column()
-            .flex_1()
-            .min_h_0()
-            .child(label(t(
-                "파일명을 눌러 모델 폴더에서 선택하세요. 자동을 누르면 기본 조합으로 돌아갑니다.",
-                "Click a filename to browse the model folder. Auto restores default matching.",
-            )))
-            .child(
-                row()
-                    .flex_1()
-                    .min_h_0()
-                    .child(list)
-                    .child(editor.form_scroll.wrap(form).h_full()),
-            )
+        layout(form)
     }
 
     fn component_rows(

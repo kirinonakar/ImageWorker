@@ -13,10 +13,16 @@ An image and video generation app for Windows x64, built with Rust + GPUI. Infer
  - Image and video upscaling, FILM, and background removal share the same CUDA path. Workers search the selected runtime folder first, then (if cuDNN is absent there) the highest cuDNN 9 version installed under `%ProgramFiles%\NVIDIA\CUDNN\v9.*\bin\13.*\x64`, then PATH. The accelerated backends check that cuDNN was built for CUDA 13. Changing the CUDA path takes effect on the next job.
 2. The default model folder is `D:\ComfyUI_windows_portable\ComfyUI\models`. Change it with **Model Folder** in the toolbar, or reselect the same folder to rescan. Model families are identified by file and folder names, so renaming files may change the reported list or pairings.
 3. Click a model name on the left to search for models. Click ☆ to pin a favorite above the other matching models, or ★ to unpin it. Favorites are saved in settings.json. **Save Model Settings** and **Restore Defaults** apply only to the current model. Enter `auto` for the sampler or scheduler to let the engine choose. A seed of `-1` is random. In sequential generation, the seed increments by 1 per image.
-4. Enter a prompt and press **Generate** or `Ctrl+Enter`. Enable **Enhance** to rewrite the prompt locally before generation, or click **Enhance now** to review it first. Click **Queue** while the prompt is being expanded to generate with the finished prompt and the settings selected at that click. With an input image selected, Enhance reads its pixels and the active model's additional references, in order; a region selection also supplies a close-up.
+4. Enter a prompt and press **Generate** or `Ctrl+Enter`. See [Prompt Enhance](#prompt-enhance) for optional prompt rewriting.
 5. Outputs are saved to `output` next to the executable by default; change this with **Output Folder**. Click a thumbnail at the bottom to use it as the input for the next edit. Press `F11` to maximize or restore the window.
 6. Enter the image size in megapixels and pick an aspect ratio. **Landscape** follows the longer side; click it to swap width and height. Resize and image presets use whole pixels. Video dimensions are even. You can also enter a custom ratio such as `16:9` or `2.35`. See [Image Edit](#image-edit) for inputs, regions, masks, and brushes.
 7. Add multiple LoRAs and set individual strengths. For Wan 2.2, enable **High** for high-noise LoRAs. Pick LoRAs that match the model.
+
+## Prompt Enhance
+
+Enable **Enhance** to rewrite prompts locally before generation, or click **Enhance now** to review the result first. Choose the encoder under **Model Settings → Prompt Enhance** and click **Save**.
+
+ImageWorker adapts the wording to the selected model. Anima combines tags and prose, SDXL and SD 1.5 use tags, and other models use natural language. For edits, Enhance uses the input image, references and selected region to describe the change or the finished image.
 
 ## Diagnostics
 
@@ -30,20 +36,7 @@ Choose a model under **Model Settings → Background Removal**. The selection is
 - **RMBG 3.0** uses the native Fibo2 CUDA engine in stable-diffusion.dll. NVFP4 weights stay packed in ggml blocks for native Blackwell W4A4 matrix multiplication. The first image loads the models, and subsequent images reuse them until the worker exits or switches models.
 - Install one of `RMBG/RMBG-3.0-fp8.safetensors`, `RMBG/RMBG-3.0-nvfp4.safetensors`, or `RMBG/rmbg3_int8_convrot.safetensors` together with both `text_encoders/qwen3vl_4b_int8_convrot.safetensors` and `vae/flux2-vae.safetensors` under the model folder.
 
-Choose **Model settings → Prompt Enhance** and save to use a specific installed encoder for both automatic Enhance and Enhance now. Without a saved selection, the first available model is highlighted. ImageWorker prefers MOSS Image Qwen3.5 9B INT8, then the FLUX.3 and P-H3 Image W4A8 prompt upsamplers, in that order. ImageWorker searches `text_encoders` and `clip` recursively. Use **Add file** for compatible Qwen3.5 9B weights (.safetensors or .gguf) under the model folder. Click a filename to replace it or a model name to select it. Remove keeps the file on disk. Reset restores discovery and the default selection. Save applies the changes. This setting leaves the MOSS Image generation encoder unchanged.
-
-Editing works on the whole image, a rectangle, or a painted mask. **Enhance** uses the selected image model and input type. Use **Enhance now** to check the result, especially character names, weights and literal artwork text. The local encoder adapts the following prompt conventions. It does not use the vendors' hosted rewriting services.
-
-| Image model | Text to image | With input images |
-| --- | --- | --- |
-| [Anima](https://huggingface.co/circlestone-labs/Anima#prompting) | Ordered tags, with prose for complex actions and relationships | Natural caption of the desired appearance and pose |
-| [MOSS Image](https://github.com/OpenMOSS/MOSS-Image/blob/main/skills/moss-image-prompt-enhancer/SKILL.md) | A scene caption with spatial descriptions, reading order and quoted copy | Caption of the changed canvas or selected region |
-| [Qwen Image 2.1](https://github.com/QwenLM/Qwen-Image-2.1/tree/main/prompt_rewrite) | A detailed paragraph describing the finished image | Describe the change, how it fits and what stays consistent. Multiple inputs use `<image1>`, `<image2>`, etc. |
-| [MiniMax H3 Image](https://github.com/MiniMax-AI/MiniMax-H3-Image/blob/main/skills/h3-image-prompt-writing/SKILL.md) | Overall layout and subject relationships before styling and lettering | Describe the sources, resulting composition and changed details. Multiple inputs use `<Picture 1>`, `<Picture 2>`, etc. |
-| SD 1.5 and SDXL | Weighted tags and short phrases | Describe the desired appearance, starting with the changed subject |
-| Other image models | Natural descriptions with layout guidance for Ideogram | Reference models receive edit instructions. Canvas models receive descriptions of the intended result. |
-
-A selection close-up guides the rewrite and does not count as an additional reference. The image size and sampling settings remain under your control.
+Editing works on the whole image, a rectangle, or a painted mask.
 
 ### Input
 
