@@ -2,7 +2,7 @@ use super::*;
 
 #[derive(Clone, Copy)]
 pub(super) enum Pick {
-    Image(bool),
+    Image { mask: bool, append: bool },
     Root,
     Output,
     Cuda,
@@ -157,8 +157,8 @@ impl Studio {
         }
     }
 
-    pub(super) fn open(&mut self, mask: bool, cx: &mut Context<Self>) {
-        self.pick(Pick::Image(mask), cx)
+    pub(super) fn open(&mut self, append: bool, cx: &mut Context<Self>) {
+        self.pick(Pick::Image { mask: false, append }, cx)
     }
     pub(super) fn validate_image(path: &std::path::Path) -> Result<()> {
         let ext = path
@@ -177,7 +177,7 @@ impl Studio {
         );
         Ok(())
     }
-    pub(super) fn open_files(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+    pub(super) fn open_files(&mut self, paths: &[PathBuf], append: bool, cx: &mut Context<Self>) {
         let mut media = Vec::new();
         let mut prompt = None;
         for path in paths {
@@ -187,7 +187,7 @@ impl Studio {
                 media.push(path.clone());
             }
         }
-        if let Err(e) = self.open_media(&media, cx) {
+        if let Err(e) = self.open_media(&media, append, cx) {
             self.fail(e);
         }
         if let Some(path) = prompt {
@@ -207,13 +207,20 @@ impl Studio {
             .chain(self.refs.iter().filter(|_| self.reference())).cloned().collect()
     }
 
-    pub(super) fn open_media(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) -> Result<()> {
+    pub(super) fn open_media(&mut self, paths: &[PathBuf], append: bool, cx: &mut Context<Self>) -> Result<()> {
         if paths.is_empty() { return Ok(()); }
-        let mut selection = Vec::with_capacity(paths.len());
+        let mut incoming = Vec::with_capacity(paths.len());
         for path in paths {
             if !film::is_audio(path) && !film::is_video(path) {
                 Self::validate_image(path)?;
             }
+            if !incoming.contains(path) {
+                incoming.push(path.clone());
+            }
+        }
+        // Reference order and newest-first thumbnail order are independent.
+        let mut selection = if append { self.selected_media() } else { Vec::new() };
+        for path in &incoming {
             if !selection.contains(path) {
                 selection.push(path.clone());
             }
@@ -222,7 +229,7 @@ impl Studio {
             ensure!(self.cat.models[self.current].capabilities().allows_references(selection.len() - 1),
                 "{}", t("참조 파일은 총 12개까지 가능합니다", "Select up to 12 reference files"));
         }
-        self.remember_files(&selection, false);
+        self.remember_files(&incoming, false);
         self.history_scroll.set_offset(Default::default());
         self.apply_media_selection(selection, cx);
         self.record_files(paths, cx);
@@ -490,7 +497,7 @@ impl Studio {
     }
     // Native dialogs run on their own thread; blocking here re-enters the app loop and crashes.
     pub(super) fn pick(&mut self, kind: Pick, cx: &mut Context<Self>) {
-        let image = matches!(kind, Pick::Image(_));
+        let image = matches!(kind, Pick::Image { .. });
         if !image && !self.cfg_ready {
             self.fail(anyhow::anyhow!(t(
                 "settings.json을 읽을 수 없어 경로를 변경할 수 없습니다",
@@ -499,7 +506,7 @@ impl Studio {
             cx.notify();
             return;
         }
-        let multiple = matches!(kind, Pick::Image(false));
+        let multiple = matches!(kind, Pick::Image { mask: false, .. });
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: image,
             directories: !image,
@@ -517,13 +524,13 @@ impl Studio {
                 Err(_) => return,
             };
             let _ = this.update(cx, |s, cx| {
-                if matches!(kind, Pick::Image(false)) {
-                    s.open_files(&picked, cx);
+                if let Pick::Image { mask: false, append } = kind {
+                    s.open_files(&picked, append, cx);
                     return;
                 }
                 let path = picked.pop().unwrap();
                 match kind {
-                    Pick::Image(mask) => {
+                    Pick::Image { mask, .. } => {
                         if let Err(e) = s.set_image(path, mask, cx) {
                             s.fail(e)
                         }

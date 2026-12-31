@@ -89,7 +89,7 @@ impl Studio {
                     )))
                     .child(
                         button("open-center", t("파일 열기", "Open file"), false)
-                            .on_click(cx.listener(|s, _, _, cx| s.open(false, cx))),
+                            .on_click(cx.listener(|s, e: &ClickEvent, _, cx| s.open(e.modifiers().control, cx))),
                     ),
             );
         };

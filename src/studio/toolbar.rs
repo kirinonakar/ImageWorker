@@ -132,7 +132,7 @@ impl Studio {
             .item(
                 ICON,
                 icon_button("open", "\u{E8E5}", t("파일 열기", "Open file"))
-                    .on_click(cx.listener(|s, _, _, cx| s.open(false, cx))),
+                    .on_click(cx.listener(|s, e: &ClickEvent, _, cx| s.open(e.modifiers().control, cx))),
             )
             .item(
                 ICON,

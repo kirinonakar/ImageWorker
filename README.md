@@ -35,6 +35,7 @@ Editing works on the whole image, a rectangle, or a painted mask. For edit model
 ### Input
 
 - Use **Open file** or drag an image (PNG, JPEG, WebP, AVIF, or GIF) or video onto the window. Animated GIF, WebP and AVIF files open as videos for video editing, upscaling and interpolation. Still images keep their usual image controls. Video filters process one loop and use the average frame rate for variable delays.
+- Opening or dropping files replaces the selection. Hold **Ctrl** when clicking **Open file** or dropping files to add them to the current selection.
 - Open or drop a UTF-8 `.txt` or `.md` file to replace the main prompt with its contents.
 - In the sidebar, **Output format** has independent **Image** and **Video** rows. Collapse the section to see both choices in the header. The app remembers the selections and collapsed state. A saved model preset or workflow can restore its own format.
 - For video generation, open a video such as MP4, MOV, MKV or WebM as input. FL2VA and LTX 2.5 take the first and last frames. Wan I2V takes the first frame. The same rules apply to CLI `--input` and MCP `input`.

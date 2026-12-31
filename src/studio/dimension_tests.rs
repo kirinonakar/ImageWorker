@@ -436,15 +436,20 @@ fn replace_mixed_panels_and_deselect_by_click() -> Result<()> {
     handle.update(&mut app, |s, _, cx| {
         s.cfg_ready = false;
         s.cat.models.clear();
-        s.open_files(&[picture.clone(), clip.clone()], cx);
+        s.open_files(&[picture.clone(), clip.clone()], false, cx);
         s.history_scroll.set_offset(point(px(-120.), px(0.)));
-        s.open_files(&[second.clone(), audio.clone()], cx);
+        s.open_files(&[second.clone(), audio.clone()], false, cx);
         assert_eq!(s.history_scroll.offset().x, px(0.));
         assert_eq!(s.history.iter().map(|(p, _)| p).collect::<Vec<_>>(),
             [&second, &audio, &picture, &clip]);
         assert_eq!(s.selected_media(), [second.clone(), audio.clone()]);
         assert_eq!(s.merge_inputs, [second.clone()]);
-        s.open_files(&[picture.clone(), clip.clone(), audio.clone(), second.clone(), audio.clone()], cx);
+        s.open_files(&[picture.clone(), clip.clone(), picture.clone()], true, cx);
+        assert_eq!(s.selected_media(), [second.clone(), audio.clone(), picture.clone(), clip.clone()]);
+        assert_eq!(s.merge_inputs, [second.clone(), clip.clone()]);
+        assert_eq!(s.history.iter().map(|(p, _)| p).collect::<Vec<_>>(),
+            [&picture, &clip, &second, &audio]);
+        s.open_files(&[picture.clone(), clip.clone(), audio.clone(), second.clone(), audio.clone()], false, cx);
         assert_eq!(s.selected_media(), [picture.clone(), clip.clone(), audio.clone(), second.clone()]);
         assert_eq!(s.history.iter().map(|(p, _)| p).collect::<Vec<_>>(),
             [&picture, &clip, &audio, &second]);

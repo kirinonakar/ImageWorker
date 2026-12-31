@@ -16,7 +16,7 @@ impl Studio {
         self.schedule_save(cx);
     }
 
-    fn reopen(&mut self, path: &PathBuf, cx: &mut Context<Self>) {
+    fn reopen(&mut self, path: &PathBuf, append: bool, cx: &mut Context<Self>) {
         self.recent_open = false;
         if !path.is_file() {
             self.cfg.recent_files.retain(|p| p != path);
@@ -26,7 +26,7 @@ impl Studio {
                 "File not found {}",
                 path.display()
             )));
-        } else if let Err(e) = self.open_media(std::slice::from_ref(path), cx) {
+        } else if let Err(e) = self.open_media(std::slice::from_ref(path), append, cx) {
             self.fail(e);
         }
         cx.notify();
@@ -65,7 +65,7 @@ impl Studio {
                     .tooltip(tip(full.clone()))
                     .child(div().truncate().child(name))
                     .child(label(full).truncate())
-                    .on_click(cx.listener(move |s, _, _, cx| s.reopen(&path, cx)))
+                    .on_click(cx.listener(move |s, e: &ClickEvent, _, cx| s.reopen(&path, e.modifiers().control, cx)))
             }));
         div()
             .id("recent-backdrop")

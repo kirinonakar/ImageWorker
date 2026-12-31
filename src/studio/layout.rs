@@ -51,7 +51,10 @@ impl Studio {
             .bg(rgb(BG))
             .text_color(rgb(TEXT))
             .on_drop(cx.listener(|s, paths: &ExternalPaths, _, cx| {
-                s.open_files(paths.paths(), cx)
+                // GPUI submits external file drops with empty modifiers.
+                use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL};
+                let append = unsafe { GetAsyncKeyState(VK_CONTROL as i32) < 0 };
+                s.open_files(paths.paths(), append, cx)
             }))
             .capture_key_down(cx.listener(|s, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" && s.open_choice == Some(toolbar::MORE) {
