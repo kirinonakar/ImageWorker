@@ -165,6 +165,14 @@ Run from the distribution folder in PowerShell. `--root` temporarily overrides t
 
 Use `--prompt-file` instead of `-p` to read a UTF-8 `.txt` or `.md` file (up to 1 MiB). Batch and MCP `generate` requests accept `"prompt_file":"D:/prompts/scene.md"` instead of `"prompt"`. The file is read when the job is submitted.
 
+To continue a video, select a model listing `video_last_frame` in `inputs` (Wan I2V, FL2VA or LTX). The last decoded frame becomes the starting image. Audio and earlier frames are omitted.
+
+```powershell
+.\iw.exe generate -m wan2.2_i2v_turbo -p "The camera moves forward" -i clip.mp4 --video-last-frame --count 3
+```
+
+This saves three separate clips. Each starts from the preceding clip's final frame. With multiple outputs, you can also start from a still image or omit input if the model supports text. Without the flag, repeated generations reuse the original input. In `batch`, use `"input":"clip.mp4","video_last_frame":true` or `"input":"previous","video_last_frame":true` to continue the preceding video with a new prompt.
+
 Model names can be a full ID or any unique substring. Existing files are never overwritten. Without `-o`, a unique filename is generated. When a path has no format, its extension decides the format. With `--count`, the first image resolves the seed (saved setting, `--seed`, or random for `-1`) and each following image increments it by 1, like the GUI. `--sage`, `--batched-cfg`, `--tile`, and `--vram 12` are also supported.
 
 For an existing video, `video-upscale` runs [Kandinsky VSR or ESRGAN](#video-upscaling) (VSR is the default; use `video-upscalers` to list alternatives and `-m ID --scale N` to choose one); `video-interpolate` runs [FILM](#film-frame-interpolation) (2× average frame rate). Choose a new `.mp4`, `.webp`, `.avif` or `.gif` path with `-o`. Only MP4 includes audio. For automatic naming, omit `-o` and optionally specify `--format mp4|webp|avif|gif`. The default is the saved video format or MP4 if unset. The result JSON includes `path`, `width`, `height`, `frame_rate` (exact fraction) and elapsed `seconds`. Use Ctrl+C to cancel.
@@ -207,6 +215,8 @@ Video generation returns a background job ID by default. Images and filters on l
 | `video_upscale` | `{"input":"job1"}` |
 | `video_interpolate` | `{"input":"job2"}` |
 | `job_status` | `{"job_id":"job3","wait_seconds":20}` |
+
+To queue a continuation immediately after the first `generate` above, call `generate` with `{"model":"wan2.2_i2v_turbo","prompt":"The camera follows the receding wave","input":"job1"}`. A video job ID selects its final frame automatically. Pass the returned ID to the next generation to keep chaining. For a local file use `"input":"clip.mp4","video_last_frame":true`. With `"input":"previous","video_last_frame":true`, the server binds the immediately preceding submitted job at queue time. Use explicit IDs when other tasks may be interleaved.
 
 Use `video_merge` with `{"inputs":["first.mp4","second.mp4"]}` or `video_cut` with `{"input":"joined.mp4","start":1.5,"end":6}`. Both accept video paths or job IDs. Cut times are in seconds in both MCP and CLI.
 

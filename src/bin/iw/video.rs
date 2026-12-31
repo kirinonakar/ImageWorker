@@ -86,7 +86,7 @@ impl Edit {
         let mut resolve = |path: PathBuf| -> Result<VideoInput> {
             if let Some(server) = shared
                 && let Some(id) = path.to_str()
-                && id.strip_prefix("job").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                && super::is_job_id(id)
             {
                 chained = true;
                 return server.video_input(id);

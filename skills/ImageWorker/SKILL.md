@@ -34,6 +34,7 @@ $model = ($models | Where-Object { !$_.missing.Count -and $_.output -eq 'image' 
 | `image_mask` | `-i photo.png --mask mask.png`. White changes, black stays, gray blends. |
 | `image_region` | `-i photo.png --region "80,40,320,200"`. Left, top, width, height in output pixels. Keep the rectangle inside the output. |
 | `first_frame`, `video_first_frame` | Wan I2V needs `-i first.png` or `-i clip.mp4` to extract its first frame. Wan T2V takes neither. |
+| `video_last_frame` | Use `-i clip.mp4 --video-last-frame` to continue from the final frame. Add `--count N` to feed each result into the next. For different prompts in batch, use `"input":"previous","video_last_frame":true` after a video job. |
 | `first_last_frames`, `video_endpoints` | FL2VA and LTX accept `-i first.png --end-image last.png`, just the first image, or `-i clip.mp4` for both endpoints. |
 | `references` | `-i person.png` supplies the first reference. Add more through `batch` using `refs`. REF2VA uses these for content, without fixing the endpoints. |
 | `reference_video` | REF2VA uses `-i clip.mp4` as `<Video 1>` with optional `<Audio 1>`. |

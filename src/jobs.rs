@@ -172,6 +172,11 @@ impl Job {
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.validate_input(false)
+    }
+
+    // The queue checks the source separately. Session::run validates the decoded PNG again.
+    pub(crate) fn validate_input(&self, pending_frame: bool) -> Result<()> {
         let s = &self.settings;
         let m = &self.model;
         ensure!(
@@ -186,6 +191,7 @@ impl Job {
         );
         s.validate(m)?;
         let caps = m.capabilities();
+        let has_input = pending_frame || self.input.is_some();
         if self.input.as_deref().is_some_and(crate::film::is_video) {
             ensure!(m.video() && self.refs.is_empty(), "{}", tr!(
                 "동영상 입력은 동영상 모델에서 단독으로 사용하세요",
@@ -204,7 +210,7 @@ impl Job {
             )
         );
         ensure!(
-            self.refs.is_empty() || self.input.is_some(),
+            self.refs.is_empty() || has_input,
             "{}",
             tr!(
                 "첫 번째 이미지를 input으로 지정하세요",
@@ -250,7 +256,7 @@ impl Job {
 
         if matches!(caps.input_mode, InputMode::ImageToVideo | InputMode::TextToVideo) {
             ensure!(
-                (caps.input_mode == InputMode::ImageToVideo) == self.input.is_some(),
+                (caps.input_mode == InputMode::ImageToVideo) == has_input,
                 "{}",
                 tr!(
                     "이미지 입력에는 Wan I2V, 텍스트 입력에는 T2V를 선택하세요",

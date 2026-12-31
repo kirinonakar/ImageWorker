@@ -71,9 +71,9 @@ impl ModelCapabilities {
             Inpaint => &["image_mask", "image_region"],
             References => &["text", "references"],
             TextToVideo => &["text"],
-            ImageToVideo => &["first_frame", "video_first_frame"],
-            FirstFrame => &["text", "first_frame", "video_first_frame"],
-            Endpoints => &["text", "first_frame", "first_last_frames", "video_endpoints"],
+            ImageToVideo => &["first_frame", "video_first_frame", "video_last_frame"],
+            FirstFrame => &["text", "first_frame", "video_first_frame", "video_last_frame"],
+            Endpoints => &["text", "first_frame", "first_last_frames", "video_endpoints", "video_last_frame"],
             ReferenceVideo => &["text", "references", "reference_video"],
         }
     }

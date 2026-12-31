@@ -58,6 +58,9 @@ enum Cmd {
         /// Image or video file. REF2VA uses a clip, FL2VA/LTX both endpoints, Wan I2V the first frame.
         #[arg(short, long)]
         input: Option<PathBuf>,
+        /// Start from the last frame of --input video. With --count, continue each previous output.
+        #[arg(long)]
+        video_last_frame: bool,
         /// Last frame for Pika/MiniMax-H3 FL2VA or LTX 2.5 (use --input for the first frame)
         #[arg(long, requires = "input")]
         end_image: Option<PathBuf>,
@@ -288,6 +291,7 @@ fn main() -> Result<()> {
             prompt_file,
             negative,
             input,
+            video_last_frame,
             end_image,
             mask,
             region,
@@ -374,7 +378,7 @@ fn main() -> Result<()> {
             if let Some(seed) = seed {
                 settings.insert("seed".into(), json!(seed));
             }
-            let first = Request {
+            let request = Request {
                 model,
                 prompt: prompt.unwrap_or_default(),
                 prompt_file,
@@ -386,8 +390,8 @@ fn main() -> Result<()> {
                 output,
                 output_dir: None,
                 settings,
-            }
-            .job(&cat, &cfg)?;
+            };
+            let (first, mut source) = generation(request, video_last_frame, count > 1, None, &cat, &cfg)?;
             for i in 0..count {
                 let mut j = first.clone();
                 if i > 0 {
@@ -404,13 +408,14 @@ fn main() -> Result<()> {
                         j.settings.format
                     )));
                 }
-                println!(
-                    "{}",
-                    session.run(&j, &AtomicBool::new(false), |s| {
-                        eprintln!("{s}");
-                        true
-                    })?
-                );
+                let result = run_generation(&mut session, &j, source.as_ref(), &AtomicBool::new(false), |s| {
+                    eprintln!("{s}");
+                    true
+                })?;
+                println!("{result}");
+                if video_last_frame {
+                    source = Some(VideoInput::File(j.output));
+                }
             }
         }
         Cmd::Batch | Cmd::Mcp => {
@@ -464,14 +469,22 @@ fn main() -> Result<()> {
                 shared.cancel_background();
                 let _ = gpu_thread.join();
             } else {
+                let mut previous = None;
                 for line in rx {
                     let result = (|| -> Result<Value> {
                         if line == "clear" {
                             session.clear();
                             return Ok(json!({"released":true}));
                         }
-                        let j = serde_json::from_str::<Request>(&line)?.job(catalog(&cat)?, &cfg)?;
-                        session.run(&j, &AtomicBool::new(false), |_| true)
+                        let prior = previous.take();
+                        let (mut request, last) = generation_args(serde_json::from_str(&line)?)?;
+                        if last && request.input.as_deref() == Some(Path::new("previous")) {
+                            request.input = Some(prior.context("No successful preceding video")?);
+                        }
+                        let (j, source) = generation(request, last, false, None, catalog(&cat)?, &cfg)?;
+                        let result = run_generation(&mut session, &j, source.as_ref(), &AtomicBool::new(false), |_| true)?;
+                        previous = j.model.video().then_some(j.output);
+                        Ok(result)
                     })()
                     .unwrap_or_else(|e| json!({"error":format!("{e:#}")}));
                     if !shared.send(&result) {
@@ -568,7 +581,7 @@ struct GpuJob {
     task: Task,
 }
 enum Task {
-    Generate(Job),
+    Generate(Job, Option<VideoInput>),
     Upscale(UpscaleJob),
     RemoveBackground(background::Job),
     Video(VideoJob),
@@ -663,7 +676,7 @@ impl Shared {
                 .filter_map(|e| e.output.clone())
                 .collect();
             let output = match &mut task {
-                Task::Generate(job) => {
+                Task::Generate(job, _) => {
                     job.output = unique_path_avoiding(job.output.clone(), &taken);
                     Some(job.output.clone())
                 }
@@ -687,7 +700,7 @@ impl Shared {
                 id.clone(),
                 JobEntry {
                     video: (matches!(&task, Task::Video(_))
-                        || matches!(&task, Task::Generate(j) if j.model.video()))
+                        || matches!(&task, Task::Generate(j, _) if j.model.video()))
                     .then(VideoOutcome::default),
                     waiters: 0,
                     status: "queued",
@@ -714,6 +727,14 @@ impl Shared {
     }
     fn video_input(&self, id: &str) -> Result<VideoInput> {
         let jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let previous;
+        let id = if id == "previous" {
+            ensure!(jobs.next > 0, "No previous job");
+            previous = format!("job{}", jobs.next);
+            &previous
+        } else {
+            id
+        };
         let entry = jobs
             .entries
             .get(id)
@@ -808,8 +829,12 @@ impl Shared {
         value["queue_limit"] = json!(MAX_QUEUED);
         if let Some(i) = jobs.queue.iter().position(|job| job.id == id) {
             value["queue_position"] = json!(i + 1);
-            if let Task::Video(task) = &jobs.queue[i].task
-                && let VideoInput::Job(parent, _) = &task.input
+            let source = match &jobs.queue[i].task {
+                Task::Video(task) => Some(&task.input),
+                Task::Generate(_, source) => source.as_ref(),
+                _ => None,
+            };
+            if let Some(VideoInput::Job(parent, _)) = source
             {
                 value["input_job_id"] = json!(parent);
             }
@@ -911,9 +936,9 @@ impl Shared {
             return;
         }
         let result = match &job.task {
-            Task::Generate(task) => {
-                session.run(
-                    task,
+            Task::Generate(task, source) => {
+                run_generation(
+                    session, task, source.as_ref(),
                     &job.cancel,
                     self.progress(&job.id, job.token.as_ref()),
                 )
@@ -1130,7 +1155,8 @@ fn tools() -> Value {
                 "model":{"type":"string"},"prompt":{"type":"string","minLength":1,"description":"Literal text. Provide either prompt or prompt_file."},
                 "prompt_file":{"type":"string","minLength":1,"description":"Absolute local UTF-8 .txt or .md file (up to 1 MiB) instead of prompt."},
                 "negative":{"type":"string","description":"Blank uses default negative prompt."},
-                "input":{"type":"string","description":"Local image for edits, first reference (<Picture 1>) or first frame. A video (including animated GIF, WebP or AVIF) alone supplies REF2VA <Video 1> and optional <Audio 1>, FL2VA/LTX endpoints or Wan I2V first frame. Required for Wan I2V, omit for T2V."},
+                "input":{"type":"string","description":"Local path or video job_id. Local image for edits, first reference (<Picture 1>) or first frame. A video (including animated GIF, WebP or AVIF) alone supplies REF2VA <Video 1> and optional <Audio 1>, FL2VA/LTX endpoints or Wan I2V first frame. Required for Wan I2V, omit for T2V."},
+                "video_last_frame":{"type":"boolean","description":"Use the last frame of input video as the starting image. A session video job_id in input implies this mode, even while queued. Set input to 'previous' with true to use the immediately preceding job. Requires first_frame support."},
                 "refs":{"type":"array","items":{"type":"string"},"description":"Extra image paths after input. REF2VA takes up to 8 starting at <Picture 2>. FL2VA/LTX take one last frame."},
                 "mask":{"type":"string","description":"Local mask path. White edits, black preserves, gray blends."},
                 "region":{"type":"array","items":{"type":"integer","minimum":0},"minItems":4,"maxItems":4,
@@ -1275,11 +1301,7 @@ fn rpc(
                         } else {
                             VideoFilter::Interpolate
                         };
-                        let parent = args.input.to_str().filter(|s| {
-                            s.strip_prefix("job").is_some_and(|n| {
-                                !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
-                            })
-                        });
+                        let parent = args.input.to_str().filter(|id| is_job_id(id));
                         let job = match parent {
                             Some(key) => args.with_input(filter, cfg, shared.video_input(key)?)?,
                             None => args.job(filter, cfg)?,
@@ -1299,12 +1321,12 @@ fn rpc(
                         if let Some(map) = input.as_object_mut() {
                             map.remove("background");
                         }
-                        let job =
-                            serde_json::from_value::<Request>(input)?.job(catalog(cat)?, cfg)?;
+                        let (request, last) = generation_args(input)?;
+                        let (job, source) = generation(request, last, false, Some(shared), catalog(cat)?, cfg)?;
                         let background = args["background"]
                             .as_bool()
                             .unwrap_or_else(|| job.model.video());
-                        shared.submit(gpu, Task::Generate(job), id, background, token, cancel)
+                        shared.submit(gpu, Task::Generate(job, source), id, background, token, cancel)
                     }
                     _ => bail!("unknown tool"),
                 }
@@ -1323,6 +1345,63 @@ fn rpc(
     };
     Some(reply)
 }
+fn is_job_id(id: &str) -> bool {
+    id.strip_prefix("job")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn generation_args(mut args: Value) -> Result<(Request, bool)> {
+    let last = args.as_object_mut()
+        .and_then(|map| map.remove("video_last_frame"))
+        .map(serde_json::from_value)
+        .transpose()?
+        .unwrap_or(false);
+    Ok((serde_json::from_value(args)?, last))
+}
+
+fn generation(
+    request: Request, last: bool, multiple: bool, server: Option<&Shared>,
+    cat: &Catalog, cfg: &Config,
+) -> Result<(Job, Option<VideoInput>)> {
+    let input = request.input.as_deref();
+    let source = if let Some(shared) = server
+        && let Some(id) = input.and_then(Path::to_str)
+        && (is_job_id(id) || (last && id == "previous"))
+    {
+        Some(shared.video_input(id)?)
+    } else if last && let Some(path) = input.filter(|p| film::is_video(p)) {
+        ensure!(path.is_file(), "Video not found: {}", path.display());
+        Some(VideoInput::File(std::path::absolute(path)?))
+    } else {
+        ensure!(!last || multiple, "video_last_frame requires a video input");
+        None
+    };
+    let job = request.prepare(cat, cfg, source.is_some())?;
+    if last || source.is_some() {
+        ensure!(
+            matches!(job.model.capabilities().input_mode,
+                InputMode::ImageToVideo | InputMode::FirstFrame | InputMode::Endpoints),
+            "video_last_frame requires a model supporting first_frame");
+    }
+    Ok((job, source))
+}
+
+fn run_generation(
+    session: &mut Session, job: &Job, source: Option<&VideoInput>,
+    cancel: &AtomicBool, update: impl FnMut(&str) -> bool,
+) -> Result<Value> {
+    let Some(source) = source else {
+        return session.run(job, cancel, update);
+    };
+    let path = source.resolve()?;
+    let dir = tempfile::tempdir()?;
+    let frame = dir.path().join("last.png");
+    film::capture_last_frame(path, &frame, cancel)?;
+    let mut prepared = job.clone();
+    prepared.input = Some(frame);
+    session.run(&prepared, cancel, update)
+}
+
 /// Builds an upscale job the same way for the CLI and MCP tools.
 #[allow(clippy::too_many_arguments)]
 fn upscale_job(
@@ -1439,6 +1518,7 @@ mod queue_tests {
             ("demo_InPaint", Family::Sdxl),
             ("qwen", Family::QwenImage21),
             ("pika_h3_flex_ref2va", Family::MiniMaxH3),
+            ("wan_i2v", Family::Wan22),
         ] {
             catalog.models.push(Model {
                 id: id.into(),
@@ -1461,7 +1541,7 @@ mod queue_tests {
         let list = call("models", json!({}))?;
         assert!(list[0].get("files").is_none());
         assert_eq!(list[0]["inputs"], json!(["text"]));
-        for (model, expected) in list.as_array().unwrap().iter().zip([false, false, true, true, false]) {
+        for (model, expected) in list.as_array().unwrap().iter().zip([false, false, true, true, false, false]) {
             assert_eq!(model["edit"], expected, "{}", model["id"]);
             let details = call("model_details", json!({"model":model["id"]}))?;
             assert_eq!(details["edit"], expected);
@@ -1493,7 +1573,7 @@ mod queue_tests {
         assert!(call("job_status", json!({"job_id":"job1","wait_seconds":-1})).is_err());
         let next = || shared.jobs.lock().unwrap().start_next().unwrap();
         let producer = next();
-        let Task::Generate(job) = &producer.task else { unreachable!() };
+        let Task::Generate(job, _) = &producer.task else { unreachable!() };
         assert_eq!(job.prompt, "# 파도\nwaves");
         let path = temp.path().join("render.mp4");
         std::fs::write(&path, [])?;
@@ -1522,10 +1602,43 @@ mod queue_tests {
                 .unwrap()
                 .contains("cancelled")
         );
+        let producer = generate()?;
+        let continuation = |input: &Value, last: bool| call("generate", json!({
+            "model":"wan_i2v", "prompt":"more waves", "input":input, "video_last_frame":last
+        }));
+        let child = continuation(&json!("previous"), true)?;
+        let first_job = next();
+        assert_eq!(first_job.id, producer["job_id"]);
+        shared.complete(&first_job, Ok(json!({"path":path})));
+        let second_job = next();
+        assert_eq!(second_job.id, child["job_id"]);
+        let Task::Generate(job, Some(source)) = &second_job.task else { unreachable!() };
+        assert!(job.input.is_none());
+        assert_eq!(source.resolve()?, path);
+        shared.complete(&second_job, Ok(json!({"path":path})));
+        assert!(call("generate", json!({
+            "model":"wan_t2v", "prompt":"waves", "input":path, "video_last_frame":true
+        })).is_err());
+        let parent = generate()?;
+        let child = continuation(&json!("previous"), true)?;
+        let grandchild = call("generate", json!({
+            "model":"wan_i2v", "prompt":"sunset", "input":child["job_id"]
+        }))?;
+        let child_id = child["job_id"].as_str().unwrap();
+        let grandchild_id = grandchild["job_id"].as_str().unwrap();
+        assert_eq!(shared.status(child_id)?["input_job_id"], parent["job_id"]);
+        assert_eq!(shared.status(grandchild_id)?["input_job_id"], child_id);
+        shared.cancel_job(parent["job_id"].as_str().unwrap())?;
+        shared.execute(&mut Session::default(), next());
+        shared.execute(&mut Session::default(), next());
+        assert!(shared.status(child_id)?["error"].as_str().unwrap().contains("cancelled"));
+        assert!(shared.status(grandchild_id)?["error"].as_str().unwrap().contains(child_id));
+        assert!(continuation(&json!("job999"), true).is_err());
         let photo = call(
             "generate",
             json!({"model":"photo","prompt":"tree","background":true}),
         )?;
+        assert!(continuation(&photo["job_id"], true).is_err());
         assert!(call("video_upscale", json!({"input":photo["job_id"]})).is_err());
         Ok(())
     }

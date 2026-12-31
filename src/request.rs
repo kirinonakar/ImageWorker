@@ -77,6 +77,10 @@ pub struct Request {
 }
 impl Request {
     pub fn job(self, cat: &Catalog, cfg: &Config) -> Result<Job> {
+        self.prepare(cat, cfg, false)
+    }
+
+    pub fn prepare(self, cat: &Catalog, cfg: &Config, pending_frame: bool) -> Result<Job> {
         ensure!(
             !(self.output.is_some() && self.output_dir.is_some()),
             "{}",
@@ -180,7 +184,7 @@ impl Request {
             } else {
                 self.negative
             },
-            input: self.input,
+            input: if pending_frame { None } else { self.input },
             refs: self.refs,
             mask: self.mask,
             region: self.region,
@@ -188,7 +192,7 @@ impl Request {
             adapters,
             upscale,
         };
-        job.validate()?;
+        job.validate_input(pending_frame)?;
         Ok(job)
     }
 }
