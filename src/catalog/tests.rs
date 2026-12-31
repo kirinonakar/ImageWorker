@@ -235,16 +235,16 @@ fn h3_endpoints_and_references_are_distinct() -> Result<()> {
     assert_eq!(plain.prompt, "draw");
     assert!(plain.system.starts_with(EnhanceMode::Generate.system_prompt()));
     let single = cat.enhance_with_input("edit", 0., edit, Some(&first), &[], None)?;
-    assert_eq!(single.prompt, "edit");
+    assert!(single.prompt.starts_with("edit"));
     assert!(!single.system.contains("image 1"));
     let request = "use the fabric from image 2 on the dress in image 1";
     let selected = cat.enhance_with_input(
         request, 0., edit, Some(&first), &[root.join("audio.wav"), last],
         Some([0.25, 0., 0.5, 1.]),
     )?;
-    assert_eq!(selected.prompt, request);
-    assert!(selected.system.contains("image 1 is the base"));
-    assert!(!selected.system.contains("image 3"));
+    assert!(selected.prompt.starts_with(request));
+    assert!(selected.prompt.contains("<Picture 1>, <Picture 2>"));
+    assert!(!selected.prompt.contains("<Picture 3>"));
     assert!(selected.system.contains("close-up"));
     let pictures = media::enhance_pixels(&selected)?;
     assert_eq!(pictures.len(), 3);
@@ -252,6 +252,13 @@ fn h3_endpoints_and_references_are_distinct() -> Result<()> {
     assert_eq!(pictures[1][(32, 64)], blue);
     assert_eq!(pictures[2][(0, 0)], red);
     Ok(())
+}
+
+#[test]
+fn enhance_without_a_model_does_not_impose_a_style() {
+    for text in ["muted charcoal sketch", "vibrant gouache!", "masterpiece, (fox:1.2)"] {
+        assert_eq!(crate::enhance_prompt(text), text);
+    }
 }
 
 #[test]
@@ -277,49 +284,59 @@ fn enhance_uses_target_image_family_and_input_mode() -> Result<()> {
     let image = root.join("source.png");
     let prompt = "masterpiece, (red fox:1.2)";
     for (family, style) in [
-        (Anima, "tags first"),
+        (Anima, "anime illustration tags"),
         (Sd15, "comma-separated tags"),
         (Sdxl, "comma-separated tags"),
         (Flux1, "natural sentences"),
         (Flux3Klein, "natural sentences"),
         (Krea2, "natural sentences"),
         (ZImageTurbo, "natural sentences"),
-        (MossImage, "natural sentences"),
-        (MiniMaxH3Image, "natural sentences"),
+        (MossImage, "cohesive caption"),
+        (MiniMaxH3Image, "complete finished image"),
         (Ideogram46, "reading order"),
-        (QwenImage21, "reading order"),
+        (QwenImage21, "observer"),
     ] {
         model.family = family;
         let plain = cat.enhance_with_input(prompt, 0., &model, None, &[], None)?;
         assert_eq!(plain.prompt, prompt);
-        let tags = matches!(family, Anima | Sd15 | Sdxl);
-        assert_eq!(plain.temperature, if tags { 0.78 } else { 0.35 });
-        assert_eq!(plain.repetition_penalty, if tags { 1.02 } else { 1.0 });
-        let next = cat.enhance_with_input(prompt, 0., &model, None, &[], None)?;
-        assert_eq!(plain.system != next.system, tags);
-        assert_eq!(next.prompt, prompt);
-        if tags {
-            assert!(plain.system.contains("merge and reorder"));
-            assert!(plain.system.contains("70 to 100 words"));
-        } else {
-            assert!(plain.system.starts_with(EnhanceMode::Generate.system_prompt()));
-            assert!(plain.system.contains("something visible"));
-            assert!(!plain.system.contains("25 to 60 words"));
-        }
+        assert!(plain.system.starts_with(EnhanceMode::Generate.system_prompt()));
         assert!(plain.system.contains(style), "{family:?}");
-        assert_eq!(plain.system.contains("Translate descriptions"), tags);
+        assert!(!plain.system.to_lowercase().contains("vibrant"));
+        let next = cat.enhance_with_input(prompt, 0., &model, None, &[], None)?;
+        assert_eq!(plain.system, next.system);
+        assert_eq!(plain.seed, -1);
         let edit = cat.enhance_with_input(
             prompt, 0., &model, Some(&image), &[], Some([0., 0., 0.5, 0.5]),
         )?;
-        assert_eq!(edit.temperature, 0.35);
-        assert_eq!(edit.repetition_penalty, 1.0);
-        assert!(!edit.system.contains("rich image generation tag list"));
+        assert!(edit.temperature < plain.temperature);
+        assert!(edit.repetition_penalty > 1.0);
+        assert_eq!(edit.system.starts_with(EnhanceMode::Edit.system_prompt()), model.reference());
         assert!(edit.system.contains("close-up"));
-        assert_eq!(edit.prompt, prompt);
+        assert!(edit.prompt.starts_with(prompt));
         assert!(!edit.system.contains("image 1"));
         assert!(!edit.system.contains("Attach each image label"));
-        assert_eq!(edit.system.contains(style), !model.reference());
-        assert_eq!(edit.system.starts_with(EnhanceMode::Edit.system_prompt()), model.reference());
+        if model.reference() {
+            let multi = cat.enhance_with_input(
+                prompt, 0., &model, Some(&image), &[root.join("reference.png")], edit.region,
+            )?;
+            let (labels, crop) = match family {
+                QwenImage21 => ("<image1>, <image2>", "<image3>"),
+                MiniMaxH3Image => ("<Picture 1>, <Picture 2>", "<Picture 3>"),
+                _ => ("image 1, image 2", "image 3"),
+            };
+            assert!(multi.prompt.contains(labels));
+            assert!(!multi.prompt.contains(crop));
+            assert!(!edit.prompt.contains(labels));
+            assert!(multi.prompt.starts_with(prompt));
+        } else {
+            let canvas_style = match family {
+                Anima => "natural sentences",
+                MossImage => "cohesive caption",
+                _ => style,
+            };
+            assert!(edit.system.contains(canvas_style));
+            assert!(edit.system.contains("starting canvas"));
+        }
     }
     Ok(())
 }

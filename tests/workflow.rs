@@ -335,7 +335,11 @@ fn mcp_follows_saved_model_folder_unless_pinned() -> Result<()> {
         let mut input = proc.stdin.take().unwrap();
         let mut lines = BufReader::new(proc.stdout.take().unwrap()).lines();
         for (id, name) in ["one", "two"].into_iter().enumerate() {
-            fs::write(&settings, json!({"root":home.join(name)}).to_string())?;
+            // The initial root was saved before spawn. Rewriting it during startup
+            // can expose an empty file to the child before the first request.
+            if id != 0 {
+                fs::write(&settings, json!({"root":home.join(name)}).to_string())?;
+            }
             writeln!(input, "{}", json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
                 "params":{"name":"loras","arguments":{}}}))?;
             let reply: Value = serde_json::from_str(&lines.next().unwrap()?)?;

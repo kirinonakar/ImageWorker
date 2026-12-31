@@ -1,98 +1,99 @@
-/// Rule-based positive prompt expansion.
+/// Compatibility entry point for callers without a model. Keep their wording
+/// intact instead of injecting an unrelated fixed style.
 pub fn enhance_prompt(prompt: &str) -> String {
-    let base = prompt.trim().trim_end_matches(['.', '!']).trim();
-    if base.is_empty() {
-        return String::new();
-    }
-    let lower = base.to_lowercase();
-    let mut out = String::from(base);
-    for (phrase, keys) in [
-        ("highly detailed", &["detail"][..]),
-        ("sharp focus", &["focus"][..]),
-        ("rich colors", &["color", "vibrant"][..]),
-        ("cinematic lighting", &["light", "cinematic"][..]),
-        ("professional composition", &["composition"][..]),
-    ] {
-        if !keys.iter().any(|k| lower.contains(k)) {
-            out.push_str(", ");
-            out.push_str(phrase);
-        }
-    }
-    out
+    prompt.trim().to_owned()
 }
-pub const ENHANCE_SYSTEM_PROMPT: &str = r#"Describe the finished image directly. Return only the English image prompt. Ground the description in something visible: a subject, action, spatial relationship, surface, light, color, composition or visual style. Develop sparse ideas with concrete details suited to the subject. Show how the subject interacts with its surroundings and how light falls on visible surfaces. Convey mood through gestures and expressions when appropriate. Describe the image itself, leaving writing decisions implicit.
-Rephrase, consolidate and reorder freely while respecting the user's meaning, counts, actions, relationships, exclusions, composition and style. In prose translate count tags into ordinary words: 1girl becomes a girl, 2boys becomes two boys. Preserve names, series titles, trigger words, weights and special syntax. Use the supplied details for named characters.
-Keep requested visible text verbatim in double quotes, including its language, case, punctuation and line breaks. Describe placement and typography only where relevant."#;
 
-const ANIMA: &str = "Use comma-separated tags first. Combine booru-style tags with descriptive phrases.";
-const SD: &str = "Use comma-separated tags and descriptive phrases.";
-const TAGS: &str = "Translate descriptions into English tags. Return the finished prompt directly.";
-const TAG_GENERATION: &str = r#"Rewrite the idea as a rich image generation tag list. Reword, replace, merge and reorder tags freely for clarity and visual impact. Remove redundancy. Follow the intended meaning, counts, pose, exclusions and art style. Keep proper names, trigger words, weighted syntax and literal artwork text intact.
-Imagine a distinctive scene. Select specific visual tags for subject design, gesture, setting, light, color, framing, material, rendering and quality as appropriate. For unnamed original characters, design coordinated hair, eyes, outfit and accessories. For named characters, focus on action, expression and environment instead of guessing their appearance."#;
+pub const ENHANCE_SYSTEM_PROMPT: &str = r#"Write the finished image prompt in English. Return the prompt directly. Preserve the user's subject, count, action, relationships, exclusions, requested style and framing. Rephrase and organize the idea freely. Keep names, trigger words, explicit weights and literal artwork text intact, including original script and line breaks.
+Build one coherent image. Develop sparse ideas with specific details that belong together. Choose the level of detail to suit the brief. Convey mood through visible choices. Use precise material and color terms tied to objects. Give each detail a reason to belong to this subject. Favor concrete nouns and active verbs over generic intensifiers, stock mood words and quality filler. Respect the original palette and requested style."#;
 
-const TAG_FORMAT: &str = "\nA rich prompt can span 25 to 35 tags and 70 to 100 words, flexible with the idea. Separate short phrases with commas. Preserve supplied weights including parentheses and numerical values. Give the user's choices priority.";
-// Coprime lengths vary the pair over 42 rewrites without repeating a fixed example.
-const MOODS: &[&str] = &[
-    "playful everyday life",
-    "bold graphic minimalism",
-    "quiet urban solitude",
-    "cozy indoor intimacy",
-    "dreamlike twilight",
-    "energetic street life",
-    "windswept open spaces",
-];
-const DIRECTIONS: &[&str] = &[
-    "Refine the existing pose with a small gesture. Show how the subject rests against or relates to nearby surfaces.",
-    "Build around a striking color pairing. Echo a distinctive shape or material from the subject in a nearby detail.",
-    "Choose an expressive viewpoint and framing. Use foreground overlap, negative space and depth to lead the eye to the subject.",
-    "Capture an interaction with one fitting object or surface. Show precise contact, texture and the subject's response.",
-    "Choose a particular time and light source. Show the pattern of light and shadow across the subject and setting.",
-    "Capture a fleeting change in the surroundings. Show its effect on the subject's silhouette, movement and mood.",
-];
+pub const ENHANCE_EDIT_PROMPT: &str = r#"Write one plain English paragraph ready for the image editor. Ground the change in the pictures. Match the operation exactly: changing an attribute keeps the same objects, while a replacement changes the object. A category covers its matching parts; a specific target stays local. Apply a requested color to every targeted part, preserving variations from existing light and texture. Retain supplied names, weights and literal artwork text in its original language.
+Describe the target, resulting appearance and its integration with the existing image. Make preservation specific to the edit, grouping unchanged content by role. For a redesign develop the new composition around the retained features. Return just the edit prompt, without headings or commentary."#;
 
-const PROSE: &str = "Write natural sentences starting with the subject and action.";
-const DESIGN: &str = "Use English sentences even for a non-English request. Keep artwork text and proper names in their original language. Describe the main subject or design in natural sentences. For text layouts, bind each exact string to its location in reading order and allow extra space for required copy.";
+const ANIMA: &str = "Use a sequence of lowercase, comma-separated anime illustration tags with spaces inside tags. Order applicable tags by quality and metadata, subject counts, character and series, artist if supplied, then visual attributes. Use the user's quality and style cues. Follow the tags with a natural English caption for interactions or spatial relationships that tags alone cannot express. Proper names retain their spelling.";
+const SD: &str = "Use comma-separated tags and short visual phrases. Put the defining subject and requested changes early. Preserve trigger words, parentheses and numerical weights.";
+const TAG_DETAIL: &str = "For an original subject, develop a distinctive visual design in the requested framing. Choose a specific gesture or interaction and details of form, clothing or materials that support it. Use setting, light and rendering to connect those details. A rich prompt can span 70 to 100 words. For a named character leave unspecified identity traits to the model.";
+const MOSS: &str = "Write one cohesive caption in a single paragraph, giving each piece of information once. Establish the medium, subject and action, then connect placement, viewpoint, materials and light. For designed images, describe groups, relative prominence and reading order in spatial language. Quote each visible string at its position.";
+const QWEN: &str = "Write a detailed paragraph as an observer of the finished image. Express counts in natural English, for example 1girl becomes one girl. Anchor the subject and action, then develop the setting, spatial relationships, surfaces and light. Integrate quoted lettering in reading order with position, scale and typography. Apply production instructions silently.";
+const H3: &str = "Describe the complete finished image in one paragraph. Open with the kind of image and its purpose. Establish layout, subject count, placement, viewpoint and empty space before individual actions, materials and style. Bind each quoted string to its intended place and appearance.";
+const PROSE: &str = "Use natural sentences. Lead with the subject and action, then describe spatial relationships, setting, materials and light as a unified image.";
+const DESIGN: &str = "Describe the main visual and composition in natural sentences. Bind each quoted string to its location, typography, hierarchy and reading order.";
 
-pub const ENHANCE_EDIT_PROMPT: &str = r#"Rewrite the user's edit as a concise English instruction. Return only the prompt. Lead with the change and target. Preserve names, trigger words, weights, quality tags, exclusions and explicit constraints. Keep visible text verbatim in double quotes in its original language, including punctuation and line breaks.
-Use the picture to identify the edit target. Describe the requested change directly, leaving unrelated details implicit. For a simple edit, one clear instruction is enough. For a complete redraw, describe the requested finished result."#;
+const CANVAS: &str = "The supplied picture is the starting canvas. Write an English prompt depicting the requested result. Focus on the modified content. First identify which objects are targeted. For a group such as clothing, apply the change to every garment, including inner layers. Give each target its new appearance, material, placement and lighting. Describe only the finished state using the source style and composition. Preserve supplied names, weights and literal text.";
+const ANIMA_CANVAS: &str = "For an anime illustration describe the character, pose and visible relationships in natural sentences.";
+const MOSS_CANVAS: &str = "Write a cohesive caption centered on the new appearance. Use spatial relationships to connect the affected parts. For a design keep each quoted string in its intended location.";
+const QWEN_EDIT: &str = "Lead with an actionable change. For a local edit, identify the affected parts, describe the new visual properties and their boundaries, then specify the important invariants in one related clause. For a scene built from references, develop the full target composition and state each source's role.";
+const H3_EDIT: &str = "Write one connected paragraph. Identify the relevant source subject, describe its place and relationships in the finished composition, then develop the new appearance and how it blends with the original. Use stable subject descriptions through the paragraph.";
+const REGION_EDIT: &str = "The last picture is a close-up of the selected area, part of the base canvas. Apply the edit there. Treat the crop as context, not another source.";
 
 impl crate::Model {
-    pub(crate) fn apply_image_prompt_style(&self, job: &mut crate::TextJob, mode: EnhanceMode) {
+    pub(crate) fn configure_image_prompt(&self, job: &mut crate::TextJob) {
         use crate::Family::*;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let tags = matches!(self.family, Anima | Sdxl | Sd15);
-        let creative = tags && mode == EnhanceMode::Generate;
+        let editing = !job.images.is_empty();
+        let reference_edit = editing && self.reference();
         let system = &mut job.system;
-        if creative {
+        if editing && !reference_edit {
+            // Img2img consumes a target caption, not a reference-edit instruction.
             system.clear();
-            system.push_str(TAG_GENERATION);
-            job.temperature = 0.78;
-            job.repetition_penalty = 1.02;
+            system.push_str(CANVAS);
         }
-        system.push_str("\n\n");
-        system.push_str(match self.family {
-            Anima => ANIMA,
-            Sdxl | Sd15 => SD,
-            Ideogram46 | QwenImage21 => DESIGN,
-            Flux1 | Flux3Klein | MossImage | ZImageTurbo | Krea2 | MiniMaxH3Image => PROSE,
-            Wan22 | Ltx25 | MiniMaxH3 => unreachable!("video uses motion prompts"),
-        });
-        if tags {
-            system.push(' ');
-            system.push_str(TAGS);
-        }
-        if creative {
-            // Change the focus even when consecutive rewrites use identical input.
-            static NEXT: AtomicUsize = AtomicUsize::new(0);
-            let index = NEXT.fetch_add(1, Ordering::Relaxed);
+        let mut add = |rule: &str| {
             system.push('\n');
-            system.push_str(DIRECTIONS[index % DIRECTIONS.len()]);
-            system.push_str(" If compatible with the subject and no mood was specified, draw inspiration from ");
-            system.push_str(MOODS[index % MOODS.len()]);
-            system.push('.');
-            system.push_str(TAG_FORMAT);
+            system.push_str(rule);
+        };
+        if reference_edit {
+            match self.family {
+                QwenImage21 => add(QWEN_EDIT),
+                MiniMaxH3Image => {
+                    if job.images.len() == 1 {
+                        add(&format!("{H3_EDIT} Describe changed attributes in their final state, leaving their original values implicit."));
+                    } else {
+                        add(H3_EDIT);
+                    }
+                }
+                _ => add("State the operation and its target first. Keep object replacement distinct from adding a new object."),
+            }
+            if job.images.len() == 1 {
+                add("Refer directly to the target in ordinary language without numbering the picture.");
+                if job.region.is_none() {
+                    job.prompt.push_str("\n\nResolve the target before writing. If the request names a group, identify all its members in the picture and assign the requested property to each one, including layered or partly visible items. State each affected item's final appearance clearly. Leave unrelated parts implicit.");
+                }
+            } else {
+                let sources = (1..=job.images.len()).map(|i| match self.family {
+                    QwenImage21 => format!("<image{i}>"),
+                    MiniMaxH3Image => format!("<Picture {i}>"),
+                    _ => format!("image {i}"),
+                }).collect::<Vec<_>>().join(", ");
+                add("Identify the base and borrowed content in the opening clause. Respect the user's assignments. Introduce each source once, then use ordinary nouns for those subjects.");
+                // The vision encoder labels inputs as Picture N. Remind the
+                // rewriter of the target model's spelling after the user text.
+                job.prompt.push_str(&format!("\n\nSource labels in input order: {sources}. Use each relevant label exactly as printed, including angle brackets where present. Return just the finished paragraph."));
+            }
+        } else {
+            add(match self.family {
+                Anima if editing => ANIMA_CANVAS,
+                Anima => ANIMA,
+                Sdxl | Sd15 => SD,
+                MossImage if editing => MOSS_CANVAS,
+                MossImage => MOSS,
+                QwenImage21 => QWEN,
+                MiniMaxH3Image => H3,
+                Ideogram46 => DESIGN,
+                Flux1 | Flux3Klein | ZImageTurbo | Krea2 => PROSE,
+                Wan22 | Ltx25 | MiniMaxH3 => unreachable!("video uses motion prompts"),
+            });
+            if editing {
+                job.prompt.push_str("\n\nDescribe the changed parts as they now appear together. Start with their new appearance.");
+            } else if matches!(self.family, Anima | Sdxl | Sd15) {
+                add(TAG_DETAIL);
+            }
         }
+        if job.region.is_some() {
+            add(REGION_EDIT);
+        }
+        // Give generation room to vary while keeping edits close to the input.
+        job.temperature = if editing { 0.35 } else { 0.7 };
+        job.repetition_penalty = 1.02;
     }
 }
 
@@ -184,10 +185,6 @@ pub enum EnhanceMode {
     ImageToVideo,
     ReferenceToVideo,
 }
-const SINGLE_EDIT: &str = " Refer directly to the target without picture numbers or source labels. Keep the user's target noun and its scope. For example, clothes means the whole outfit. Use specific item names only when requested.";
-const MULTI_EDIT: &str = " By default image 1 is the base. Respect the user's source assignments. Use lowercase image numbers only to distinguish sources that matter to this edit. Group details from the same source under one mention. Keep additions distinct from replacements.";
-const REGION_EDIT: &str = " The last picture is a close-up of the selected area for context. Apply the change there. This crop has no separate source number.";
-
 impl EnhanceMode {
     pub(crate) fn append_audio_guidance(self, job: &mut crate::TextJob) {
         job.system.push_str(r#"
@@ -202,16 +199,8 @@ Sound and speech
         job.prompt.push_str("\n\nInclude scene-appropriate sound unless silence is requested. For speech, have the person performing the speaking action (including a greeting) say the line to the intended listener. Keep their exact words and language, or supply a short line in the user's language if unspecified.");
     }
 
-    pub(crate) fn append_image_guidance(self, job: &mut crate::TextJob) {
+    pub(crate) fn append_video_guidance(self, job: &mut crate::TextJob) {
         let count = job.images.len();
-        if self == Self::Edit {
-            job.system.push_str(if count == 1 { SINGLE_EDIT } else { MULTI_EDIT });
-            if job.region.is_some() {
-                job.system.push_str(REGION_EDIT);
-            }
-            return;
-        }
-
         let labels = (1..=count)
             .map(|i| format!("image {i}"))
             .collect::<Vec<_>>()

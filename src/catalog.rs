@@ -85,32 +85,18 @@ impl Catalog {
         region: Option<[f32; 4]>,
     ) -> Result<TextJob> {
         let mode = model.enhance_mode(input.is_some());
-        // Canvas models condition on the finished image. Only reference models
-        // need explicit source labels and instructions about how to edit.
-        let canvas_edit = mode == EnhanceMode::Edit && !model.reference();
-        let prompt_mode = if canvas_edit { EnhanceMode::Generate } else { mode };
-        let mut job = self.enhance_job(prompt, vram, prompt_mode)?;
-        if prompt_mode == EnhanceMode::Generate {
-            model.apply_image_prompt_style(&mut job, mode);
-        }
+        let mut job = self.enhance_job(prompt, vram, mode)?;
         if let Some(primary) = input {
             job.images.extend(std::iter::once(primary)
                 .chain(refs.iter().filter(|_| model.multiple_inputs()).map(PathBuf::as_path))
                 .filter(|p| !crate::film::is_audio(p))
                 .map(Path::to_owned));
         }
-        if !job.images.is_empty() {
-            if !model.video() {
-                job.region = region;
-            }
-            if canvas_edit {
-                job.system.push_str("\nDescribe the finished result of the requested edit using the supplied image for context. Focus on the changed subject, match the surrounding style and preserve unrelated details. Omit image labels and editing instructions.");
-                if region.is_some() {
-                    job.system.push_str(" The second picture is a close-up of the selected area. Describe the desired content there.");
-                }
-            } else {
-                mode.append_image_guidance(&mut job);
-            }
+        if !model.video() {
+            job.region = region.filter(|_| !job.images.is_empty());
+            model.configure_image_prompt(&mut job);
+        } else if !job.images.is_empty() {
+            mode.append_video_guidance(&mut job);
         }
         if model.capabilities().supports_audio {
             mode.append_audio_guidance(&mut job);

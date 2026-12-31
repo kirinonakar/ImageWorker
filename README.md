@@ -32,7 +32,18 @@ Choose a model under **Model Settings → Background Removal**. The selection is
 
 Choose **Model settings → Prompt Enhance** and save to use a specific installed encoder for both automatic Enhance and Enhance now. Without a saved selection, the first available model is highlighted. ImageWorker prefers MOSS Image Qwen3.5 9B INT8, then the FLUX.3 and P-H3 Image W4A8 prompt upsamplers, in that order. ImageWorker searches `text_encoders` and `clip` recursively. Use **Add file** for compatible Qwen3.5 9B weights (.safetensors or .gguf) under the model folder. Click a filename to replace it or a model name to select it. Remove keeps the file on disk. Reset restores discovery and the default selection. Save applies the changes. This setting leaves the MOSS Image generation encoder unchanged.
 
-Editing works on the whole image, a rectangle, or a painted mask. **Enhance** adapts to the selected image model. Anima uses tags with an optional short sentence, SDXL and SD 1.5 use compact tags, and other image models use concise descriptions. Qwen Image and Ideogram get extra guidance for lettering and layout. For image-to-image and inpainting, Enhance describes the desired result. Reference-based edits identify each source and the requested change. Use **Enhance now** to check names, weights and exact lettering before generating.
+Editing works on the whole image, a rectangle, or a painted mask. **Enhance** uses the selected image model and input type. Use **Enhance now** to check the result, especially character names, weights and literal artwork text. The local encoder adapts the following prompt conventions. It does not use the vendors' hosted rewriting services.
+
+| Image model | Text to image | With input images |
+| --- | --- | --- |
+| [Anima](https://huggingface.co/circlestone-labs/Anima#prompting) | Ordered tags, with prose for complex actions and relationships | Natural caption of the desired appearance and pose |
+| [MOSS Image](https://github.com/OpenMOSS/MOSS-Image/blob/main/skills/moss-image-prompt-enhancer/SKILL.md) | A scene caption with spatial descriptions, reading order and quoted copy | Caption of the changed canvas or selected region |
+| [Qwen Image 2.1](https://github.com/QwenLM/Qwen-Image-2.1/tree/main/prompt_rewrite) | A detailed paragraph describing the finished image | Describe the change, how it fits and what stays consistent. Multiple inputs use `<image1>`, `<image2>`, etc. |
+| [MiniMax H3 Image](https://github.com/MiniMax-AI/MiniMax-H3-Image/blob/main/skills/h3-image-prompt-writing/SKILL.md) | Overall layout and subject relationships before styling and lettering | Describe the sources, resulting composition and changed details. Multiple inputs use `<Picture 1>`, `<Picture 2>`, etc. |
+| SD 1.5 and SDXL | Weighted tags and short phrases | Describe the desired appearance, starting with the changed subject |
+| Other image models | Natural descriptions with layout guidance for Ideogram | Reference models receive edit instructions. Canvas models receive descriptions of the intended result. |
+
+A selection close-up guides the rewrite and does not count as an additional reference. The image size and sampling settings remain under your control.
 
 ### Input
 
