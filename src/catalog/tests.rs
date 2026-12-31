@@ -128,6 +128,7 @@ fn enhance_video_sound_and_reference_tags() -> Result<()> {
     for family in [crate::Family::Ltx25, crate::Family::Wan22] {
         video.family = family;
         let job = cat.enhance_with_input("rain", 0., &video, None, &[], None)?;
+        assert_eq!(job.temperature, 0.7);
         assert_eq!(job.system.contains("Sound and speech"), family == crate::Family::Ltx25);
         assert_eq!(job.system.contains("silent video"), family == crate::Family::Wan22);
     }
@@ -232,7 +233,7 @@ fn h3_endpoints_and_references_are_distinct() -> Result<()> {
     assert!(!edit.accepts_end_frame());
     let plain = cat.enhance_with_input("draw", 0., edit, None, &[], None)?;
     assert_eq!(plain.prompt, "draw");
-    assert_eq!(plain.system, EnhanceMode::Generate.system_prompt());
+    assert!(plain.system.starts_with(EnhanceMode::Generate.system_prompt()));
     let single = cat.enhance_with_input("edit", 0., edit, Some(&first), &[], None)?;
     assert!(single.prompt.contains("image 1."));
     assert!(!single.prompt.contains("image 2"));
@@ -248,5 +249,47 @@ fn h3_endpoints_and_references_are_distinct() -> Result<()> {
     assert_eq!(pictures[0][(64, 32)], red);
     assert_eq!(pictures[1][(32, 64)], blue);
     assert_eq!(pictures[2][(0, 0)], red);
+    Ok(())
+}
+
+#[test]
+fn enhance_uses_target_image_family_and_input_mode() -> Result<()> {
+    use crate::Family::*;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let mut cat = h3_workflow_catalog(root)?;
+    cat.enhance_llm = Some(root.join("encoder"));
+    cat.moss_tokenizer = Some(root.join("tokenizer"));
+    let mut model = cat.find(PH3)?.clone();
+    let image = root.join("source.png");
+    let prompt = "masterpiece, (red fox:1.2)";
+    for (family, style) in [
+        (Anima, "tags first"),
+        (Sd15, "only compact"),
+        (Sdxl, "only compact"),
+        (Flux1, "natural sentences"),
+        (Flux3Klein, "natural sentences"),
+        (Krea2, "natural sentences"),
+        (ZImageTurbo, "natural sentences"),
+        (MossImage, "natural sentences"),
+        (MiniMaxH3Image, "natural sentences"),
+        (Ideogram46, "reading order"),
+        (QwenImage21, "reading order"),
+    ] {
+        model.family = family;
+        let plain = cat.enhance_with_input(prompt, 0., &model, None, &[], None)?;
+        assert_eq!(plain.prompt, prompt);
+        assert_eq!(plain.temperature, 0.35);
+        assert!(plain.system.contains(style), "{family:?}");
+        assert_eq!(plain.system.contains("Translate descriptions"), matches!(family, Anima | Sd15 | Sdxl));
+        let edit = cat.enhance_with_input(
+            prompt, 0., &model, Some(&image), &[], Some([0., 0., 0.5, 0.5]),
+        )?;
+        assert_eq!(edit.temperature, 0.35);
+        assert!(edit.system.contains("close-up"));
+        assert_eq!(edit.prompt.contains("image 1"), model.reference());
+        assert_eq!(edit.system.contains(style), !model.reference());
+        assert_eq!(edit.system.starts_with(EnhanceMode::Edit.system_prompt()), model.reference());
+    }
     Ok(())
 }

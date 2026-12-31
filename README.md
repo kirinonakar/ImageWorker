@@ -32,7 +32,7 @@ Choose a model under **Model Settings → Background Removal**. The selection is
 
 Choose **Model settings → Prompt Enhance** and save to use a specific installed encoder for both automatic Enhance and Enhance now. Without a saved selection, the first available model is highlighted. ImageWorker prefers MOSS Image Qwen3.5 9B INT8, then the FLUX.3 and P-H3 Image W4A8 prompt upsamplers, in that order. ImageWorker searches `text_encoders` and `clip` recursively. Use **Add file** for compatible Qwen3.5 9B weights (.safetensors or .gguf) under the model folder. Click a filename to replace it or a model name to select it. Remove keeps the file on disk. Reset restores discovery and the default selection. Save applies the changes. This setting leaves the MOSS Image generation encoder unchanged.
 
-Editing works on the whole image, a rectangle, or a painted mask. For edit models, a prompt rewritten by **Enhance** works better than a short, simple prompt.
+Editing works on the whole image, a rectangle, or a painted mask. **Enhance** adapts to the selected image model. Anima uses tags with an optional short sentence, SDXL and SD 1.5 use compact tags, and other image models use concise descriptions. Qwen Image and Ideogram get extra guidance for lettering and layout. For image-to-image and inpainting, Enhance describes the desired result. Reference-based edits identify each source and the requested change. Use **Enhance now** to check names, weights and exact lettering before generating.
 
 ### Input
 

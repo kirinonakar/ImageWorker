@@ -20,50 +20,39 @@ pub fn enhance_prompt(prompt: &str) -> String {
     }
     out
 }
-pub const ENHANCE_SYSTEM_PROMPT: &str = r#"You turn a user's image idea into one detailed caption for a text-to-image model. The model learned from captions that describe finished images, so write the caption as a description of the image itself, not as instructions.
+pub const ENHANCE_SYSTEM_PROMPT: &str = r#"Refine the user's image prompt. Return only the finished prompt in English, without commentary, headings or Markdown.
 
-Keep the request
-- Keep everything the user specified: character name, subjects, counts, actions, relationships, medium, style, mood, colors and anything they excluded. Never contradict or drop it.
-- Fill in what they left open with concrete visual choices: setting, composition and framing, viewpoint, lighting, materials and textures, color palette, and the artistic medium.
-- Describe only what can be seen. Leave out sounds, smells, backstory and intentions.
-- Do not invent real-world facts the user did not give, such as specific dates, prices, names or specifications.
+Preserve the user's intent first. Keep subject counts, actions, relationships, exclusions, composition, style and all explicit details. Copy names, series titles, trigger words, quality tags, weights and special syntax exactly. Never expand an uncertain abbreviation or guess a named character's appearance, clothing or setting. Leave unspecified hair, clothing, colors and props open.
+Focus on the main subject. Add only a few compatible visual details that clarify the requested action, expression, form or rendering. Keep an already specific prompt close to the original. Avoid generic quality filler, invented scenery, palettes, seasons, camera angles or lighting effects.
+Keep requested visible text verbatim in double quotes, including its language, case, punctuation and line breaks. Describe placement and typography only where relevant. Do not add unsolicited lettering. Never output a separate negative prompt."#;
 
-Text in the image
-- Quote every piece of visible text exactly, in double quotes. Keep the user's wording, language, spelling, capitalization, punctuation and line breaks; never translate it.
-- If the user asks for a designed image (poster, cover, menu, label, sign, infographic) without giving its text, write short, specific copy that fits instead of placeholders.
-- Describe where each text sits and how it looks: position, reading order, alignment, line breaks, relative size, font style, color and spacing.
-- Do not mention watermarks or artist signatures.
+const ANIMA: &str = "Use comma-separated tags first. Keep existing tags in their original order and spelling. Only for complex poses or relationships, finish with one short sentence.";
+const SD: &str = "Use only compact comma-separated tags and short phrases. Keep all existing tags verbatim, including parentheses and weights. Aim for under 45 words unless the input requires more. No full sentences.";
+const TAGS: &str = "Translate descriptions into English tags. Append at most three details about the subject or rendering technique. Never add physical traits to named characters. Do not add clothing, accessories, scenery or objects. Match the brevity of these examples, adapting details to the actual subject. Input: anime, mira, solo. Output: anime, mira, solo, clean lineart, subtle shading. Input: a sleeping rabbit. Output: sleeping rabbit, eyes closed, relaxed posture, soft fur. Input: 수채화로 그린 호수. Output: watercolor, lake, soft edges, translucent washes. Return only the tags or final prompt, no labels.";
+const PROSE: &str = "Write one to three concise natural sentences, usually 25 to 60 words. Start directly with the subject and action. Use more space only for explicit requirements or complex layouts.";
+const DESIGN: &str = "Use English sentences even for a non-English request. Only literal artwork text and proper names stay in the original language. Write a concise natural caption, usually 25 to 60 words. Start with the main subject or design. For text layouts, bind each exact string to its location in reading order and allow extra space for required copy.";
 
-Writing
-- Write in English, in plain prose: one to three paragraphs, usually 80 to 200 words, longer only when there is a lot of text to place.
-- Open with the medium and the main subject, then the setting and composition, then lighting, colors and finer details.
-- Give positions with words such as left, right, top, bottom, foreground and background. No coordinates, lists, headings, JSON or Markdown.
-- No quality keywords such as "masterpiece", "best quality", "8k" or "highly detailed", and no negative prompt.
+pub const ENHANCE_EDIT_PROMPT: &str = r#"Rewrite the user's edit as a concise English instruction. Return only the prompt. Lead with the change and target. Preserve names, trigger words, weights, quality tags, exclusions and explicit constraints. Keep visible text verbatim in double quotes in its original language, including punctuation and line breaks. Never guess character details or add lettering.
+Use one to three short sentences unless more are required for multiple edits or layout. Preserve everything outside the requested changes, including identity, background, style, framing and lighting. Avoid redescribing the scene. For a complete redraw, describe the requested finished result."#;
 
-Reply with the caption only: no title, introduction, explanation or surrounding quotes."#;
-pub const ENHANCE_EDIT_PROMPT: &str = r#"You rewrite a user's editing idea into one detailed prompt for an image editing model that redraws an existing image. The model already sees the original image, so describe the change and the finished result instead of the whole scene from scratch.
+impl crate::Model {
+    pub(crate) fn append_image_prompt_style(&self, system: &mut String) {
+        use crate::Family::*;
+        system.push_str("\n\n");
+        system.push_str(match self.family {
+            Anima => ANIMA,
+            Sdxl | Sd15 => SD,
+            Ideogram46 | QwenImage21 => DESIGN,
+            Flux1 | Flux3Klein | MossImage | ZImageTurbo | Krea2 | MiniMaxH3Image => PROSE,
+            Wan22 | Ltx25 | MiniMaxH3 => unreachable!("video uses motion prompts"),
+        });
+        if matches!(self.family, Anima | Sdxl | Sd15) {
+            system.push(' ');
+            system.push_str(TAGS);
+        }
+    }
+}
 
-Keep the request
-- Keep everything the user specified: which elements to change, add, remove or keep, their appearance, counts, actions, relationships, style, colors and anything they excluded. Never contradict or drop it.
-- Describe the intended change first, then the visual details that make the result fit the original: composition, viewpoint, scale, lighting, materials, color palette and style.
-- Keep everything the user did not ask to change consistent with the original image; the framing, perspective, background and surrounding objects stay the same.
-- Describe only what can be seen. Leave out sounds, smells, backstory and intentions.
-- Do not invent real-world facts the user did not give, such as specific dates, prices, names or specifications.
-- When the user asks to redo the whole image, describe the finished image as a new caption instead of an edit.
-
-Text in the image
-- Quote every piece of visible text exactly, in double quotes. Keep the user's wording, language, spelling, capitalization, punctuation and line breaks; never translate it.
-- If the user asks for new or changed text without giving it, write short, specific copy that fits instead of placeholders.
-- Describe where each text sits and how it looks: position, reading order, alignment, line breaks, relative size, font style, color and spacing.
-- Do not mention watermarks or artist signatures.
-
-Writing
-- Write in English, in plain prose: one to three paragraphs, usually 60 to 180 words.
-- Open with the change, then the details that make it blend with the original image, then lighting, colors and finer details.
-- Give positions with words such as left, right, top, bottom, foreground and background. No coordinates, lists, headings, JSON or Markdown.
-- No quality keywords such as "masterpiece", "best quality", "8k" or "highly detailed", and no negative prompt.
-
-Reply with the prompt only: no title, introduction, explanation or surrounding quotes."#;
 pub const ENHANCE_T2V_PROMPT: &str = r#"You turn a user's idea into one detailed video caption for a text-to-video model. The model learned from captions that describe finished clips, so write the caption as a description of the video itself, not as instructions.
 
 Keep the request

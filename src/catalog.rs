@@ -63,7 +63,10 @@ impl Catalog {
             region: None,
             system: mode.system_prompt().to_string(),
             max_tokens: 320,
-            temperature: 0.7,
+            temperature: match mode {
+                EnhanceMode::Generate | EnhanceMode::Edit => 0.35,
+                _ => 0.7,
+            },
             top_k: 64,
             top_p: 0.95,
             min_p: 0.05,
@@ -82,7 +85,14 @@ impl Catalog {
         region: Option<[f32; 4]>,
     ) -> Result<TextJob> {
         let mode = model.enhance_mode(input.is_some());
-        let mut job = self.enhance_job(prompt, vram, mode)?;
+        // Canvas models condition on the finished image. Only reference models
+        // need explicit source labels and instructions about how to edit.
+        let canvas_edit = mode == EnhanceMode::Edit && !model.reference();
+        let prompt_mode = if canvas_edit { EnhanceMode::Generate } else { mode };
+        let mut job = self.enhance_job(prompt, vram, prompt_mode)?;
+        if prompt_mode == EnhanceMode::Generate {
+            model.append_image_prompt_style(&mut job.system);
+        }
         if let Some(primary) = input {
             job.images.extend(std::iter::once(primary)
                 .chain(refs.iter().filter(|_| model.multiple_inputs()).map(PathBuf::as_path))
@@ -93,7 +103,14 @@ impl Catalog {
             if !model.video() {
                 job.region = region;
             }
-            mode.append_image_guidance(&mut job);
+            if canvas_edit {
+                job.system.push_str("\nDescribe the finished result of the requested edit using the supplied image for context. Focus on the changed subject, match the surrounding style and preserve unrelated details. Omit image labels and editing instructions.");
+                if region.is_some() {
+                    job.system.push_str(" The second picture is a close-up of the selected area. Describe the desired content there.");
+                }
+            } else {
+                mode.append_image_guidance(&mut job);
+            }
         }
         if model.capabilities().supports_audio {
             mode.append_audio_guidance(&mut job);
