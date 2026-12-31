@@ -448,10 +448,17 @@ fn main() -> Result<()> {
                     if follow_gui && req["method"] == "tools/call"
                         && !matches!(req["params"]["name"].as_str(), Some("job_status" | "job_cancel" | "release_memory"))
                         && let Ok(saved) = Config::read()
-                        && (saved.root != cfg.root || saved.model_files != cfg.model_files || cat.is_err())
+                        && (saved.root != cfg.root || saved.model_files != cfg.model_files
+                            || saved.added_models != cfg.added_models || saved.hidden_models != cfg.hidden_models
+                            || saved.package_files != cfg.package_files || saved.background_model != cfg.background_model
+                            || cat.is_err())
                     {
                         cfg.root = saved.root;
                         cfg.model_files = saved.model_files;
+                        cfg.added_models = saved.added_models;
+                        cfg.hidden_models = saved.hidden_models;
+                        cfg.package_files = saved.package_files;
+                        cfg.background_model = saved.background_model;
                         cfg.presets = saved.presets;
                         cfg.last = saved.last;
                         cat = cfg.catalog().map_err(|e| format!("{e:#}\n{CATALOG_FIX}"));

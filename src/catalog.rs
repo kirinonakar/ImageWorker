@@ -16,6 +16,8 @@ const MOSS_TOKENIZER: &str = "tokenizer_qwen3.5.json";
 #[derive(Default, Serialize, Debug)]
 pub struct Catalog {
     #[serde(skip)]
+    pub combination_families: BTreeMap<String, crate::Family>,
+    #[serde(skip)]
     pub combinations: BTreeMap<String, Vec<ModelFile>>,
     #[serde(skip)]
     pub upscale_files: Vec<ModelFile>,

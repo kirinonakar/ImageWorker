@@ -26,8 +26,7 @@ pub(super) enum Command {
     CaptureLastFrame { input: PathBuf, output: PathBuf },
     VideoFilter {
         filter: imageworker::film::VideoFilter,
-        root: PathBuf,
-        cuda: PathBuf,
+        cfg: Box<imageworker::Config>,
         input: PathBuf,
         output: PathBuf,
     },
@@ -131,9 +130,9 @@ pub(super) fn spawn_worker(
                     let result = imageworker::film::capture_last_frame(&input, &output, &stop);
                     let _ = send.send_blocking(Event::VideoExported(result.map(|_| output)));
                 }
-                Command::VideoFilter { root, cuda, input, output, filter } => {
+                Command::VideoFilter { cfg, input, output, filter } => {
                     session.clear();
-                    let result = filter.run(&root, &cuda, &input, &output, &stop, |s| {
+                    let result = filter.run(&cfg, &input, &output, &stop, |s| {
                         send.send_blocking(Event::Progress(s)).is_ok()
                     });
                     let _ = send.send_blocking(Event::VideoExported(result.map(|_| output)));

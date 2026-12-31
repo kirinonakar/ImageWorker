@@ -105,8 +105,18 @@ impl Catalog {
         }
         drop(sr);
         let resolver = Resolver::new(cfg, &root, &cat.loras);
-        // Preserve the workflow identity and family when its original weight is renamed.
+        // Explicit additions may be outside the auto-scanned subdirectories.
         let scanned = weights.len();
+        for id in cfg.added_models.keys() {
+            if !weights.iter().any(|(key, _, _)| key == id) {
+                weights.push((
+                    id.clone(),
+                    id.rsplit('/').next().unwrap().to_lowercase(),
+                    root.join(id),
+                ));
+            }
+        }
+        // Preserve the workflow identity and family when its original weight is renamed.
         for id in cfg
             .model_files
             .keys()
@@ -132,8 +142,13 @@ impl Catalog {
             .filter(|(_, n, _)| n.contains("wan2.2") && n.contains("high"))
             .collect();
         for (i, (id, n, p)) in weights.iter().enumerate() {
+            if cfg.hidden_models.contains_key(id) {
+                continue;
+            }
             let xl = id.to_lowercase().contains("xl");
-            let family = if id.starts_with("checkpoints/") {
+            let family = if let Some(&family) = cfg.added_models.get(id) {
+                family
+            } else if id.starts_with("checkpoints/") {
                 if xl { Sdxl } else { Sd15 }
             } else if n.starts_with("sdxl-inpaint") {
                 Sdxl
@@ -186,12 +201,23 @@ impl Catalog {
                 preset_lora: None,
             };
             let rows = cat.combinations.entry(id.clone()).or_default();
-            let primary = if id.starts_with("checkpoints/") {
+            cat.combination_families.insert(id.clone(), family);
+            let primary = if matches!(family, Sdxl | Sd15)
+                && !id.starts_with("unet/")
+                && !id.starts_with("diffusion_models/")
+            {
                 "model_path"
             } else {
                 "diffusion_model_path"
             };
-            resolver.bind(&mut m, rows, primary, id, (i < scanned).then_some(p));
+            let default = if i < scanned {
+                Some(p.clone())
+            } else if cfg.added_models.contains_key(id) {
+                resolver.lookup(primary, id)
+            } else {
+                None
+            };
+            resolver.bind(&mut m, rows, primary, id, default.as_ref());
             if primary == "diffusion_model_path" {
                 let mut part = |key: &str, prefix: &str| {
                     let file = parts
@@ -287,6 +313,9 @@ impl Catalog {
                 "pika_h3_flex_ref2va_v1_bf16.safetensors",
             ),
         ] {
+            if cfg.hidden_models.contains_key(id) {
+                continue;
+            }
             let adapter = cat
                 .loras
                 .values()
@@ -302,6 +331,7 @@ impl Catalog {
                 missing: vec![],
                 preset_lora: None,
             };
+            cat.combination_families.insert(id.into(), model.family);
             let rows = cat.combinations.entry(id.into()).or_default();
             resolver.bind(&mut model, rows, "lora", lora, adapter);
             let enabled = model.preset_lora.is_some() || cfg.model_files.contains_key(id);

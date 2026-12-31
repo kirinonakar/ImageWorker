@@ -37,6 +37,7 @@ pub(super) enum Package {
 
 #[derive(Clone)]
 pub(super) struct Weight {
+    pub(super) key: String,
     rmbg3_variant: bool,
     title: &'static str,
     path: PathBuf,
@@ -57,9 +58,9 @@ impl Package {
         }
     }
 
-    pub(super) fn files(self, root: &Path) -> Vec<Weight> {
+    pub(super) fn files(self, cfg: &Config) -> Vec<Weight> {
         const FILM_URL: &str = "https://github.com/dajes/frame-interpolation-pytorch/releases/download/v1.0.0/film_net_fp32.pt";
-        match self {
+        let mut files: Vec<Weight> = match self {
             Self::Upscalers => Vec::new(),
             Self::Vsr => film::VSR_FILES
                 .into_iter()
@@ -67,7 +68,8 @@ impl Package {
                 .map(|((folder, name, size), (title, remote, hash))| Weight {
                     rmbg3_variant: false,
                     title,
-                    path: root.join(folder).join(name),
+                    key: film::vsr_key(folder, name),
+                    path: cfg.package_path(&film::vsr_key(folder, name)),
                     size,
                     url: Some(format!("{BASE}/{remote}")),
                     hash,
@@ -82,23 +84,29 @@ impl Package {
                     ModelKind::Rmbg => (884_878_856, "566ed80c3d95f87ada6864d4cbe2290a1c5eb1c7bb0b123e984f60f76b02c3a7"),
                     ModelKind::BiRefNet => (885_082_437, "11341a6a1c12646627e8d28da025bfec8aad027929d377cbe8fd4759636cc77c"),
                 };
-                Weight { rmbg3_variant: kind.diffusion(), title, path: root.join("RMBG").join(kind.file()), size, hash, url: None }
+                Weight { rmbg3_variant: kind.diffusion(), title, key: kind.key(), path: cfg.package_path(&kind.key()), size, hash, url: None }
             }).chain([
-                Weight { rmbg3_variant: false, title: "RMBG 3.0 · Qwen3-VL 4B", path: root.join(background::ENCODER),
+                Weight { rmbg3_variant: false, title: "RMBG 3.0 · Qwen3-VL 4B", key: background::ENCODER.into(), path: cfg.package_path(background::ENCODER),
                     size: 4_858_559_240, hash: "32de113cbf8282b02cbff0794b637b9d6676da09314a1db5a30bcea9bf4ee01c", url: None },
-                Weight { rmbg3_variant: false, title: "RMBG 3.0 · FLUX.2 VAE", path: root.join(background::VAE),
+                Weight { rmbg3_variant: false, title: "RMBG 3.0 · FLUX.2 VAE", key: background::VAE.into(), path: cfg.package_path(background::VAE),
                     size: 336_213_556, hash: "d64f3a68e1cc4f9f4e29b6e0da38a0204fe9a49f2d4053f0ec1fa1ca02f9c4b5", url: None },
             ]).collect(),
             Self::Film => vec![Weight {
                 rmbg3_variant: false,
                 title: t("프레임 보간", "Frame interpolation"),
-                path: film::find_weights(root)
-                    .unwrap_or_else(|_| root.join("etcs/film_net_fp32.pt")),
+                key: film::FILM_FILE.into(),
+                path: cfg.package_path(film::FILM_FILE),
                 size: film::FILM_BYTES,
                 url: Some(FILM_URL.into()),
                 hash: film::FILM_SHA256,
             }],
+        };
+        for file in &mut files {
+            if cfg.package_files.contains_key(&file.key) {
+                file.url = None;
+            }
         }
+        files
     }
 }
 
@@ -326,7 +334,7 @@ impl Studio {
             .enumerate()
             .all(|(i, (folder, name, size))| {
                 self.video_installs[Package::Vsr as usize]
-                    .state(root, i, &root.join(folder).join(name), *size)
+                    .state(root, i, &self.cfg.package_path(&film::vsr_key(folder, name)), *size)
                     .is_none()
             })
     }
@@ -344,8 +352,8 @@ impl Studio {
             ..Default::default()
         };
         let (tx, rx) = async_channel::unbounded();
+        let files = package.files(&self.cfg);
         thread::spawn(move || {
-            let files = package.files(&root);
             let mut bad = Vec::new();
             let result = run(&root, &files, install, &stop, |msg, flags| {
                 bad = flags.to_vec();
@@ -381,11 +389,13 @@ impl Studio {
         &self,
         package: Package,
         files: &[Weight],
+        overrides: &BTreeMap<String, String>,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let job = &self.video_installs[package as usize];
         let root = &self.cfg.root;
-        let same = job.root == *root;
+        let pending = files.iter().any(|f| overrides.get(&f.key) != self.cfg.package_files.get(&f.key));
+        let same = !pending && job.root == *root;
         let mut panel = column()
             .id("video-form")
             .flex_1()
@@ -397,13 +407,17 @@ impl Studio {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(package.name()),
             );
+        panel = panel.child(label(t(
+            "파일명을 눌러 모델 폴더에서 선택하세요. 자동을 누르면 기본 경로로 돌아갑니다.",
+            "Click a filename to choose a file in the model folder. Auto restores default lookup.",
+        )));
         if package == Package::Background {
             use background::ModelKind;
             let selected = ModelKind::selected(&self.cfg);
             let mut choices = row().flex_none().flex_wrap();
             for (kind, name) in ModelKind::ALL {
                 let choice = button(kind.file(), name, selected == Some(kind)).w(px(if kind == ModelKind::Int8 { 195. } else { 150. }));
-                choices = if root.join("RMBG").join(kind.file()).is_file() {
+                choices = if self.cfg.package_path(&kind.key()).is_file() {
                     choices.child(choice.on_click(cx.listener(move |s, _, _, cx| {
                         s.cfg.background_model = kind.file().into();
                         s.schedule_save(cx);
@@ -424,9 +438,12 @@ impl Studio {
         for (i, file) in files.iter().enumerate() {
             let state = job.state(root, i, &file.path, file.size);
             let optional = file.rmbg3_variant && has_variant && !file.path.exists();
-            if state.is_some() {
+            if state.is_some() && file.url.is_some() {
                 needed += file.size;
             }
+            let key = file.key.clone();
+            let reset = key.clone();
+            let custom = overrides.contains_key(&key);
             let relative = file.path.strip_prefix(root).unwrap_or(&file.path);
             panel = panel.child(
                 column()
@@ -442,7 +459,13 @@ impl Studio {
                         .when(!optional && state.is_some(), |l| l.text_color(rgb(0xffb66b))),
                     )
                     .child(
-                        row()
+                        row().child(row()
+                            .id(("package-file", i))
+                            .flex_1()
+                            .min_w_0()
+                            .when(job.stop.is_none(), |d| d.cursor_pointer()
+                                .hover(|d| d.bg(rgb(0x354455)))
+                                .on_click(cx.listener(move |s, _, _, cx| s.pick_component(key.clone(), cx))))
                             .rounded(px(7.))
                             .p(px(8.))
                             .bg(rgb(0x293240))
@@ -453,7 +476,12 @@ impl Studio {
                                     .min_w_0()
                                     .text_size(px(13.))
                                     .child(relative.display().to_string()),
-                            ),
+                            )
+                            .child(label("…").text_color(rgb(ACCENT))))
+                        .child(button(("package-auto", i), t("자동", "Auto"), custom)
+                            .when(job.stop.is_none(), |d| d.on_click(cx.listener(move |s, _, _, cx| {
+                                s.set_package_file(package, &reset, None, cx);
+                            })))),
                     ),
             );
         }
@@ -468,7 +496,10 @@ impl Studio {
                 ),
             );
         }
-        let can_download = needed > 0 && files.iter().all(|file| file.url.is_some());
+        if pending {
+            return panel.child(label(t("파일 변경됨 · 저장 후 검증할 수 있습니다", "Files changed · Save before verifying")).text_color(rgb(ACCENT)));
+        }
+        let can_download = needed > 0;
         panel
             .when(package == Package::Background, |p| {
                 p.child(label(t("RMBG 3.0은 한 가지 버전과 Qwen3-VL 4B, FLUX.2 VAE가 필요합니다.",
@@ -519,8 +550,30 @@ mod tests {
     use super::{AtomicBool, Package, Result, missing_count, run, transfer};
 
     #[test]
+    fn explicit_weights_and_automatic_discovery() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = super::Config { root: dir.path().into(), ..Default::default() };
+        let film = dir.path().join("film_net_fp32.pt");
+        std::fs::write(&film, [])?;
+        assert_eq!(Package::Film.files(&cfg)[0].path, film);
+        for package in [Package::Vsr, Package::Film, Package::Background] {
+            let defaults = package.files(&cfg);
+            for (i, file) in defaults.iter().enumerate() {
+                let value = format!("custom/{i}");
+                cfg.package_files.insert(file.key.clone(), value.clone());
+                let files = package.files(&cfg);
+                assert_eq!(files[i].path, dir.path().join(value));
+                assert!(files[i].url.is_none());
+                cfg.package_files.remove(&file.key);
+                assert_eq!(package.files(&cfg)[i].path, file.path);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn one_rmbg3_variant_satisfies_the_group() {
-        let files = Package::Background.files(std::path::Path::new("models"));
+        let files = Package::Background.files(&super::Config::default());
         let variants: Vec<_> = files.iter().filter(|f| f.rmbg3_variant).collect();
         assert_eq!(variants.len(), 3);
         assert_eq!(missing_count(&files, |_, f| f.rmbg3_variant), 1);
@@ -538,7 +591,7 @@ mod tests {
         let mut bad = Vec::new();
         run(
             dir.path(),
-            &Package::Vsr.files(dir.path()),
+            &Package::Vsr.files(&super::Config { root: dir.path().into(), ..Default::default() }),
             false,
             &AtomicBool::new(false),
             |_, flags| bad = flags.to_vec(),

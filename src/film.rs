@@ -254,6 +254,8 @@ pub fn capture_last_frame(input: &Path, output: &Path, stop: &AtomicBool) -> Res
     ))
 }
 
+pub const FILM_FILE: &str = "etcs/film_net_fp32.pt";
+
 pub fn find_weights(root: &Path) -> Result<std::path::PathBuf> {
     const NAME: &str = "film_net_fp32.pt";
     // Prefer the usual locations when several model collections are present.
@@ -303,8 +305,7 @@ impl VideoFilter {
 
     pub fn run(
         self,
-        root: &Path,
-        cuda: &Path,
+        cfg: &crate::Config,
         input: &Path,
         output: &Path,
         stop: &AtomicBool,
@@ -315,8 +316,7 @@ impl VideoFilter {
         match self {
             Self::Upscale => upscale(
                 &exe.with_file_name("iw-vsr.exe"),
-                root,
-                cuda,
+                cfg,
                 input,
                 output,
                 stop,
@@ -325,14 +325,13 @@ impl VideoFilter {
             Self::Esrgan { path, scale } => {
                 ensure!((0.0..=8.0).contains(&scale), "Upscale scale must be between 0 and 8");
                 ensure!(path.is_file(), "Upscale model not found: {}", path.display());
-                let mut cmd = crate::cuda::command(&exe.with_file_name("iw.exe"), cuda)?;
+                let mut cmd = crate::cuda::command(&exe.with_file_name("iw.exe"), &cfg.cuda)?;
                 cmd.arg("esrgan-worker").arg(path).arg(scale.to_string());
                 run_filter(cmd, input, output, "esrgan", stop, progress)
             }
             Self::Interpolate => interpolate(
                 &exe.with_file_name("iw.exe"),
-                root,
-                cuda,
+                cfg,
                 input,
                 output,
                 stop,
@@ -344,15 +343,15 @@ impl VideoFilter {
 
 pub fn interpolate(
     exe: &Path,
-    root: &Path,
-    cuda: &Path,
+    cfg: &crate::Config,
     input: &Path,
     output: &Path,
     stop: &AtomicBool,
     progress: impl FnMut(String) -> bool + Send,
 ) -> Result<FilterOutput> {
-    let weights = find_weights(root)?;
-    let mut cmd = crate::cuda::command(exe, cuda)?;
+    let weights = cfg.package_path(FILM_FILE);
+    ensure!(weights.is_file(), "Missing FILM model: {}", weights.display());
+    let mut cmd = crate::cuda::command(exe, &cfg.cuda)?;
     cmd.arg("film-worker").arg(weights);
     run_filter(cmd, input, output, "film", stop, progress)
 }
@@ -362,6 +361,10 @@ pub const VSR_VAE: &str = "vae/kandinsky6_vsr2_kvae_bf16.safetensors";
 pub const VSR_LATENT: &str =
     "latent_upscale_models/kandinsky6_vsr2_latent_upscaler_x2_x4_bf16.safetensors";
 
+pub fn vsr_key(folder: &str, name: &str) -> String {
+    if folder.is_empty() { name.into() } else { format!("{folder}/{name}") }
+}
+
 pub const VSR_FILES: [(&str, &str, u64); 3] = [
     ("unet", VSR_MODEL, 1_517_321_824),
     ("", VSR_VAE, 3_477_800_286),
@@ -370,18 +373,17 @@ pub const VSR_FILES: [(&str, &str, u64); 3] = [
 
 pub fn upscale(
     exe: &Path,
-    root: &Path,
-    cuda: &Path,
+    cfg: &crate::Config,
     input: &Path,
     output: &Path,
     stop: &AtomicBool,
     progress: impl FnMut(String) -> bool + Send,
 ) -> Result<FilterOutput> {
-    let mut cmd = crate::cuda::command(exe, cuda)?;
+    let mut cmd = crate::cuda::command(exe, &cfg.cuda)?;
     // The native kernels expect the exact tensor layouts in the pinned release.
     // Reject partial downloads before mapping the weights in the worker.
     for (folder, name, size) in VSR_FILES {
-        let path = root.join(folder).join(name);
+        let path = cfg.package_path(&vsr_key(folder, name));
         let meta = path.metadata().with_context(|| {
             crate::tr!(
                 "Kandinsky VSR 모델을 찾지 못했습니다: {}",

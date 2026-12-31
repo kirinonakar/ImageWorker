@@ -184,3 +184,60 @@ fn list_scrollbars() -> Result<()> {
     assert_eq!(-left.handle.offset().y, left.handle.max_offset().y);
     Ok(())
 }
+
+#[core::prelude::v1::test]
+fn model_list_preview_and_category_reset() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let original = "checkpoints/baseXL.safetensors";
+    let extra = "custom.safetensors";
+    std::fs::create_dir(tmp.path().join("checkpoints"))?;
+    for file in [original, extra] {
+        std::fs::write(tmp.path().join(file), [])?;
+    }
+    let mut app = HeadlessAppContext::new(gpui_platform::current_platform(true).text_system());
+    let handle = app.open_window(size(px(1100.), px(760.)), |_, cx| {
+        cx.new(|cx| {
+            let mut s = Studio::with_config(
+                Ok(Config {
+                    root: tmp.path().into(),
+                    ..Default::default()
+                }),
+                cx,
+            );
+            s.events.close();
+            s.cfg_ready = false;
+            s.cat = s.cfg.catalog().unwrap();
+            s.open_model_editor(cx);
+            s
+        })
+    })?;
+    handle.update(&mut app, |s, _, cx| {
+        s.change_model_list(Family::Sdxl, ListChange::Hide(original.into()), cx);
+        s.change_model_list(Family::Anima, ListChange::Add(extra.into()), cx);
+        let (cfg, cat) = s.model_editor.as_ref().unwrap().preview.as_ref().unwrap();
+        assert!(!cat.combinations.contains_key(original));
+        assert!(s.cat.combinations.contains_key(original));
+        assert_eq!(cat.combination_families[extra], Family::Anima);
+        assert_eq!(cat.combinations[extra][0].key, "diffusion_model_path");
+        assert!(!cat.combinations[extra][0].missing);
+        let saved: Config = serde_json::from_value(serde_json::to_value(cfg).unwrap()).unwrap();
+        let restored = saved.catalog().unwrap();
+        assert!(!restored.models.iter().any(|m| m.id == original));
+        assert!(restored.models.iter().any(|m| m.id == extra));
+        s.change_model_list(Family::Sdxl, ListChange::Reset, cx);
+        let cat = s.model_editor.as_ref().unwrap().catalog(&s.cat);
+        assert_eq!(cat.combination_families[original], Family::Sdxl);
+        assert_eq!(cat.combination_families[extra], Family::Anima);
+        s.change_model_list(Family::Anima, ListChange::Reset, cx);
+        assert!(
+            !s.model_editor
+                .as_ref()
+                .unwrap()
+                .catalog(&s.cat)
+                .combinations
+                .contains_key(extra)
+        );
+        assert!(tmp.path().join(original).exists() && tmp.path().join(extra).exists());
+    })?;
+    Ok(())
+}

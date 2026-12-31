@@ -509,8 +509,7 @@ impl Studio {
         self.cancel.store(false, Ordering::Relaxed);
         self.commands.send(Command::VideoFilter {
             filter,
-            root: self.cfg.root.clone(),
-            cuda: self.cfg.cuda.clone(),
+            cfg: self.cfg.video_config(),
             input,
             output: std::path::absolute(output)?,
         })?;

@@ -114,7 +114,7 @@ impl Edit {
             .join(format!("iw_{}-{suffix}.mp4", file_stamp())));
         ensure!(output.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mp4")), "Expected .mp4 output");
         let mut job = VideoJob {
-            operation, root: cfg.root.clone(), cuda: cfg.cuda.clone(), input,
+            operation, cfg: cfg.video_config(), input,
             output: std::path::absolute(output)?, auto_name,
         };
         job.reserve_output(&[])?;
@@ -124,8 +124,7 @@ impl Edit {
 
 pub(super) struct VideoJob {
     operation: Operation,
-    root: PathBuf,
-    cuda: PathBuf,
+    cfg: Box<Config>,
     pub(super) input: VideoInput,
     pub(super) output: PathBuf,
     auto_name: bool,
@@ -224,8 +223,7 @@ impl VideoArgs {
         let output = std::path::absolute(output)?;
         let mut job = VideoJob {
             operation: Operation::Filter(filter),
-            root: cfg.root.clone(),
-            cuda: cfg.cuda.clone(),
+            cfg: cfg.video_config(),
             input,
             output,
             auto_name: self.output.is_none(),
@@ -315,8 +313,7 @@ impl VideoJob {
             Operation::Filter(filter) => filter,
         };
         let info = filter.clone().run(
-            &self.root,
-            &self.cuda,
+            &self.cfg,
             input,
             &self.output,
             stop,

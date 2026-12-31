@@ -39,10 +39,14 @@ impl ModelKind {
         }
     }
 
-    fn missing(self, root: &Path) -> Vec<PathBuf> {
-        let mut files = vec![root.join("RMBG").join(self.file())];
+    pub fn key(self) -> String {
+        format!("RMBG/{}", self.file())
+    }
+
+    fn missing(self, cfg: &Config) -> Vec<PathBuf> {
+        let mut files = vec![cfg.package_path(&self.key())];
         if self.diffusion() {
-            files.extend([root.join(ENCODER), root.join(VAE)]);
+            files.extend([cfg.package_path(ENCODER), cfg.package_path(VAE)]);
         }
         files.retain(|file| !file.is_file());
         files
@@ -51,8 +55,8 @@ impl ModelKind {
     pub fn list(cfg: &Config) -> serde_json::Value {
         let selected = Self::selected(cfg);
         json!(Self::ALL.map(|(kind, title)| {
-            let missing = kind.missing(&cfg.root);
-            json!({"id":kind.id(),"name":title,"file":kind.file(),"selected":selected==Some(kind),
+            let missing = kind.missing(cfg);
+            json!({"id":kind.id(),"name":title,"file":cfg.package_files.get(&kind.key()).map_or(kind.file(), String::as_str),"selected":selected==Some(kind),
                    "available":missing.is_empty(),"missing":missing})
         }))
     }
@@ -74,7 +78,7 @@ impl ModelKind {
     pub fn selected(cfg: &Config) -> Option<Self> {
         Self::ALL.into_iter().map(|(kind, _)| kind).find(|kind| {
             if cfg.background_model.is_empty() {
-                cfg.root.join("RMBG").join(kind.file()).is_file()
+                cfg.package_path(&kind.key()).is_file()
             } else {
                 cfg.background_model == kind.file()
                     || matches!(
@@ -99,10 +103,12 @@ pub struct Job {
     pub replace_input: bool,
     model: ModelKind,
     path: PathBuf,
+    components: Option<[PathBuf; 2]>,
 }
 
 struct CachedSession {
     path: PathBuf,
+    components: Option<[PathBuf; 2]>,
     modified: std::time::SystemTime,
     session: Backend,
 }
@@ -119,21 +125,17 @@ struct Diffusion(crate::engine::Engine);
 
 impl Diffusion {
     fn start(job: &Job) -> Result<Self> {
-        let root = job
-            .path
-            .parent()
-            .and_then(Path::parent)
-            .context("Invalid RMBG folder")?;
-        for file in [ENCODER, VAE] {
+        let components = job.components.as_ref().context("Missing RMBG components")?;
+        for file in components {
             ensure!(
-                root.join(file).is_file(),
+                file.is_file(),
                 "RMBG 3.0: {} {}",
                 t("모델 파일 없음", "Missing model"),
-                root.join(file).display()
+                file.display()
             );
         }
         let mut engine = crate::engine::Engine::new()?;
-        engine.load_rmbg(&job.path, &root.join(ENCODER), &root.join(VAE))?;
+        engine.load_rmbg(&job.path, &components[0], &components[1])?;
         Ok(Self(engine))
     }
 
@@ -205,14 +207,14 @@ impl Job {
                 "No background model selected. Check background_models or specify a model.",
             ))?,
         };
-        if let Some(file) = model.missing(&cfg.root).first() {
+        if let Some(file) = model.missing(cfg).first() {
             anyhow::bail!(
                 "{} {}",
                 t("모델 파일 없음", "Missing model"),
                 file.display()
             );
         }
-        let path = std::path::absolute(cfg.root.join("RMBG").join(model.file()))?;
+        let path = std::path::absolute(cfg.package_path(&model.key()))?;
         let output = output.unwrap_or_else(|| {
             output_dir
                 .unwrap_or_else(|| cfg.output_dir())
@@ -230,6 +232,9 @@ impl Job {
             output,
             model,
             path,
+            components: if model.diffusion() {
+                Some([std::path::absolute(cfg.package_path(ENCODER))?, std::path::absolute(cfg.package_path(VAE))?])
+            } else { None },
             from_result: false,
             replace_input: false,
         })
@@ -250,11 +255,12 @@ impl Job {
         let modified = self.path.metadata()?.modified()?;
         if !cache
             .as_ref()
-            .is_some_and(|c| c.path == self.path && c.modified == modified)
+            .is_some_and(|c| c.path == self.path && c.components == self.components && c.modified == modified)
         {
             *cache = None;
             *cache = Some(CachedSession {
                 path: self.path.clone(),
+                components: self.components.clone(),
                 modified,
                 session: if self.model.diffusion() {
                     Backend::Diffusion(Diffusion::start(self)?)
@@ -405,6 +411,28 @@ mod tests {
             assert!((943719..=1153433).contains(&(w * h)));
             assert!((w as f64 / h as f64 - width as f64 / height as f64).abs() < 0.01);
         }
+    }
+
+    #[test]
+    fn custom_background_components_follow_job() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = Config { root: dir.path().into(), ..Default::default() };
+        let input = cfg.root.join("input.png");
+        std::fs::write(&input, [])?;
+        for (key, file) in [
+            (ModelKind::Int8.key(), "model.safetensors"),
+            (super::ENCODER.into(), "encoder.safetensors"),
+            (super::VAE.into(), "vae.safetensors"),
+        ] {
+            std::fs::write(cfg.root.join(file), [])?;
+            cfg.package_files.insert(key, file.into());
+        }
+        let job = super::Job::new(&cfg, input.clone(), None, None, None)?;
+        assert_eq!(job.path, cfg.root.join("model.safetensors"));
+        assert_eq!(job.components, Some([cfg.root.join("encoder.safetensors"), cfg.root.join("vae.safetensors")]));
+        cfg.package_files.remove(super::VAE);
+        assert!(super::Job::new(&cfg, input, None, None, None).is_err());
+        Ok(())
     }
 
     #[test]

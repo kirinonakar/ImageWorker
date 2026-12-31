@@ -48,6 +48,12 @@ pub struct Config {
     pub workflows: BTreeMap<String, Workflow>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub model_files: BTreeMap<String, BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub added_models: BTreeMap<String, crate::Family>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub hidden_models: BTreeMap<String, crate::Family>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub package_files: BTreeMap<String, String>,
     #[serde(default)]
     pub last: String,
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
@@ -98,6 +104,9 @@ impl Default for Config {
             presets: BTreeMap::new(),
             workflows: BTreeMap::new(),
             model_files: BTreeMap::new(),
+            added_models: BTreeMap::new(),
+            hidden_models: BTreeMap::new(),
+            package_files: BTreeMap::new(),
             last: String::new(),
             favorites: Default::default(),
             recent_files: Vec::new(),
@@ -115,6 +124,29 @@ impl Default for Config {
     }
 }
 impl Config {
+    pub fn video_config(&self) -> Box<Self> {
+        Box::new(Self {
+            root: self.root.clone(),
+            cuda: self.cuda.clone(),
+            package_files: self.package_files.clone(),
+            ..Default::default()
+        })
+    }
+
+    /// Keys are the default paths relative to the configured model directory.
+    pub fn package_path(&self, key: &str) -> PathBuf {
+        if let Some(value) = self.package_files.get(key) {
+            if value.contains([':', '\\']) || value.split('/').any(|p| matches!(p, "" | "." | "..")) {
+                return PathBuf::new();
+            }
+            return self.root.join(value);
+        }
+        if key == crate::film::FILM_FILE && let Ok(path) = crate::film::find_weights(&self.root) {
+            return path;
+        }
+        self.root.join(key)
+    }
+
     pub fn catalog(&self) -> Result<Catalog> {
         Catalog::scan_config(self)
     }

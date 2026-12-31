@@ -1,6 +1,30 @@
 use super::*;
 use video_install::{Package, Weight};
 
+const ADD_MODEL: &str = "add-model";
+const CATEGORIES: &[(Family, &str)] = &[
+    (Family::Anima, "Anima"),
+    (Family::QwenImage21, "Qwen Image 2.1"),
+    (Family::Sdxl, "SDXL"),
+    (Family::Sd15, "SD15"),
+    (Family::Flux1, "FLUX.1"),
+    (Family::Flux3Klein, "FLUX.3 Klein"),
+    (Family::Ideogram46, "Ideogram 4.6"),
+    (Family::Krea2, "Krea 2"),
+    (Family::Ltx25, "LTX 2.5"),
+    (Family::MiniMaxH3, "MiniMax H3"),
+    (Family::MiniMaxH3Image, "MiniMax H3 Image"),
+    (Family::MossImage, "Moss Image"),
+    (Family::Wan22, "Wan 2.2"),
+    (Family::ZImageTurbo, "Z-Image Turbo"),
+];
+
+enum ListChange {
+    Add(String),
+    Hide(String),
+    Reset,
+}
+
 const ADD_UPSCALER: &str = "add-upscaler";
 
 pub(super) struct Editor {
@@ -8,18 +32,18 @@ pub(super) struct Editor {
     form_scroll: ListScroll,
     search: Field,
     selected: String,
+    family: Family,
     edits: BTreeMap<String, BTreeMap<String, String>>,
-    upscale_preview: Option<(Config, Catalog)>,
+    preview: Option<(Config, Catalog)>,
     picking: bool,
     package: Option<Package>,
+    package_files: BTreeMap<String, String>,
     weights: [Vec<Weight>; Package::ALL.len()],
 }
 
 impl Editor {
-    fn upscale_catalog<'a>(&'a self, original: &'a Catalog) -> &'a Catalog {
-        self.upscale_preview
-            .as_ref()
-            .map_or(original, |(_, cat)| cat)
+    fn catalog<'a>(&'a self, original: &'a Catalog) -> &'a Catalog {
+        self.preview.as_ref().map_or(original, |(_, cat)| cat)
     }
 
     fn file_group(&self) -> &str {
@@ -59,6 +83,7 @@ fn title(key: &str) -> &str {
         ),
         "tokenizer" => "Tokenizer",
         _ if key.starts_with("ae/") => "Kandinsky ImageSR · FLUX AE",
+        ADD_MODEL => t("모델 추가", "Add model"),
         ADD_UPSCALER => t("업스케일 모델 추가", "Add upscale model"),
         _ if key.starts_with("model/") => t("업스케일 모델", "Upscale model"),
         "lora" => "LoRA",
@@ -81,28 +106,49 @@ impl Studio {
         if self.model_editor.is_some() {
             return;
         }
-        let id = self
-            .cat
-            .models
-            .get(self.current)
-            .map(|m| &m.id)
-            .or_else(|| self.cat.combinations.keys().next());
+        let current = self.cat.models.get(self.current);
         let search = field("", cx);
         cx.observe(&search, |_, _, cx| cx.notify()).detach();
         self.model_editor = Some(Editor {
             list_scroll: ListScroll::default(),
             form_scroll: ListScroll::default(),
             search,
-            selected: id.cloned().unwrap_or_default(),
-            package: id.is_none().then_some(Package::Vsr),
-            weights: Package::ALL.map(|p| p.files(&self.cfg.root)),
+            selected: current.map(|m| m.id.clone()).unwrap_or_default(),
+            family: current.map_or(Family::Anima, |m| m.family),
+            package: None,
+            package_files: self.cfg.package_files.clone(),
+            weights: Package::ALL.map(|p| p.files(&self.cfg)),
             edits: BTreeMap::new(),
-            upscale_preview: None,
+            preview: None,
             picking: false,
         });
     }
 
-    fn pick_component(&mut self, key: String, cx: &mut Context<Self>) {
+    pub(super) fn set_package_file(
+        &mut self,
+        package: Package,
+        key: &str,
+        value: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(editor) = self.model_editor.as_mut() else {
+            return;
+        };
+        if let Some(value) = value {
+            editor.package_files.insert(key.into(), value);
+        } else {
+            editor.package_files.remove(key);
+        }
+        let cfg = Config {
+            root: self.cfg.root.clone(),
+            package_files: editor.package_files.clone(),
+            ..Default::default()
+        };
+        editor.weights[package as usize] = package.files(&cfg);
+        cx.notify();
+    }
+
+    pub(super) fn pick_component(&mut self, key: String, cx: &mut Context<Self>) {
         let Some(editor) = self.model_editor.as_mut() else {
             return;
         };
@@ -111,8 +157,12 @@ impl Studio {
         }
         editor.picking = true;
         let id = editor.file_group().to_owned();
+        let family = editor.family;
         let root = self.cfg.root.clone();
-        let extensions: &[&str] = if key == "tokenizer" {
+        let package = editor.package.filter(|p| *p != Package::Upscalers);
+        let extensions: &[&str] = if package.is_some() {
+            &[key.rsplit('.').next().unwrap()]
+        } else if key == "tokenizer" {
             &["json"]
         } else {
             &["safetensors", "gguf", "pth"]
@@ -141,6 +191,14 @@ impl Studio {
                     return;
                 };
                 let value = path.to_string_lossy().replace('\\', "/");
+                if let Some(package) = package {
+                    s.set_package_file(package, &key, Some(value), cx);
+                    return;
+                }
+                if key == ADD_MODEL {
+                    s.change_model_list(family, ListChange::Add(value), cx);
+                    return;
+                }
                 if (key == "lora" || key.starts_with("preset/")) && !value.starts_with("loras/") {
                     s.fail(anyhow::anyhow!(t(
                         "LoRA는 모델 폴더의 loras 안에서 선택하세요",
@@ -151,7 +209,7 @@ impl Studio {
                 let key = if key == ADD_UPSCALER {
                     let key = format!("model/{value}");
                     if editor
-                        .upscale_catalog(&s.cat)
+                        .catalog(&s.cat)
                         .upscale_files
                         .iter()
                         .any(|r| r.key == key || r.value == value)
@@ -175,10 +233,64 @@ impl Studio {
         .detach();
     }
 
+    fn change_model_list(&mut self, family: Family, change: ListChange, cx: &mut Context<Self>) {
+        let editor = self.model_editor.as_mut().unwrap();
+        let mut cfg = editor
+            .preview
+            .as_ref()
+            .map_or(&self.cfg, |(cfg, _)| cfg)
+            .clone();
+        match &change {
+            ListChange::Add(id) => {
+                if editor.catalog(&self.cat).combination_families.get(id) == Some(&family) {
+                    self.fail(anyhow::anyhow!(t(
+                        "이미 등록된 파일입니다",
+                        "File already added"
+                    )));
+                    return;
+                }
+                cfg.hidden_models.remove(id);
+                cfg.added_models.insert(id.clone(), family);
+            }
+            ListChange::Hide(id) => {
+                cfg.hidden_models.insert(id.clone(), family);
+            }
+            ListChange::Reset => {
+                cfg.hidden_models.retain(|_, f| *f != family);
+                cfg.added_models.retain(|_, f| *f != family);
+            }
+        }
+        let cat = match cfg.catalog() {
+            Ok(cat) => cat,
+            Err(err) => {
+                self.fail(err);
+                return;
+            }
+        };
+        let previous = editor.preview.as_ref().map_or(&self.cat, |(_, cat)| cat);
+        editor.edits.retain(|id, _| {
+            id == Catalog::UPSCALE_FILES
+                || cat.combination_families.get(id) == previous.combination_families.get(id)
+        });
+        if let ListChange::Add(id) = change {
+            editor
+                .search
+                .update(cx, |search, cx| search.set_text("", cx));
+            editor.form_scroll = ListScroll::default();
+            editor.selected = id;
+            editor.family = family;
+            editor.package = None;
+        } else if !cat.combinations.contains_key(&editor.selected) {
+            editor.selected.clear();
+        }
+        editor.preview = Some((cfg, cat));
+        cx.notify();
+    }
+
     fn change_upscale_list(&mut self, remove: Option<&str>, cx: &mut Context<Self>) {
         let editor = self.model_editor.as_mut().unwrap();
         let mut cfg = editor
-            .upscale_preview
+            .preview
             .as_ref()
             .map_or(&self.cfg, |(cfg, _)| cfg)
             .clone();
@@ -199,7 +311,7 @@ impl Studio {
             editor.edits.remove(Catalog::UPSCALE_FILES);
             editor.form_scroll = ListScroll::default();
         }
-        editor.upscale_preview = Some((cfg, cat));
+        editor.preview = Some((cfg, cat));
         cx.notify();
     }
 
@@ -208,11 +320,22 @@ impl Studio {
         if editor.picking {
             return Ok(());
         }
-        let selected = editor.selected.clone();
-        let package_open = editor.package.is_some();
         let edits = &editor.edits;
         let mut base = self.cfg.clone();
-        if let Some((preview, _)) = &editor.upscale_preview {
+        base.package_files.clone_from(&editor.package_files);
+        for (key, value) in &base.package_files {
+            if self.cfg.package_files.get(key) != Some(value) {
+                ensure!(
+                    base.package_path(key).is_file(),
+                    "{} {}",
+                    t("파일을 찾을 수 없습니다", "File not found"),
+                    value
+                );
+            }
+        }
+        if let Some((preview, _)) = &editor.preview {
+            base.hidden_models.clone_from(&preview.hidden_models);
+            base.added_models.clone_from(&preview.added_models);
             base.model_files.remove(Catalog::UPSCALE_FILES);
             if let Some(files) = preview.model_files.get(Catalog::UPSCALE_FILES) {
                 base.model_files
@@ -220,8 +343,9 @@ impl Studio {
             }
         }
         let (mut cfg, cat) = base.edit_files(&self.cat, edits)?;
-        let changed =
-            editor.upscale_preview.is_some() || edits.contains_key(Catalog::UPSCALE_FILES);
+        let changed = base.model_files.get(Catalog::UPSCALE_FILES)
+            != self.cfg.model_files.get(Catalog::UPSCALE_FILES)
+            || edits.contains_key(Catalog::UPSCALE_FILES);
         if changed {
             if !cat.upscalers.contains_key(&cfg.upscale) {
                 cfg.upscale.clear();
@@ -231,8 +355,21 @@ impl Studio {
             }
         }
         self.pending_save.save(&cfg)?;
+        for p in Package::ALL {
+            if editor.weights[p as usize]
+                .iter()
+                .any(|w| cfg.package_files.get(&w.key) != self.cfg.package_files.get(&w.key))
+            {
+                self.video_installs[p as usize] = Default::default();
+            }
+        }
         let current = self.cat.models.get(self.current).map(|m| &m.id);
-        let index = cat.models.iter().position(|m| Some(&m.id) == current);
+        let index = cat.models.iter().position(|m| {
+            self.cat
+                .models
+                .get(self.current)
+                .is_some_and(|old| m.id == old.id && m.family == old.family)
+        });
         if let Some(id) = current
             && let Some(changes) = edits.get(id)
         {
@@ -249,14 +386,9 @@ impl Studio {
         } else {
             self.prefetch_selected();
         }
-        if package_open || self.cat.combinations.contains_key(&selected) {
-            let editor = self.model_editor.as_mut().unwrap();
-            editor.edits.clear();
-            editor.upscale_preview = None;
-        } else {
-            self.model_editor = None;
-            self.open_model_editor(cx);
-        }
+        let editor = self.model_editor.as_mut().unwrap();
+        editor.edits.clear();
+        editor.preview = None;
         self.error = false;
         self.status = t("모델 조합을 저장했습니다", "Model files saved").into();
         Ok(())
@@ -278,8 +410,9 @@ impl Studio {
                         row()
                             .when(
                                 !self.cat.combinations.is_empty()
+                                    || editor.package_files != self.cfg.package_files
                                     || !editor.edits.is_empty()
-                                    || editor.upscale_preview.is_some(),
+                                    || editor.preview.is_some(),
                                 |r| {
                                     r.child(button("combo-save", t("저장", "Save"), true).on_click(
                                         cx.listener(|s, _, _, cx| {
@@ -305,21 +438,45 @@ impl Studio {
     fn combinations_panel(&self, editor: &Editor, cx: &mut Context<Self>) -> Div {
         let query = editor.search.read(cx).text().to_lowercase();
         let terms: Vec<_> = query.split_whitespace().collect();
-        let upscale_cat = editor.upscale_catalog(&self.cat);
-        let models: HashMap<_, _> = self.cat.models.iter().map(|m| (m.id.as_str(), m)).collect();
+        let cat = editor.catalog(&self.cat);
+        let models: HashMap<_, _> = cat.models.iter().map(|m| (m.id.as_str(), m)).collect();
+        let mut pinned = Vec::new();
         let mut found = false;
         let mut list = column().id("combos").flex_1().min_h_0().overflow_y_scroll();
-        let video = Package::ALL.into_iter().map(|p| (Some(p), p.name()));
-        let combinations = self.cat.combinations.keys().map(|id| (None, id.as_str()));
-        for (i, (package, id)) in video.chain(combinations).enumerate() {
+        let mut groups = Vec::new();
+        for &(family, name) in CATEGORIES {
+            let matching: Vec<_> = cat
+                .combinations
+                .keys()
+                .filter(|id| {
+                    let model = models.get(id.as_str());
+                    let actual = cat
+                        .combination_families
+                        .get(*id)
+                        .copied()
+                        .or_else(|| model.map(|m| m.family));
+                    actual == Some(family)
+                        && (sidebar::matches_search([name, id.as_str()], &terms)
+                            || model.is_some_and(|m| sidebar::matches_model(m, &terms)))
+                })
+                .collect();
+            if !matching.is_empty() || sidebar::matches_search([name], &terms) {
+                groups.push((None, Some(family), name, matching));
+            }
+        }
+        let packages = Package::ALL
+            .into_iter()
+            .map(|p| (Some(p), None, p.name(), Vec::new()));
+        let mut visible = Vec::new();
+        for (i, (package, family, id, items)) in packages.chain(groups).enumerate() {
             let matches = match package {
                 Some(Package::Upscalers) => {
                     let aliases = "업스케일 업스케일러 upscale upscalers";
                     sidebar::matches_search([id, aliases], &terms)
-                        || upscale_cat.upscale_files.iter().any(|r| {
+                        || cat.upscale_files.iter().any(|r| {
                             sidebar::matches_search([id, aliases, &r.value, &r.expected], &terms)
                         })
-                        || upscale_cat.upscalers.iter().any(|(name, model)| {
+                        || cat.upscalers.iter().any(|(name, model)| {
                             sidebar::matches_search([id, aliases, name, &model.arch], &terms)
                         })
                 }
@@ -338,64 +495,78 @@ impl Studio {
                     ],
                     &terms,
                 ),
-                None => match models.get(id) {
-                    Some(model) => sidebar::matches_model(model, &terms),
-                    None => sidebar::matches_search([id], &terms),
-                },
+                None => true,
             };
             if !matches {
                 continue;
             }
             found = true;
-            let active = editor.package == package && (package.is_some() || id == editor.selected);
-            let name = id.to_owned();
+            let active = editor.package == package && family.is_none_or(|f| f == editor.family);
+            let name = match package {
+                Some(Package::Vsr) => "VSR".into(),
+                Some(Package::Film) => "FILM".into(),
+                Some(Package::Background) => "BG".into(),
+                Some(Package::Upscalers) => t("업스케일", "Upscale").into(),
+                None => format!("{id}  ·  {}", items.len()),
+            };
             let missing = match package {
                 Some(Package::Upscalers) => {
-                    upscale_cat
-                        .upscale_files
-                        .iter()
-                        .filter(|r| r.missing)
-                        .count()
-                        + usize::from(upscale_cat.upscale_files.is_empty())
+                    cat.upscale_files.iter().filter(|r| r.missing).count()
+                        + usize::from(cat.upscale_files.is_empty())
                 }
                 Some(p) => self.video_installs[p as usize]
                     .missing(&self.cfg.root, &editor.weights[p as usize]),
-                None => self.cfg.missing_count(&self.cat, id),
+                None => items
+                    .iter()
+                    .map(|key| self.cfg.missing_count(cat, key))
+                    .sum(),
             };
-            list = list.child(
-                column()
-                    .id(("combo", i))
-                    .flex_none()
-                    .p(px(9.))
-                    .rounded(px(7.))
-                    .cursor_pointer()
-                    .bg(rgb(if active { 0x1d3a57 } else { PANEL }))
-                    .hover(|d| d.bg(rgb(0x354455)))
-                    .child(
-                        row().child(availability(missing == 0)).child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(px(13.))
-                                .child(id.to_owned()),
-                        ),
+            let empty = family.is_some() && items.is_empty();
+            if active {
+                visible = items;
+            }
+            let item = column()
+                .id(("combo", i))
+                .flex_none()
+                .px(px(9.))
+                .py(px(if package.is_some() { 6. } else { 9. }))
+                .rounded(px(7.))
+                .cursor_pointer()
+                .bg(rgb(if active { 0x1d3a57 } else { PANEL }))
+                .hover(|d| d.bg(rgb(0x354455)))
+                .child(
+                    row()
+                        .when(!empty, |r| r.child(availability(missing == 0)))
+                        .child(div().flex_1().min_w_0().text_size(px(13.)).child(name))
+                        .when(package.is_some() && missing > 0, |r| {
+                            r.child(label(missing.to_string()).text_color(rgb(0xffb66b)))
+                        }),
+                )
+                .when(package.is_none() && missing > 0, |d| {
+                    d.child(
+                        label(tr!("누락 {}개", "{} missing", missing)).text_color(rgb(0xffb66b)),
                     )
-                    .when(missing > 0, |d| {
-                        d.child(
-                            label(tr!("누락 {}개", "{} missing", missing))
-                                .text_color(rgb(0xffb66b)),
-                        )
-                    })
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        let editor = s.model_editor.as_mut().unwrap();
-                        editor.form_scroll = ListScroll::default();
-                        editor.package = package;
-                        if package.is_none() {
-                            editor.selected = name.clone();
-                        }
-                        cx.notify()
-                    })),
-            );
+                })
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    let editor = s.model_editor.as_mut().unwrap();
+                    editor.form_scroll = ListScroll::default();
+                    editor.package = package;
+                    if let Some(family) = family {
+                        editor.family = family;
+                        editor.selected.clear();
+                    }
+                    cx.notify()
+                }));
+            if package.is_some() {
+                let hint = if missing > 0 {
+                    format!("{id} · {}", tr!("누락 {}개", "{} missing", missing))
+                } else {
+                    id.to_owned()
+                };
+                pinned.push(item.flex_1().min_w_0().tooltip(tip(hint)));
+            } else {
+                list = list.child(item);
+            }
         }
         if !found {
             list = list.child(label(t("검색 결과가 없습니다", "No matches")));
@@ -406,12 +577,19 @@ impl Studio {
             .h_full()
             .child(label(t("모델 검색", "Search models")))
             .child(editor.search.clone())
+            .children({
+                let mut buttons = pinned.into_iter();
+                std::iter::from_fn(move || {
+                    let first = buttons.next()?;
+                    Some(row().flex_none().child(first).children(buttons.next()))
+                })
+            })
             .child(editor.list_scroll.wrap(list));
         let upscale = editor.package == Some(Package::Upscalers);
         if let Some(p) = editor.package
             && !upscale
         {
-            let form = self.video_form(p, &editor.weights[p as usize], cx);
+            let form = self.video_form(p, &editor.weights[p as usize], &editor.package_files, cx);
             return column()
                 .flex_1()
                 .min_h_0()
@@ -428,7 +606,11 @@ impl Studio {
         let heading = if upscale {
             Package::Upscalers.name()
         } else {
-            id
+            CATEGORIES
+                .iter()
+                .find(|(f, _)| *f == editor.family)
+                .unwrap()
+                .1
         };
         let mut form = column()
             .id("combo-form")
@@ -457,7 +639,7 @@ impl Studio {
                     "제거해도 파일은 유지됩니다. 초기화하면 자동 검색 목록과 기본 파일로 돌아갑니다.",
                     "Removing a model keeps its file. Reset restores detected models and default files.",
                 )));
-            if editor.upscale_preview.is_some() {
+            if editor.preview.is_some() {
                 form = form.child(
                     label(t(
                         "목록 변경됨 · 저장하면 적용됩니다",
@@ -470,7 +652,7 @@ impl Studio {
                 for (key, value) in edits {
                     if key.starts_with("model/")
                         && !value.is_empty()
-                        && !upscale_cat.upscale_files.iter().any(|r| &r.key == key)
+                        && !cat.upscale_files.iter().any(|r| &r.key == key)
                     {
                         extra.push(ModelFile {
                             key: key.clone(),
@@ -482,19 +664,120 @@ impl Studio {
                     }
                 }
             }
-            if upscale_cat.upscale_files.is_empty() && extra.is_empty() {
+            if cat.upscale_files.is_empty() && extra.is_empty() {
                 form = form.child(label(t(
                     "모델 폴더에서 파일을 선택한 후 저장하세요.",
                     "Choose a file in the model folder and save.",
                 )));
             }
+            form = self.component_rows(form, editor, cat, &extra, cx);
         } else {
-            extra = self.cfg.extra_loras(&self.cat, id);
+            let family = editor.family;
+            form = form.child(row().flex_none()
+                .child(button(ADD_MODEL, t("파일 추가…", "Add file…"), true)
+                    .on_click(cx.listener(|s, _, _, cx| s.pick_component(ADD_MODEL.into(), cx))))
+                .child(button("reset-models", t("초기화", "Reset"), false)
+                    .on_click(cx.listener(move |s, _, _, cx| s.change_model_list(family, ListChange::Reset, cx)))))
+                .child(label(t("제거하면 파일은 유지되고 목록에서 숨겨집니다. 초기화하면 이 분류의 자동 검색 목록으로 돌아갑니다.",
+                    "Remove hides models without deleting files. Reset restores automatic discovery for this category.")));
+            if editor.preview.is_some() {
+                form = form.child(
+                    label(t(
+                        "목록 변경됨 · 저장하면 적용됩니다",
+                        "List changed · Save to apply",
+                    ))
+                    .text_color(rgb(ACCENT)),
+                );
+            }
+            if visible.is_empty() {
+                form = form.child(label(t("표시할 모델이 없습니다", "No models to display")));
+            }
+            if let Some((cfg, _)) = &editor.preview {
+                visible.sort_by_key(|key| !cfg.added_models.contains_key(*key));
+            }
+            for (i, key) in visible.into_iter().enumerate() {
+                let expanded = key == id;
+                let select = key.clone();
+                let remove = key.clone();
+                let missing = self.cfg.missing_count(cat, key);
+                let mut item = column()
+                    .id(("model-entry", i))
+                    .flex_1()
+                    .min_w_0()
+                    .cursor_pointer()
+                    .rounded(px(7.))
+                    .p(px(8.))
+                    .bg(rgb(if expanded { 0x1d3a57 } else { PANEL }))
+                    .hover(|d| d.bg(rgb(0x354455)))
+                    .child(
+                        row()
+                            .child(availability(missing == 0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(13.))
+                                    .child(key.clone()),
+                            )
+                            .child(label(if expanded { "−" } else { "+" })),
+                    )
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        let e = s.model_editor.as_mut().unwrap();
+                        if expanded {
+                            e.selected.clear();
+                        } else {
+                            e.selected.clone_from(&select);
+                        }
+                        cx.notify();
+                    }));
+                if missing > 0 {
+                    item = item.child(
+                        label(tr!("누락 {}개", "{} missing", missing)).text_color(rgb(0xffb66b)),
+                    );
+                }
+                form = form.child(row().flex_none().child(item).child(
+                    button(("remove-model", i), t("제거", "Remove"), false).on_click(cx.listener(
+                        move |s, _, _, cx| {
+                            s.change_model_list(family, ListChange::Hide(remove.clone()), cx)
+                        },
+                    )),
+                ));
+                if expanded {
+                    let loras = self.cfg.extra_loras(cat, id);
+                    form = self.component_rows(form, editor, cat, &loras, cx);
+                }
+            }
         }
+        column()
+            .flex_1()
+            .min_h_0()
+            .child(label(t(
+                "파일명을 눌러 모델 폴더에서 선택하세요. 자동을 누르면 기본 조합으로 돌아갑니다.",
+                "Click a filename to browse the model folder. Auto restores default matching.",
+            )))
+            .child(
+                row()
+                    .flex_1()
+                    .min_h_0()
+                    .child(list)
+                    .child(editor.form_scroll.wrap(form).h_full()),
+            )
+    }
+
+    fn component_rows(
+        &self,
+        mut form: Stateful<Div>,
+        editor: &Editor,
+        cat: &Catalog,
+        extra: &[ModelFile],
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let upscale = editor.package == Some(Package::Upscalers);
+        let id = editor.file_group();
         let rows = if upscale {
-            display_order(&extra, &upscale_cat.upscale_files)
+            display_order(extra, &cat.upscale_files)
         } else {
-            display_order(&self.cat.combinations[id], &extra)
+            display_order(&cat.combinations[id], extra)
         };
         for (i, r) in rows.enumerate() {
             let added = upscale && i < extra.len();
@@ -502,7 +785,7 @@ impl Studio {
             let missing = r.missing && edited.is_none();
             let mut name = title(&r.key).to_owned();
             if let Some(slot) = r.key.strip_prefix("model/") {
-                if let Some(model) = upscale_cat.upscalers.get(slot) {
+                if let Some(model) = cat.upscalers.get(slot) {
                     let usage = if model.video() {
                         t("이미지 · 동영상", "Image · Video")
                     } else {
@@ -599,20 +882,7 @@ impl Studio {
                     ),
             );
         }
-        column()
-            .flex_1()
-            .min_h_0()
-            .child(label(t(
-                "파일명을 눌러 모델 폴더에서 선택하세요. 자동을 누르면 기본 조합으로 돌아갑니다.",
-                "Click a filename to browse the model folder. Auto restores default matching.",
-            )))
-            .child(
-                row()
-                    .flex_1()
-                    .min_h_0()
-                    .child(list)
-                    .child(editor.form_scroll.wrap(form).h_full()),
-            )
+        form
     }
 }
 
