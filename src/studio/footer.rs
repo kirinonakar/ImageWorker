@@ -238,6 +238,22 @@ impl Studio {
                                 .on_click(cx.listener(|s, _, _, cx| {
                                     s.set_prompt(String::new(), cx);
                                 })))
+                            .child(icon_button(
+                                "prompt-resize",
+                                if self.prompt_expanded { "\u{E70D}" } else { "\u{E70E}" },
+                                if self.prompt_expanded {
+                                    t("프롬프트 입력창 접기 (3줄)", "Collapse prompt to 3 lines")
+                                } else {
+                                    t("프롬프트 입력창 펼치기 (10줄)", "Expand prompt to 10 lines")
+                                },
+                            )
+                            .w(px(26.)).h(px(24.)).text_size(px(14.))
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.prompt_expanded = !s.prompt_expanded;
+                                let rows = if s.prompt_expanded { 10 } else { 3 };
+                                s.prompt.update(cx, |editor, cx| editor.set_rows(rows, cx));
+                                cx.notify();
+                            })))
                             .child(
                                 button(
                                     "enhance",

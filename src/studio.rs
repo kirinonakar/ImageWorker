@@ -103,6 +103,7 @@ pub(super) struct Studio {
     settings: Settings,
     fields: BTreeMap<String, Field>,
     prompt: Field,
+    prompt_expanded: bool,
     negative: Field,
     search: Field,
     workflow_name: Field,
@@ -380,10 +381,11 @@ impl Studio {
             settings: settings.clone(),
             fields: BTreeMap::new(),
             prompt: cx.new(|cx| {
-                BlockEditor::new(String::new(), font(FONT), cx)
-                    .min_height(px(66.))
-                    .max_height(px(66.))
+                let mut editor = BlockEditor::new(String::new(), font(FONT), cx);
+                editor.set_rows(3, cx);
+                editor
             }),
+            prompt_expanded: false,
             negative: cx.new(|cx| {
                 BlockEditor::new(DEFAULT_NEGATIVE.to_string(), font(FONT), cx)
                     .min_height(px(34.))

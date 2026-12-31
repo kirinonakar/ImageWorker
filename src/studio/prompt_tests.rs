@@ -62,7 +62,7 @@ fn prompt_buttons_and_saved_lists() -> Result<()> {
                     let p = b.center();
                     ((b.size.width.0 / scale - width).abs() < 1.
                         && (b.size.height.0 / scale - height).abs() < 1.
-                        && p.y.0 / scale > 500.)
+                        && p.y.0 / scale > 400.)
                         .then(|| point(px(p.x.0 / scale), px(p.y.0 / scale)))
                 })
                 .collect();
@@ -73,7 +73,17 @@ fn prompt_buttons_and_saved_lists() -> Result<()> {
     };
     let tools = buttons(&mut app, 26., 24.)?;
     let lists = buttons(&mut app, 34., 30.)?;
-    assert_eq!((tools.len(), lists.len()), (3, 2));
+    assert_eq!((tools.len(), lists.len()), (4, 2));
+    click(&mut app, handle, tools[3])?;
+    let expanded = buttons(&mut app, 26., 24.)?;
+    assert_eq!(expanded.len(), 4);
+    assert_eq!(tools[3].y - expanded[3].y, px(154.));
+    click(&mut app, handle, expanded[3])?;
+    assert_eq!(buttons(&mut app, 26., 24.)?, tools);
+    handle.update(&mut app, |s, _, cx| {
+        assert_eq!(s.prompt.read(cx).text(), text);
+        assert_eq!(s.negative.read(cx).text(), "blur");
+    })?;
     // The second toolbar icon opens recent files.
     let recent = app.update_window(handle.into(), |_, w, _| {
         let scale = w.scale_factor();

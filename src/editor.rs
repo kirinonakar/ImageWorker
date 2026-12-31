@@ -151,6 +151,14 @@ impl BlockEditor {
         self
     }
 
+    pub fn set_rows(&mut self, rows: u8, cx: &mut Context<Self>) {
+        let height = px(LINE_HEIGHT * f32::from(rows));
+        self.min_height = Some(height);
+        self.max_height = Some(height);
+        self.revealed = None;
+        cx.notify();
+    }
+
     pub fn text(&self) -> String {
         self.text.to_string()
     }
