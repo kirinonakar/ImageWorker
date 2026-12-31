@@ -1,5 +1,22 @@
 use super::*;
 
+#[derive(Clone)]
+struct DragMedia(PathBuf);
+
+impl Render for DragMedia {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().bg(rgb(PANEL)).rounded_md().p_2().text_color(rgb(TEXT))
+            .child(self.0.file_name().unwrap_or_default().to_string_lossy().into_owned())
+    }
+}
+
+pub(super) fn draggable(item: Stateful<Div>, path: &PathBuf, cx: &mut Context<Studio>) -> Stateful<Div> {
+    let target = path.clone();
+    item.on_drag(DragMedia(path.clone()), |drag, _, _, cx| cx.new(|_| drag.clone()))
+        .drag_over::<DragMedia>(|style, _, _, _| style.border_2().border_color(rgb(GREEN)))
+        .on_drop(cx.listener(move |s, drag: &DragMedia, _, cx| s.sort_inputs(&drag.0, &target, cx)))
+}
+
 fn fmt_duration(d: Duration) -> String {
     let secs = d.as_secs();
     let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
@@ -81,10 +98,13 @@ impl Studio {
         format!("{percent:.0}%")
     }
 
-    pub(super) fn history_strip(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn history_strip(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let show_numbers = self.merge_inputs.len() >= 2
+            || self.history.iter().filter(|(_, k)| *k == HistoryKind::Video).count() > 1;
         row()
             .flex_none()
-            .overflow_hidden()
+            .id("history-strip")
+            .overflow_x_scroll()
             .children(self.history.iter().enumerate().map(|(i, (p, kind))| {
                 let path = p.clone();
                 let video_result = *kind == HistoryKind::VideoResult;
@@ -93,8 +113,8 @@ impl Studio {
                 let active = self.selected_input(p) || self.active_video() == Some(p);
                 let radius = px(6.);
                 let border = px(if active { 3. } else { 1. });
-                div()
-                    .id(("history", i))
+                let number = self.merge_inputs.iter().position(|v| v == p);
+                draggable(div().id(("history", i)), p, cx).flex_none()
                     .relative()
                     .size(px(46.))
                     .rounded(radius)
@@ -129,6 +149,10 @@ impl Studio {
                             None => style(img(path.clone())).into_any_element(),
                         }
                     })
+                    .when_some(number.filter(|_| show_numbers), |d, n| {
+                        d.child(div().absolute().top_0().left_0().bg(rgb(ACCENT)).px_1()
+                            .text_color(rgb(BG)).text_size(px(11.)).child((n+1).to_string()))
+                    })
                     .when(*kind != HistoryKind::Image, |d| {
                         d.child(
                             div()
@@ -141,8 +165,11 @@ impl Studio {
                         )
                     })
                     .on_click(cx.listener(move |s, e: &ClickEvent, _, cx| {
-                        if video_result && s.is_video() && e.modifiers().control && film::is_video(&path) {
-                            s.select_source_video(path.clone(), cx);
+                        if video && e.modifiers().control {
+                            if video_result && s.is_video() && s.active_video().is_none() {
+                                s.select_source_video(path.clone(), cx);
+                            }
+                            s.toggle_merge_input(&path);
                         } else if video_result {
                             s.show_video(path.clone(), "");
                         } else if video {
@@ -160,8 +187,8 @@ impl Studio {
                     }))
             }))
             .child(label(t(
-                "클릭: 선택/해제 · Ctrl+클릭: 여러 장 선택",
-                "Click to select/deselect · Ctrl-click for multiple images",
+                "드래그: 순서 변경 · Ctrl+클릭: 여러 파일 선택",
+                "Drag to reorder · Ctrl-click to select multiple files",
             )))
     }
 

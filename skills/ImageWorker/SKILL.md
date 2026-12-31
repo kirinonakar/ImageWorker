@@ -1,6 +1,6 @@
 ---
 name: ImageWorker
-description: Use iw.exe to generate or edit local images and video, inpaint, remove backgrounds, upscale, and interpolate frames.
+description: Use iw.exe to generate or edit local images and video, inpaint, remove backgrounds, upscale, interpolate frames, merge videos, and cut clips.
 ---
 
 # ImageWorker
@@ -10,7 +10,7 @@ Run PowerShell in the folder containing `iw.exe`. Use `.\iw.exe generate --help`
 ## Choose a command
 
 - To create or edit with a prompt, use `generate`. For several references or repeated requests, see **Batch**.
-- To process an existing file without a prompt, skip to **File filters**. Each filter has its own model list.
+- To process an existing file without a prompt, skip to **File filters**.
 - Use `--root "D:\models"` on each command to override the configured model folder. Run `.\iw.exe doctor` for missing runtime or model dependencies.
 
 ## Generate
@@ -64,13 +64,15 @@ Inpainting requires exactly one of `--mask` and `--region` plus the source image
 
 ## File filters
 
-Each command requires `-i` with one existing local file. Replace `UPSCALER_ID` with an exact ID from the preceding list.
+Use `-i` for local input files. Replace `UPSCALER_ID` with an exact ID from the preceding list.
 
 ```powershell
 .\iw.exe background-models
 .\iw.exe remove-background -i photo.jpg -o cutout.png
 .\iw.exe upscalers
 .\iw.exe upscale -i photo.jpg -m "UPSCALER_ID" --scale 2 -o large.png
+.\iw.exe merge -i first.mp4 second.mp4 -o joined.mp4
+.\iw.exe cut -i joined.mp4 --start 1.5 --end 6 -o clip.mp4
 .\iw.exe video-upscalers
 .\iw.exe video-upscale -i clip.mp4 -o large.mp4
 .\iw.exe video-interpolate -i clip.mp4 -o smooth.mp4
@@ -78,6 +80,7 @@ Each command requires `-i` with one existing local file. Replace `UPSCALER_ID` w
 
 - Background removal keeps the source size and transparency. Omit `-m` for the Studio selection or pass an ID with `available: true`, e.g. `-m rmbg3-int8`. See `missing` for required files. Output must be PNG.
 - Image upscaling requires `-m`. `--scale` sets the total factor up to 8 (0 or omitted uses native). Kandinsky ImageSR accepts 1, 2 or 4. `--vram` applies to diffusion upscalers.
+- Merge follows input order. Cut uses start and end times in seconds. Both write a new MP4.
 - Video upscaling preserves fps. Default Kandinsky VSR is fixed at 2x. Use `-m` from `video-upscalers` and `--scale` for per-frame alternatives. Interpolation uses FILM to double fps without model or scale options. Both support MP4, animated WebP, AVIF and GIF. Use MP4 to preserve audio. Set the output extension or use `--format` for automatic naming. Without either, the saved video format applies, defaulting to MP4.
 
 ## Output

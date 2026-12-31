@@ -81,11 +81,11 @@ impl Player {
         }
     }
     // Start both clocks only once the first decoded image can be displayed.
-    fn start_clock(&mut self) {
+    fn start_clock(&mut self, end: Option<f32>) {
         if let Some(audio) = &self.audio {
-            audio.play(self.position);
+            audio.play(self.position, end);
         } else if let Some(file) = &self.audio_file {
-            self.audio = Audio::open(self.seq, file, self.position);
+            self.audio = Audio::open(self.seq, file, self.position, end);
         }
         self.clock = Some((Instant::now(), self.position));
     }
@@ -138,7 +138,7 @@ struct Audio {
 }
 impl Audio {
     /// 임시 WAV 파일을 열고 `from`초부터 재생한다. 실패하면 조용히 None.
-    fn open(id: u64, file: &std::path::Path, from: f32) -> Option<Self> {
+    fn open(id: u64, file: &std::path::Path, from: f32, end: Option<f32>) -> Option<Self> {
         let alias = format!("iw{id}");
         mci(&format!(
             "open \"{}\" type waveaudio alias {alias}",
@@ -147,15 +147,12 @@ impl Audio {
         .ok()?;
         let audio = Self { alias };
         mci(&format!("set {} time format milliseconds", audio.alias)).ok()?;
-        audio.play(from);
+        audio.play(from, end);
         Some(audio)
     }
-    fn play(&self, from: f32) {
-        let _ = mci(&format!(
-            "play {} from {}",
-            self.alias,
-            (from.max(0.) * 1000.) as u32
-        ));
+    fn play(&self, from: f32, end: Option<f32>) {
+        let until = end.map_or_else(String::new, |b| format!(" to {}", (b * 1000.) as u32));
+        let _ = mci(&format!("play {} from {}{until}", self.alias, (from.max(0.) * 1000.) as u32));
     }
     fn pause(&self) {
         let _ = mci(&format!("pause {}", self.alias));
@@ -339,11 +336,17 @@ impl Studio {
         }
     }
 
+    fn playback_range(&self, path: &PathBuf) -> Option<std::ops::Range<f32>> {
+        let [Some(a), Some(b)] = *self.cut_marks.get(path)? else { return None };
+        (a < b).then_some(a..b)
+    }
+
     /// 동영상을 앱 안에서 재생한다. 이미 열린 영상이면 재생/일시정지를 전환한다.
     fn toggle_play(&mut self, path: &PathBuf, cx: &mut Context<Self>) {
         // 아직 열지 않았거나 끝까지 본 영상은 처음부터 다시 연다.
         let restart = match self.player.as_ref().filter(|p| &p.path == path) {
-            Some(p) => p.ended,
+            Some(p) => p.ended || (!p.playing && self.playback_range(path)
+                .is_some_and(|range| !range.contains(&p.position()))),
             None => true,
         };
         if restart {
@@ -376,6 +379,11 @@ impl Studio {
         start: f32,
         playing: bool,
     ) {
+        let start = if playing {
+            self.playback_range(&path).filter(|r| !r.contains(&start)).map_or(start, |r| r.start)
+        } else {
+            start
+        };
         self.seek_drag = None;
         self.player_seq += 1;
         let seq = self.player_seq;
@@ -438,6 +446,8 @@ impl Studio {
             Stop,
             Loop(PathBuf, media::VideoInfo),
         }
+        let range = self.playback_range(&self.player.as_ref()?.path);
+        let end = range.as_ref().map(|r| r.end);
         let next = {
             let Some(player) = self
                 .player
@@ -452,19 +462,37 @@ impl Studio {
             }
             if !player.animation {
                 if player.clock.is_none() && player.displayed_frames > 0 {
-                    player.start_clock();
+                    player.start_clock(end);
                 }
                 player.position = player.clock_position();
+                // MCI stops at whole milliseconds. Do not wait for a fractional remainder.
+                if let Some(b) = end && b - player.position < 0.001 {
+                    player.position = b;
+                }
             }
             let mut changed = false;
             // Bound catch-up work by the decoder queue size.
             let mut remaining = player.frames.as_ref()?.len() + 1;
             loop {
+                if let Some(b) = end && player.position >= b {
+                    player.position = b;
+                    let repeat = if player.animation { self.animation_loop } else { self.loop_play };
+                    if repeat {
+                        break Next::Loop(player.path.clone(), info);
+                    }
+                    player.playing = false;
+                    player.ended = true;
+                    player.frames = None;
+                    break Next::Stop;
+                }
                 let received = match player.pending_frame.take() {
                     Some(frame) => Ok(frame),
                     None => player.frames.as_ref()?.try_recv(),
                 };
                 match received {
+                    Ok(frame) if frame.restart && range.is_some() && self.animation_loop => {
+                        break Next::Loop(player.path.clone(), info);
+                    }
                     Ok(frame) if frame.restart && !self.animation_loop => {
                         player.playing = false;
                         player.ended = true;
@@ -480,7 +508,11 @@ impl Studio {
                             let pts = frame.end - frame.delay;
                             if player.clock.is_none() {
                                 player.position = pts.max(player.stream_start);
-                                player.start_clock();
+                                player.start_clock(end);
+                            }
+                            if end.is_some_and(|b| pts >= b) {
+                                player.pending_frame = Some(frame);
+                                break Next::Continue(0.05);
                             }
                             if pts > player.position + 0.001 {
                                 player.pending_frame = Some(frame);
@@ -496,8 +528,9 @@ impl Studio {
                         player.frame = Some(image);
                         player.displayed_frames += 1;
                         if player.animation {
-                            player.position = frame.end;
-                            break Next::Continue(frame.delay);
+                            let until = end.map_or(frame.end, |b| b.min(frame.end));
+                            player.position = until;
+                            break Next::Continue(frame.delay - (frame.end - until));
                         }
                         changed = true;
                         remaining -= 1;
@@ -529,6 +562,10 @@ impl Studio {
         match next {
             Next::Continue(delay) => {
                 cx.notify();
+                let delay = match (&self.player, end) {
+                    (Some(p), Some(b)) if !p.animation => delay.min(b - p.position),
+                    _ => delay,
+                };
                 Some(Duration::from_secs_f32(delay.clamp(0.001, 86400.)))
             }
             Next::Stop => {
@@ -541,8 +578,7 @@ impl Studio {
                 None
             }
             Next::Loop(path, info) => {
-                // 반복 재생은 처음부터 디코더를 다시 연다.
-                self.start_stream(path, Some(info), 0., true);
+                self.start_stream(path, Some(info), range.map_or(0., |r| r.start), true);
                 None
             }
         }
@@ -614,9 +650,10 @@ impl Studio {
     fn begin_seek(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
         let Some(info) = self.video_info.filter(|info| info.duration > 0.) else { return };
         let Some(path) = self.active_video().cloned() else { return };
+        let bounded = self.playback_range(&path).is_some();
         let mut resume = false;
         if let Some(player) = self.player.as_mut() {
-            resume = player.playing || player.ended;
+            resume = player.playing || (player.ended && !bounded);
             player.pause();
         }
         // One decoder at a time, with only the latest pointer position queued.
@@ -657,7 +694,11 @@ impl Studio {
         let bounds = self.seek_track.get();
         let width = f32::from(bounds.size.width).max(1.);
         let fraction = (f32::from(position.x - bounds.origin.x) / width).clamp(0., 1.);
-        let time = fraction * info.duration;
+        let mut time = fraction * info.duration;
+        // Paused scrubbing remains unrestricted so either marker can be moved.
+        if drag.resume && let Some(range) = self.playback_range(path) {
+            time = time.clamp(range.start, (range.end - 1. / info.fps.max(1.)).max(range.start));
+        }
         let last = (info.duration - 1. / info.fps.max(1.)).max(0.);
         let start = time.min(last);
         if finish {
@@ -679,6 +720,26 @@ impl Studio {
         }
         cx.notify();
     }
+    pub(super) fn mark_cut(&mut self, index: usize) {
+        let Some(path) = self.active_video().cloned() else { return };
+        let Some(info) = self.video_info else { return };
+        let mut time = self.player.as_ref().filter(|p| p.path == path).map_or(0., Player::position);
+        if index == 1 && info.duration > 0. && time >= info.duration - 1. / info.fps.max(1.) {
+            time = info.duration;
+        }
+        let mark = &mut self.cut_marks.entry(path.clone()).or_default()[index];
+        *mark = (*mark != Some(time)).then_some(time);
+        let end = self.playback_range(&path).map(|r| r.end);
+        if let Some(p) = self.player.as_mut().filter(|p| p.playing && p.clock.is_some()) {
+            if end.is_some_and(|b| time >= b) {
+                if let Some(audio) = &p.audio { audio.pause(); }
+            } else {
+                p.start_clock(end);
+            }
+        }
+        self.error = false;
+    }
+
     pub(super) fn active_video(&self) -> Option<&PathBuf> {
         if self.source {
             self.source_video.as_ref()
@@ -818,6 +879,7 @@ impl Studio {
                     .into_any_element(),
                 None => label(t("프레임을 불러오는 중…", "Loading frames…")).into_any_element(),
             });
+        let marks = self.cut_marks.get(path).copied().unwrap_or_default();
         let seek = div()
             .id("seek")
             .relative()
@@ -860,6 +922,10 @@ impl Studio {
                     .inset_0()
                     .size_full(),
             )
+            .children(marks.iter().flatten().filter(|_| duration > 0.).map(|&time| {
+                div().absolute().left(relative((time / duration).clamp(0., 1.)))
+                    .top(px(2.)).h(px(20.)).w(px(2.)).bg(rgb(GREEN))
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|s, e: &MouseDownEvent, _, cx| s.begin_seek(e.position, cx)),
@@ -972,6 +1038,45 @@ fn video_source_and_result_tabs() -> Result<()> {
         assert!(s.status_text().contains(&timing), "{}", s.status_text());
         assert!(s.source && s.result.is_none() && !s.video_result);
         assert_eq!(s.active_video(), Some(&clip));
+        s.mark_cut(0);
+        assert_eq!(s.cut_marks[&clip], [Some(0.), None]);
+        assert!(s.playback_range(&clip).is_none());
+        s.cut_marks.insert(clip.clone(), [Some(0.25), Some(0.75)]);
+        s.toggle_play(&clip, cx);
+        for repeat in [false, true] {
+            s.loop_play = repeat;
+            let p = s.player.as_mut().unwrap();
+            assert_eq!(p.stream_start, 0.25);
+            let seq = p.seq;
+            p.frames = Some(async_channel::bounded(1).1);
+            p.position = 0.75;
+            assert!(s.tick(seq, s.tick_seq, cx).is_none());
+            let p = s.player.as_ref().unwrap();
+            if repeat {
+                assert!(p.playing && p.seq != seq);
+                assert_eq!(p.position, 0.25);
+            } else {
+                assert!(p.ended && !p.playing);
+                assert_eq!(p.position, 0.75);
+                s.toggle_play(&clip, cx);
+            }
+        }
+        s.loop_play = false;
+        s.cut_marks.remove(&clip);
+        s.open_media(std::slice::from_ref(&clip), cx)?;
+        s.open_media(std::slice::from_ref(&output), cx)?;
+        assert_eq!(s.merge_inputs, [clip.clone(), output.clone()]);
+        s.open_media(&[clip.clone(), output.clone()], cx)?;
+        assert_eq!(s.merge_inputs, [clip.clone(), output.clone()]);
+        s.sort_inputs(&output, &clip, cx);
+        assert_eq!(s.merge_inputs, [output.clone(), clip.clone()]);
+        s.toggle_merge_input(&output);
+        assert_eq!(s.merge_inputs, [clip.clone()]);
+        s.toggle_merge_input(&output);
+        assert_eq!(s.merge_inputs, [clip.clone(), output.clone()]);
+        assert_eq!(s.history[0].0, clip);
+        assert_eq!(s.history[1].0, output);
+        assert_eq!(s.active_video(), Some(&clip));
         s.open_media(&[still.clone(), clip.clone()], cx)?;
         assert!(s.source && s.result.is_none() && s.active_video().is_none());
         assert_eq!(s.input.as_ref(), Some(&still));
@@ -990,6 +1095,8 @@ fn video_source_and_result_tabs() -> Result<()> {
         assert_eq!(s.status, "source.mp4");
         s.select_preview_tab(false);
         assert_eq!(s.active_video(), Some(&output));
+        s.toggle_merge_input(&clip);
+        assert_eq!(s.merge_inputs, [output.clone(), clip.clone()]);
         s.select_source_video(clip.clone(), cx);
         assert_eq!(s.active_video(), Some(&clip));
         assert_eq!(s.history[0].0, output);
@@ -1020,6 +1127,22 @@ fn video_source_and_result_tabs() -> Result<()> {
         assert!(s.status_text().contains(&timing), "{}", s.status_text());
         s.input(None, cx);
         assert!(s.source_video.is_none() && s.result.is_none());
+        let second = dir.path().join("second.png");
+        std::fs::copy(&still, &second)?;
+        s.cat.models.clear();
+        s.open_media(&[still.clone(), second.clone()], cx)?;
+        s.sort_inputs(&second, &still, cx);
+        assert_eq!(s.history[0].0, second);
+        assert!(s.merge_inputs.is_empty());
+        s.cat.models.push(Model {
+            id: "ltx".into(), family: Family::Ltx25, files: Default::default(),
+            missing: vec![], preset_lora: None,
+        });
+        s.current = 0;
+        s.open_media(&[still.clone(), second.clone()], cx)?;
+        s.sort_inputs(&second, &still, cx);
+        assert_eq!(s.input.as_ref(), Some(&second));
+        assert_eq!(s.refs, [still.clone()]);
         Ok(())
     })??;
     Ok(())

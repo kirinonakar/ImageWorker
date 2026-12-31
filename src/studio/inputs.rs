@@ -29,16 +29,29 @@ impl Studio {
 
     /// 하단 썸네일 목록에 경로를 추가한다. 이미 있으면 맨 앞으로 옮긴다.
     pub(super) fn remember(&mut self, path: PathBuf, video_result: bool) {
-        self.history.retain(|(p, _)| p != &path);
-        let kind = if video_result {
-            HistoryKind::VideoResult
-        } else if film::is_video(&path) {
-            HistoryKind::Video
-        } else {
-            HistoryKind::Image
-        };
-        self.history.insert(0, (path, kind));
-        self.history.truncate(12);
+        self.remember_files(&[path], video_result);
+    }
+
+    fn remember_files(&mut self, paths: &[PathBuf], video_result: bool) {
+        self.history.retain(|(p, _)| !paths.contains(p));
+        self.history.splice(0..0, paths.iter().map(|path| {
+            let kind = if video_result {
+                HistoryKind::VideoResult
+            } else if film::is_video(path) {
+                HistoryKind::Video
+            } else {
+                HistoryKind::Image
+            };
+            (path.clone(), kind)
+        }));
+        // Keep every selected input even when new results enter the recent strip.
+        let mut recent = 0;
+        self.history.retain(|(p, _)| {
+            recent += 1;
+            recent <= paths.len().max(12) || self.merge_inputs.contains(p)
+                || self.input.as_ref() == Some(p) || self.refs.contains(p)
+        });
+        self.cut_marks.retain(|p, _| self.history.iter().any(|(h, _)| h == p));
         // 목록에서 밀려난 동영상 썸네일은 버린다.
         self.thumbs
             .retain(|p, _| self.history.iter().any(|(h, _)| h == p));
@@ -180,32 +193,97 @@ impl Studio {
         let Some((first, rest)) = paths.split_first() else {
             return Ok(());
         };
-        let mixed = paths.iter().any(|p| film::is_video(p));
-        if !mixed {
-            if !rest.is_empty() && self.reference() {
-                self.set_references(paths.to_vec(), cx)?;
-                self.record_files(paths, cx);
-                return Ok(());
-            }
+        let videos: Vec<_> = paths.iter().filter(|p| film::is_video(p)).cloned().collect();
+        if videos.is_empty() && !rest.is_empty() && self.reference()
+            && self.cat.models[self.current].capabilities().allows_references(rest.len())
+        {
+            self.set_references(paths.to_vec(), cx)?;
+            self.merge_inputs.clear();
         } else {
-            // 혼합 선택은 각 파일을 독립된 원본으로 취급한다.
-            for path in rest.iter().take(11).rev() {
-                self.remember(path.clone(), false);
-                if film::is_video(path) && !self.thumbs.contains_key(path) {
-                    let send = self.events.clone();
-                    let path = path.clone();
-                    thread::spawn(move || {
+            if rest.is_empty() && !videos.is_empty()
+                && self.source_video.as_ref().is_some_and(|p| self.merge_inputs.contains(p))
+            {
+                let mut inputs = std::mem::take(&mut self.merge_inputs);
+                if !inputs.contains(first) {
+                    inputs.push(first.clone());
+                }
+                self.remember_files(&inputs, false);
+                self.merge_inputs = inputs;
+            } else {
+                self.merge_inputs = videos;
+                self.remember_files(paths, false);
+            }
+            let posters: Vec<_> = rest.iter()
+                .filter(|p| film::is_video(p) && !self.thumbs.contains_key(*p))
+                .cloned().collect();
+            if self.merge_inputs.contains(first) {
+                self.select_source_video(first.clone(), cx);
+            } else {
+                Self::validate_image(first)?;
+                self.input(Some(first.clone()), cx);
+            }
+            if !posters.is_empty() {
+                let send = self.events.clone();
+                thread::spawn(move || {
+                    for path in posters {
                         if let Ok(frame) = media::video_poster(&path) {
                             let _ = send.send_blocking(Event::Poster(path, frame));
                         }
-                    });
-                }
+                    }
+                });
             }
         }
-        self.set_image(first.clone(), false, cx)?;
-        let count = if mixed { paths.len().min(12) } else { 1 };
-        self.record_files(&paths[..count], cx);
+        self.record_files(paths, cx);
         Ok(())
+    }
+
+    pub(super) fn sort_inputs(&mut self, from: &PathBuf, to: &PathBuf, cx: &mut Context<Self>) {
+        let index = |p: &PathBuf| self.history.iter().position(|(h, _)| h == p);
+        let (Some(a), Some(b)) = (index(from), index(to)) else { return };
+        if a == b { return; }
+        let item = self.history.remove(a);
+        self.history.insert(b, item);
+        self.sort_merge_inputs();
+        if !self.refs.is_empty() && self.selected_input(from) {
+            let mut paths: Vec<_> = self.history.iter()
+                .filter(|(p, _)| self.selected_input(p)).map(|(p, _)| p.clone()).collect();
+            if paths.len() == self.refs.len() + 1 {
+                let first = paths.remove(0);
+                if self.input.as_ref() != Some(&first) {
+                    self.input(Some(first), cx);
+                }
+                self.refs = paths;
+                if self.source { self.show_reference_status(); }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn toggle_merge_input(&mut self, path: &PathBuf) {
+        // Start a new selection with the preview, even if it is a generated result.
+        if let Some(active) = self.active_video().cloned()
+            && &active != path && !self.merge_inputs.contains(&active)
+        {
+            self.merge_inputs = vec![active];
+        }
+        if self.merge_inputs.contains(path) {
+            self.merge_inputs.retain(|p| p != path);
+            return;
+        }
+        // Keep the numbered strip in click order. A later drag can override it.
+        if let Some(last) = self.merge_inputs.last()
+            && let Some(from) = self.history.iter().position(|(p, _)| p == path)
+            && let Some(after) = self.history.iter().position(|(p, _)| p == last)
+        {
+            let item = self.history.remove(from);
+            self.history.insert(if from < after { after } else { after + 1 }, item);
+        }
+        self.merge_inputs.push(path.clone());
+    }
+
+    fn sort_merge_inputs(&mut self) {
+        self.merge_inputs = self.history.iter().filter(|(p, _)| self.merge_inputs.contains(p))
+            .map(|(p, _)| p.clone()).collect();
     }
 
     pub(super) fn select_source_video(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -223,6 +301,7 @@ impl Studio {
         cx: &mut Context<Self>,
     ) -> Result<()> {
         if !mask && film::is_video(&path) {
+            self.merge_inputs = vec![path.clone()];
             self.remember(path.clone(), false);
             self.select_source_video(path, cx);
             return Ok(());
@@ -234,6 +313,7 @@ impl Studio {
             self.region = None;
             self.switch_view(true);
         } else {
+            self.merge_inputs.clear();
             self.remember(path.clone(), false);
             self.input(Some(path), cx);
         }
@@ -258,9 +338,7 @@ impl Studio {
         for path in &paths {
             Self::validate_image(path)?;
         }
-        for path in paths.iter().rev() {
-            self.remember(path.clone(), false);
-        }
+        self.remember_files(&paths, false);
         let mut paths = paths.into_iter();
         let first = paths.next().unwrap();
         self.input(Some(first), cx);
@@ -345,7 +423,7 @@ impl Studio {
             cx.notify();
             return;
         }
-        let multiple = matches!(kind, Pick::Image(false)) && self.reference();
+        let multiple = matches!(kind, Pick::Image(false));
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: image,
             directories: !image,

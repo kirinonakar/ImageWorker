@@ -113,7 +113,7 @@ impl Studio {
             let mut paths = Vec::with_capacity(1 + self.refs.len());
             paths.push(path.clone());
             paths.extend(self.refs.iter().cloned());
-            return panel.child(self.reference_gallery(&paths, w, h));
+            return panel.child(self.reference_gallery(&paths, w, h, cx));
         }
         // 브러시를 켜도 이미지 영역 크기는 그대로 두고 조절 막대와 마스크를 위에 겹쳐 보여 준다.
         // 두 오버레이는 손잡이를 끌어 미리보기 안에서 위치를 옮길 수 있다.
@@ -226,7 +226,7 @@ impl Studio {
         panel
     }
     /// 선택한 레퍼런스 이미지를 영역 크기에 맞춰 한 화면에 모두 표시한다.
-    fn reference_gallery(&self, paths: &[PathBuf], w: f32, h: f32) -> Div {
+    fn reference_gallery(&self, paths: &[PathBuf], w: f32, h: f32, cx: &mut Context<Self>) -> Div {
         let cols = if paths.len() <= 1 {
             1
         } else if paths.len() <= 4 {
@@ -290,7 +290,7 @@ impl Studio {
                     None => img(path.clone()),
                 };
                 line = line.child(
-                    column()
+                    footer::draggable(column().id(("ref", row_index * cols + column_index)), path, cx)
                         .w(px(cell_w))
                         .h(px(cell_h))
                         .flex_none()

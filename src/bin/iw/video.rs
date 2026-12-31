@@ -36,8 +36,94 @@ pub(super) struct VideoArgs {
     pub(super) background: Option<bool>,
 }
 
+#[derive(clap::Args, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct MergeArgs {
+    /// Videos in playback order
+    #[arg(short = 'i', long = "input", alias = "inputs", num_args = 1.., required = true)]
+    inputs: Vec<PathBuf>,
+    #[arg(short, long, conflicts_with = "output_dir")]
+    output: Option<PathBuf>,
+    #[arg(skip)]
+    output_dir: Option<PathBuf>,
+    #[arg(skip)]
+    background: Option<bool>,
+}
+
+#[derive(clap::Args, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CutArgs {
+    #[arg(short, long)]
+    input: PathBuf,
+    /// Start time in seconds
+    #[arg(long, alias = "a")]
+    start: f64,
+    /// End time in seconds
+    #[arg(long, alias = "b")]
+    end: f64,
+    #[arg(short, long, conflicts_with = "output_dir")]
+    output: Option<PathBuf>,
+    #[arg(skip)]
+    output_dir: Option<PathBuf>,
+    #[arg(skip)]
+    background: Option<bool>,
+}
+
+pub(super) enum Edit {
+    Merge(MergeArgs),
+    Cut(CutArgs),
+}
+
+enum Operation {
+    Filter(VideoFilter),
+    Merge(Vec<VideoInput>),
+    Cut(f64, f64),
+}
+
+impl Edit {
+    pub(super) fn job(self, cfg: &Config, shared: Option<&super::Shared>) -> Result<(VideoJob, bool)> {
+        let mut chained = false;
+        let mut resolve = |path: PathBuf| -> Result<VideoInput> {
+            if let Some(server) = shared
+                && let Some(id) = path.to_str()
+                && id.strip_prefix("job").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            {
+                chained = true;
+                return server.video_input(id);
+            }
+            let input = VideoInput::File(std::path::absolute(path)?);
+            input.resolve()?;
+            Ok(input)
+        };
+        let (input, operation, suffix, output, dir, background) = match self {
+            Self::Merge(args) => {
+                ensure!(args.inputs.len() >= 2, "Select at least two videos");
+                let mut paths = args.inputs.into_iter();
+                let first = resolve(paths.next().unwrap())?;
+                let others = paths.map(resolve).collect::<Result<Vec<_>>>()?;
+                (first, Operation::Merge(others), "merge", args.output, args.output_dir, args.background)
+            }
+            Self::Cut(args) => {
+                ensure!(args.start >= 0. && args.start < args.end && args.end.is_finite(), "Expected 0 <= start < end");
+                (resolve(args.input)?, Operation::Cut(args.start, args.end), "cut", args.output, args.output_dir, args.background)
+            }
+        };
+        ensure!(output.is_none() || dir.is_none(), "Specify either output or output_dir");
+        let auto_name = output.is_none();
+        let output = output.unwrap_or_else(|| dir.unwrap_or_else(|| cfg.output_dir())
+            .join(format!("iw_{}-{suffix}.mp4", file_stamp())));
+        ensure!(output.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mp4")), "Expected .mp4 output");
+        let mut job = VideoJob {
+            operation, root: cfg.root.clone(), cuda: cfg.cuda.clone(), input,
+            output: std::path::absolute(output)?, auto_name,
+        };
+        job.reserve_output(&[])?;
+        Ok((job, background.unwrap_or(chained)))
+    }
+}
+
 pub(super) struct VideoJob {
-    filter: VideoFilter,
+    operation: Operation,
     root: PathBuf,
     cuda: PathBuf,
     pub(super) input: VideoInput,
@@ -137,7 +223,7 @@ impl VideoArgs {
         };
         let output = std::path::absolute(output)?;
         let mut job = VideoJob {
-            filter,
+            operation: Operation::Filter(filter),
             root: cfg.root.clone(),
             cuda: cfg.cuda.clone(),
             input,
@@ -149,6 +235,16 @@ impl VideoArgs {
     }
 
     pub(super) fn run_cli(&self, filter: VideoFilter, cfg: &Config) -> Result<()> {
+        self.job(filter, cfg)?.run_cli()
+    }
+}
+
+impl VideoJob {
+    pub(super) fn needs_gpu(&self) -> bool {
+        matches!(self.operation, Operation::Filter(_))
+    }
+
+    pub(super) fn run_cli(self) -> Result<()> {
         // Handle Ctrl+C in the parent so run_filter can reap its hidden CUDA
         // worker and FFmpeg processes and drop the unfinished temporary video.
         static STOP: AtomicBool = AtomicBool::new(false);
@@ -160,7 +256,7 @@ impl VideoArgs {
                 0
             }
         }
-        let job = self.job(filter, cfg)?;
+        let job = self;
         // A noninteractive caller without a console can still run the filter.
         let installed = unsafe { SetConsoleCtrlHandler(Some(on_signal), 1) != 0 };
         let result = job.run(&STOP, |s| {
@@ -204,10 +300,24 @@ impl VideoJob {
         mut progress: impl FnMut(&str) -> bool + Send,
     ) -> Result<Value> {
         let start = Instant::now();
-        let info = self.filter.clone().run(
+        let input = self.input.resolve()?;
+        let filter = match &self.operation {
+            Operation::Merge(rest) => {
+                let mut paths = vec![input.to_owned()];
+                for item in rest { paths.push(item.resolve()?.to_owned()); }
+                imageworker::film::merge_videos(&paths, &self.output, stop)?;
+                return Ok(json!({"path":self.output,"seconds":start.elapsed().as_secs_f64()}));
+            }
+            Operation::Cut(a,b) => {
+                imageworker::film::cut_video(input, *a, *b, &self.output, stop)?;
+                return Ok(json!({"path":self.output,"seconds":start.elapsed().as_secs_f64()}));
+            }
+            Operation::Filter(filter) => filter,
+        };
+        let info = filter.clone().run(
             &self.root,
             &self.cuda,
-            self.input.resolve()?,
+            input,
             &self.output,
             stop,
             |s| progress(&s),
@@ -294,13 +404,13 @@ mod tests {
             background: None,
         };
         assert!(matches!(
-            args.job(VideoFilter::Upscale, &cfg)?.filter,
-            VideoFilter::Upscale
+            args.job(VideoFilter::Upscale, &cfg)?.operation,
+            Operation::Filter(VideoFilter::Upscale)
         ));
         args.scale = Some(4.);
         assert!(args.job(VideoFilter::Upscale, &cfg).is_err());
         args.model = Some("upscale_models/test.pth".into());
-        let VideoFilter::Esrgan { path, scale } = args.job(VideoFilter::Upscale, &cfg)?.filter else {
+        let Operation::Filter(VideoFilter::Esrgan { path, scale }) = args.job(VideoFilter::Upscale, &cfg)?.operation else {
             anyhow::bail!("ESRGAN was not resolved")
         };
         assert_eq!(path, std::path::absolute(esrgan)?);

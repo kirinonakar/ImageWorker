@@ -419,6 +419,38 @@ impl Studio {
             None => Ok(()),
         }
     }
+    pub(super) fn cut_video(&mut self) -> Result<()> {
+        ensure!(!self.busy, t("이미 작업 중입니다", "Already working"));
+        let path = self.active_video().context("Open a video")?;
+        let [Some(a), Some(b)] = self.cut_marks.get(path).copied().unwrap_or_default() else {
+            anyhow::bail!(t("A와 B를 지정하세요", "Set A and B first"));
+        };
+        ensure!(a < b, t("B는 A보다 뒤여야 합니다", "B must follow A"));
+        let output = unique_path(self.cfg.output_dir().join(format!("iw_{}-cut.mp4", file_stamp())));
+        self.cancel.store(false, Ordering::Relaxed);
+        self.commands.send(Command::CutVideo(path.clone(), a, b, std::path::absolute(output)?))?;
+        self.busy = true;
+        self.error = false;
+        self.started = Some(Instant::now());
+        self.progress = None;
+        self.status = t("구간 저장 중…", "Saving clip…").into();
+        Ok(())
+    }
+
+    pub(super) fn merge_videos(&mut self) -> Result<()> {
+        ensure!(!self.busy, t("이미 작업 중입니다", "Already working"));
+        ensure!(self.merge_inputs.len() >= 2, "Select two videos");
+        let output = unique_path(self.cfg.output_dir().join(format!("iw_{}-merge.mp4", file_stamp())));
+        self.cancel.store(false, Ordering::Relaxed);
+        self.commands.send(Command::MergeVideos(self.merge_inputs.clone(), std::path::absolute(output)?))?;
+        self.busy = true;
+        self.error = false;
+        self.started = Some(Instant::now());
+        self.progress = None;
+        self.status = t("동영상 합치는 중…", "Merging videos…").into();
+        Ok(())
+    }
+
     pub(super) fn capture_last_frame(&mut self) -> Result<()> {
         ensure!(!self.busy, t("이미 작업 중입니다", "Already working"));
         let input = self.active_video().cloned()

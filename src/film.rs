@@ -10,6 +10,9 @@ use std::{
     time::Duration,
 };
 
+mod merge;
+pub use merge::{cut_video, merge_videos};
+
 pub fn is_video(path: &Path) -> bool {
     animated(path) || path.extension()
         .and_then(|x| x.to_str())

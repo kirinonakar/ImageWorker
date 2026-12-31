@@ -149,6 +149,12 @@ enum Cmd {
         #[arg(long, allow_negative_numbers = true)]
         vram: Option<f64>,
     },
+    /// Join videos in order into a new MP4
+    #[command(alias = "video-merge")]
+    Merge(video::MergeArgs),
+    /// Save a time range as a new MP4
+    #[command(alias = "video-cut")]
+    Cut(video::CutArgs),
     /// List video upscaler model IDs
     VideoUpscalers,
     /// Upscale a video with Kandinsky VSR or an ESRGAN/SRVGG/MoSR/DAT/HAT model (MP4, WebP, AVIF or GIF)
@@ -214,6 +220,8 @@ fn main() -> Result<()> {
     session.set_cuda(cfg.cuda.clone());
     // Standalone filters can run without scanning the generation catalog.
     match cli.cmd {
+        Cmd::Merge(args) => return video::Edit::Merge(args).job(&cfg, None)?.0.run_cli(),
+        Cmd::Cut(args) => return video::Edit::Cut(args).job(&cfg, None)?.0.run_cli(),
         Cmd::VideoUpscale(args) => return args.run_cli(VideoFilter::Upscale, &cfg),
         Cmd::VideoInterpolate(args) => return args.run_cli(VideoFilter::Interpolate, &cfg),
         Cmd::BackgroundModels => {
@@ -472,7 +480,7 @@ fn main() -> Result<()> {
                 }
             }
         }
-        Cmd::BackgroundModels | Cmd::RemoveBackground { .. } | Cmd::Doctor | Cmd::Worker | Cmd::FilmWorker { .. } | Cmd::EsrganWorker { .. } | Cmd::VideoUpscale(_) | Cmd::VideoInterpolate(_) => unreachable!(),
+        Cmd::BackgroundModels | Cmd::RemoveBackground { .. } | Cmd::Doctor | Cmd::Worker | Cmd::FilmWorker { .. } | Cmd::EsrganWorker { .. } | Cmd::VideoUpscale(_) | Cmd::VideoInterpolate(_) | Cmd::Merge(_) | Cmd::Cut(_) => unreachable!(),
     }
     Ok(())
 }
@@ -920,7 +928,7 @@ impl Shared {
             }
             Task::Video(task) => {
                 // The standalone worker needs this GPU; do not retain a previous model in VRAM.
-                session.clear();
+                if task.needs_gpu() { session.clear(); }
                 task.run(&job.cancel, self.progress(&job.id, job.token.as_ref()))
             }
             Task::Release => {
@@ -1079,6 +1087,14 @@ fn tools() -> Value {
     json!({"tools":[
         {"name":"video_upscale","description":"Enlarge video at the original frame rate. Returns MP4 with optional audio, animated WebP, AVIF or GIF.","inputSchema":video_upscale_schema},
         {"name":"video_upscalers","description":"List video upscaler IDs.","inputSchema":empty},
+        {"name":"video_merge","description":"Join paths or video job IDs in order into a new MP4.","inputSchema":{
+            "type":"object","required":["inputs"],"additionalProperties":false,"properties":{
+                "inputs":{"type":"array","minItems":2,"items":{"type":"string","minLength":1}},
+                "output":{"type":"string"},"output_dir":output_dir,"background":background}}},
+        {"name":"video_cut","description":"Save [start,end) seconds from a video path or job ID as a new MP4.","inputSchema":{
+            "type":"object","required":["input","start","end"],"additionalProperties":false,"properties":{
+                "input":{"type":"string","minLength":1},"start":{"type":"number","minimum":0},"end":{"type":"number","exclusiveMinimum":0},
+                "output":{"type":"string"},"output_dir":output_dir,"background":background}}},
         {"name":"video_interpolate","description":"Double video frame rate with FILM. Returns MP4 with optional audio, animated WebP, AVIF or GIF.","inputSchema":video_schema},
         {"name":"models","description":"Choose an ID with missing: [] and matching output and inputs. Use model_details for settings.","inputSchema":empty},
         {"name":"model_details","description":"Get defaults and current settings for one model.","inputSchema":{
@@ -1242,6 +1258,15 @@ fn rpc(
                             args.vram,
                         )?;
                         shared.submit(gpu, Task::Upscale(job), id, background, token, cancel)
+                    }
+                    name @ ("video_merge" | "video_cut") => {
+                        let edit = if name == "video_merge" {
+                            video::Edit::Merge(serde_json::from_value(args.clone())?)
+                        } else {
+                            video::Edit::Cut(serde_json::from_value(args.clone())?)
+                        };
+                        let (job, background) = edit.job(cfg, Some(shared))?;
+                        shared.submit(gpu, Task::Video(job), id, background, token, cancel)
                     }
                     name @ ("video_upscale" | "video_interpolate") => {
                         let args: VideoArgs = serde_json::from_value(args.clone())?;

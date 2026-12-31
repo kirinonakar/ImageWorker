@@ -21,6 +21,8 @@ pub(super) enum Command {
     Upscale(UpscaleJob, bool),
     Resize(ResizeJob),
     RemoveBackground(super::background::Job),
+    CutVideo(PathBuf, f32, f32, PathBuf),
+    MergeVideos(Vec<PathBuf>, PathBuf),
     CaptureLastFrame { input: PathBuf, output: PathBuf },
     VideoFilter {
         filter: imageworker::film::VideoFilter,
@@ -116,6 +118,14 @@ pub(super) fn spawn_worker(
                         send.send_blocking(Event::Progress(s.into())).is_ok()
                     });
                     let _ = send.send_blocking(Event::Upscaled(result, input, from_result));
+                }
+                Command::CutVideo(input, a, b, output) => {
+                    let result = imageworker::film::cut_video(&input, a.into(), b.into(), &output, &stop);
+                    let _ = send.send_blocking(Event::VideoExported(result.map(|_| output)));
+                }
+                Command::MergeVideos(inputs, output) => {
+                    let result = imageworker::film::merge_videos(&inputs, &output, &stop);
+                    let _ = send.send_blocking(Event::VideoExported(result.map(|_| output)));
                 }
                 Command::CaptureLastFrame { input, output } => {
                     let result = imageworker::film::capture_last_frame(&input, &output, &stop);

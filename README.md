@@ -37,11 +37,16 @@ Editing works on the whole image, a rectangle, or a painted mask. For edit model
 - Use **Open file** or drag an image (PNG, JPEG, WebP, AVIF, or GIF) or video onto the window. Animated GIF, WebP and AVIF files open as videos for video editing, upscaling and interpolation. Still images keep their usual image controls. Video filters process one loop and use the average frame rate for variable delays.
 - Open or drop a UTF-8 `.txt` or `.md` file to replace the main prompt with its contents.
 - In the sidebar, **Output format** has independent **Image** and **Video** rows. Collapse the section to see both choices in the header. The app remembers the selections and collapsed state. A saved model preset or workflow can restore its own format.
-- Open a single video such as MP4, MOV, MKV or WebM, or Ctrl-click a video result thumbnail to use it as input. FL2VA and LTX 2.5 take the first and last frames. Wan I2V takes the first frame. The same rules apply to CLI `--input` and MCP `input`.
+- For video generation, open a video such as MP4, MOV, MKV or WebM as input. FL2VA and LTX 2.5 take the first and last frames. Wan I2V takes the first frame. The same rules apply to CLI `--input` and MCP `input`.
 - Pika/MiniMax-H3 REF2VA samples `<Video 1>` evenly across the full clip, including both endpoints. The smaller of the output frame count and the clip length at 24 fps is rounded down to 5 + 17n frames. The first embedded audio track, if present, is automatically supplied as `<Audio 1>` at 32 kHz stereo, with tempo adjusted to the sampled reference duration. The model generates new audio. Requires FFmpeg and ffprobe. The worker checks H.264/HEVC packet timestamps for a uniform presentation grid and falls back to decoded frame timestamps when it cannot verify one. It caches the most recent clip’s timeline and decodes audio alongside video.
 - For image models, **Match Input Size** applies the closest supported resolution to the source image. For video models, **Match Input Aspect Ratio** keeps the selected MP and fits the primary input's aspect ratio, subject to model alignment and video size limits.
 - **Source** and **Result** keep the same zoom level and pan position when you switch. **☑ Frame** hides or shows the selection rectangle.
 - Right-click drag pans the image, and the mouse wheel zooms around the cursor.
+
+### Merge and cut videos
+
+- **Merge** — Open multiple videos or Ctrl-click another thumbnail to add it after the current video. Drag thumbnails to reorder, then click **Merge** to save a new MP4 in numbered order.
+- **Cut** — Set **A** and **B** at the start and end positions. Playback stays within that range. Click **Cut** to save it as a new MP4.
 
 ### Canvas and resolution
 
@@ -146,6 +151,8 @@ Run from the distribution folder in PowerShell. `--root` temporarily overrides t
 .\iw.exe video-upscalers
 .\iw.exe video-upscale -i clip.mp4 -m realesr-animevideov3 --scale 2 -o clip-esrgan.mp4
 .\iw.exe video-interpolate -i clip.mp4 -o clip-smooth.mp4
+.\iw.exe merge -i first.mp4 second.mp4 -o joined.mp4
+.\iw.exe cut -i joined.mp4 --start 1.5 --end 6 -o clip-cut.mp4
 .\iw.exe generate -m z_image_turbo -p "A red lighthouse by the sea" --seed 99 --count 2
 .\iw.exe generate -m z_image_turbo --prompt-file .\prompt.md
 .\iw.exe generate -m juggernaut -p "A yellow sailboat" -i input.png --region 150,300,680,500 --strength 0.8 -o edit.png
@@ -186,7 +193,7 @@ Use **MCP Settings** → **Copy JSON** in the GUI to connect an MCP client, or a
 }
 ```
 
-Supports image generation and editing, video generation, image and video upscaling, frame interpolation, and background jobs. Agents discover the available tools and their input schemas through `tools/list`.
+Supports image and video generation, editing, upscaling, frame interpolation, and background jobs. Agents discover the available tools and their input schemas through `tools/list`.
 
 `models` lists each model's ID, family, missing files, output type and input modes. The `edit` flag matches the studio's edit badge for reference-image and inpaint models. Check `inputs` for supported input modes. Call `model_details` with `{"model":"<id>"}` for one model's defaults, current settings and capabilities. `max_references` counts additional images after `input` (null means no fixed limit). `dimension_multiple` is the required alignment and `preferred_dimension_multiple` is the suggested grid.
 
@@ -200,6 +207,8 @@ Video generation returns a background job ID by default. Images and filters on l
 | `video_upscale` | `{"input":"job1"}` |
 | `video_interpolate` | `{"input":"job2"}` |
 | `job_status` | `{"job_id":"job3","wait_seconds":20}` |
+
+Use `video_merge` with `{"inputs":["first.mp4","second.mp4"]}` or `video_cut` with `{"input":"joined.mp4","start":1.5,"end":6}`. Both accept video paths or job IDs. Cut times are in seconds in both MCP and CLI.
 
 Filters with a job ID run in the background by default. If a prior stage fails or is cancelled, its queued dependents report an error without processing a file. Keep the server connected until completion. Disconnecting cancels background work.
 

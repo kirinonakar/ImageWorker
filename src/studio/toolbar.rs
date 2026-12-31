@@ -148,6 +148,7 @@ impl Studio {
                 r.item(
                     ICON,
                     close_button("close").on_click(cx.listener(|s, _, _, cx| {
+                        s.merge_inputs.clear();
                         s.input(None, cx);
                         cx.notify()
                     })),
@@ -197,6 +198,16 @@ impl Studio {
                     width += text_width(t("결과", "Result"), 13.) + 24. + u8::from(has_src) as f32;
                 }
                 r.item(width, group)
+            })
+            .when(self.merge_inputs.len() >= 2, |r| {
+                let title = t("합치기", "Merge");
+                r.item(button_width(title), button("merge", title, false)
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        if let Err(e) = s.merge_videos() {
+                            s.fail(e);
+                        }
+                        cx.notify();
+                    })))
             })
             .when(!video_open && self.brush_available(), |r| {
                 r.item(
@@ -249,6 +260,24 @@ impl Studio {
                 },
             )
             .when(video_open, |r| {
+                let marks = self.active_video().and_then(|p| self.cut_marks.get(p)).copied().unwrap_or_default();
+                let mut r = r;
+                for (i, name) in ["A", "B"].into_iter().enumerate() {
+                    let title = marks[i].map_or_else(|| name.to_owned(), |v| format!("{name} {v:.2}"));
+                    let width = f32::from(window.text_system().layout_line(title.clone(), px(13.),
+                        &[style.to_run(title.len())], None).width).ceil() + 22.;
+                    r = r.item(width, button(("cut-mark", i), title, marks[i].is_some())
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.mark_cut(i);
+                            cx.notify();
+                        })));
+                }
+                let cut = t("구간 컷", "Cut");
+                let r = r.item(button_width(cut), button("cut", cut, false)
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        if let Err(e) = s.cut_video() { s.fail(e); }
+                        cx.notify();
+                    })));
                 let model_id = &self.cfg.video_upscale;
                 let vsr = model_id.is_empty();
                 let name = if vsr {
