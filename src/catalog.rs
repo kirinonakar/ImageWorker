@@ -91,7 +91,7 @@ impl Catalog {
         let prompt_mode = if canvas_edit { EnhanceMode::Generate } else { mode };
         let mut job = self.enhance_job(prompt, vram, prompt_mode)?;
         if prompt_mode == EnhanceMode::Generate {
-            model.append_image_prompt_style(&mut job.system);
+            model.apply_image_prompt_style(&mut job, mode);
         }
         if let Some(primary) = input {
             job.images.extend(std::iter::once(primary)

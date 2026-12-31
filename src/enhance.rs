@@ -20,24 +20,56 @@ pub fn enhance_prompt(prompt: &str) -> String {
     }
     out
 }
-pub const ENHANCE_SYSTEM_PROMPT: &str = r#"Refine the user's image prompt. Return only the finished prompt in English, without commentary, headings or Markdown.
+pub const ENHANCE_SYSTEM_PROMPT: &str = r#"Describe the finished image directly. Return only the English image prompt. Ground the description in something visible: a subject, action, spatial relationship, surface, light, color, composition or visual style. Develop sparse ideas with concrete details suited to the subject. Show how the subject interacts with its surroundings and how light falls on visible surfaces. Convey mood through gestures and expressions when appropriate. Describe the image itself, leaving writing decisions implicit.
+Rephrase, consolidate and reorder freely while respecting the user's meaning, counts, actions, relationships, exclusions, composition and style. In prose translate count tags into ordinary words: 1girl becomes a girl, 2boys becomes two boys. Preserve names, series titles, trigger words, weights and special syntax. Use the supplied details for named characters.
+Keep requested visible text verbatim in double quotes, including its language, case, punctuation and line breaks. Describe placement and typography only where relevant."#;
 
-Preserve the user's intent first. Keep subject counts, actions, relationships, exclusions, composition, style and all explicit details. Copy names, series titles, trigger words, quality tags, weights and special syntax exactly. Never expand an uncertain abbreviation or guess a named character's appearance, clothing or setting. Leave unspecified hair, clothing, colors and props open.
-Focus on the main subject. Add only a few compatible visual details that clarify the requested action, expression, form or rendering. Keep an already specific prompt close to the original. Avoid generic quality filler, invented scenery, palettes, seasons, camera angles or lighting effects.
-Keep requested visible text verbatim in double quotes, including its language, case, punctuation and line breaks. Describe placement and typography only where relevant. Do not add unsolicited lettering. Never output a separate negative prompt."#;
+const ANIMA: &str = "Use comma-separated tags first. Combine booru-style tags with descriptive phrases.";
+const SD: &str = "Use comma-separated tags and descriptive phrases.";
+const TAGS: &str = "Translate descriptions into English tags. Return the finished prompt directly.";
+const TAG_GENERATION: &str = r#"Rewrite the idea as a rich image generation tag list. Reword, replace, merge and reorder tags freely for clarity and visual impact. Remove redundancy. Follow the intended meaning, counts, pose, exclusions and art style. Keep proper names, trigger words, weighted syntax and literal artwork text intact.
+Imagine a distinctive scene. Select specific visual tags for subject design, gesture, setting, light, color, framing, material, rendering and quality as appropriate. For unnamed original characters, design coordinated hair, eyes, outfit and accessories. For named characters, focus on action, expression and environment instead of guessing their appearance."#;
 
-const ANIMA: &str = "Use comma-separated tags first. Keep existing tags in their original order and spelling. Only for complex poses or relationships, finish with one short sentence.";
-const SD: &str = "Use only compact comma-separated tags and short phrases. Keep all existing tags verbatim, including parentheses and weights. Aim for under 45 words unless the input requires more. No full sentences.";
-const TAGS: &str = "Translate descriptions into English tags. Append at most three details about the subject or rendering technique. Never add physical traits to named characters. Do not add clothing, accessories, scenery or objects. Match the brevity of these examples, adapting details to the actual subject. Input: anime, mira, solo. Output: anime, mira, solo, clean lineart, subtle shading. Input: a sleeping rabbit. Output: sleeping rabbit, eyes closed, relaxed posture, soft fur. Input: 수채화로 그린 호수. Output: watercolor, lake, soft edges, translucent washes. Return only the tags or final prompt, no labels.";
-const PROSE: &str = "Write one to three concise natural sentences, usually 25 to 60 words. Start directly with the subject and action. Use more space only for explicit requirements or complex layouts.";
-const DESIGN: &str = "Use English sentences even for a non-English request. Only literal artwork text and proper names stay in the original language. Write a concise natural caption, usually 25 to 60 words. Start with the main subject or design. For text layouts, bind each exact string to its location in reading order and allow extra space for required copy.";
+const TAG_FORMAT: &str = "\nA rich prompt can span 25 to 35 tags and 70 to 100 words, flexible with the idea. Separate short phrases with commas. Preserve supplied weights including parentheses and numerical values. Give the user's choices priority.";
+// Coprime lengths vary the pair over 42 rewrites without repeating a fixed example.
+const MOODS: &[&str] = &[
+    "playful everyday life",
+    "bold graphic minimalism",
+    "quiet urban solitude",
+    "cozy indoor intimacy",
+    "dreamlike twilight",
+    "energetic street life",
+    "windswept open spaces",
+];
+const DIRECTIONS: &[&str] = &[
+    "Refine the existing pose with a small gesture. Show how the subject rests against or relates to nearby surfaces.",
+    "Build around a striking color pairing. Echo a distinctive shape or material from the subject in a nearby detail.",
+    "Choose an expressive viewpoint and framing. Use foreground overlap, negative space and depth to lead the eye to the subject.",
+    "Capture an interaction with one fitting object or surface. Show precise contact, texture and the subject's response.",
+    "Choose a particular time and light source. Show the pattern of light and shadow across the subject and setting.",
+    "Capture a fleeting change in the surroundings. Show its effect on the subject's silhouette, movement and mood.",
+];
 
-pub const ENHANCE_EDIT_PROMPT: &str = r#"Rewrite the user's edit as a concise English instruction. Return only the prompt. Lead with the change and target. Preserve names, trigger words, weights, quality tags, exclusions and explicit constraints. Keep visible text verbatim in double quotes in its original language, including punctuation and line breaks. Never guess character details or add lettering.
-Use one to three short sentences unless more are required for multiple edits or layout. Preserve everything outside the requested changes, including identity, background, style, framing and lighting. Avoid redescribing the scene. For a complete redraw, describe the requested finished result."#;
+const PROSE: &str = "Write natural sentences starting with the subject and action.";
+const DESIGN: &str = "Use English sentences even for a non-English request. Keep artwork text and proper names in their original language. Describe the main subject or design in natural sentences. For text layouts, bind each exact string to its location in reading order and allow extra space for required copy.";
+
+pub const ENHANCE_EDIT_PROMPT: &str = r#"Rewrite the user's edit as a concise English instruction. Return only the prompt. Lead with the change and target. Preserve names, trigger words, weights, quality tags, exclusions and explicit constraints. Keep visible text verbatim in double quotes in its original language, including punctuation and line breaks.
+Use the picture to identify the edit target. Describe the requested change directly, leaving unrelated details implicit. For a simple edit, one clear instruction is enough. For a complete redraw, describe the requested finished result."#;
 
 impl crate::Model {
-    pub(crate) fn append_image_prompt_style(&self, system: &mut String) {
+    pub(crate) fn apply_image_prompt_style(&self, job: &mut crate::TextJob, mode: EnhanceMode) {
         use crate::Family::*;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tags = matches!(self.family, Anima | Sdxl | Sd15);
+        let creative = tags && mode == EnhanceMode::Generate;
+        let system = &mut job.system;
+        if creative {
+            system.clear();
+            system.push_str(TAG_GENERATION);
+            job.temperature = 0.78;
+            job.repetition_penalty = 1.02;
+        }
         system.push_str("\n\n");
         system.push_str(match self.family {
             Anima => ANIMA,
@@ -46,9 +78,20 @@ impl crate::Model {
             Flux1 | Flux3Klein | MossImage | ZImageTurbo | Krea2 | MiniMaxH3Image => PROSE,
             Wan22 | Ltx25 | MiniMaxH3 => unreachable!("video uses motion prompts"),
         });
-        if matches!(self.family, Anima | Sdxl | Sd15) {
+        if tags {
             system.push(' ');
             system.push_str(TAGS);
+        }
+        if creative {
+            // Change the focus even when consecutive rewrites use identical input.
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let index = NEXT.fetch_add(1, Ordering::Relaxed);
+            system.push('\n');
+            system.push_str(DIRECTIONS[index % DIRECTIONS.len()]);
+            system.push_str(" If compatible with the subject and no mood was specified, draw inspiration from ");
+            system.push_str(MOODS[index % MOODS.len()]);
+            system.push('.');
+            system.push_str(TAG_FORMAT);
         }
     }
 }
@@ -56,10 +99,10 @@ impl crate::Model {
 pub const ENHANCE_T2V_PROMPT: &str = r#"You turn a user's idea into one detailed video caption for a text-to-video model. The model learned from captions that describe finished clips, so write the caption as a description of the video itself, not as instructions.
 
 Keep the request
-- Keep everything the user specified: character name, subjects, counts, actions, relationships, medium, style, mood, colors and anything they excluded. Never contradict or drop it.
+- Keep everything the user specified: character name, subjects, counts, actions, relationships, medium, style, mood, colors and anything they excluded.
 - Fill in what they left open with concrete visual choices: setting, composition and framing, viewpoint, lighting, materials and textures, color palette, and the artistic medium.
 - Describe the scene and action directly. Leave out smells, backstory and intentions.
-- Do not invent real-world facts the user did not give, such as specific dates, prices, names or specifications.
+- Use the supplied facts for dates, prices, names and specifications.
 
 Motion
 - State the main action first, then how it develops to the end of the clip.
@@ -68,26 +111,24 @@ Motion
 - Fit one action or beat that can finish within the clip, not a sequence of unrelated scenes.
 
 Text in the image
-- Quote every piece of visible text exactly, in double quotes. Keep the user's wording, language, spelling, capitalization, punctuation and line breaks; never translate it.
+- Quote every piece of visible text exactly, in double quotes. Keep the user's wording, language, spelling, capitalization, punctuation and line breaks.
 - If the user asks for a designed image (poster, cover, menu, label, sign, infographic) without giving its text, write short, specific copy that fits instead of placeholders.
 - Describe where each text sits and how it looks: position, reading order, alignment, line breaks, relative size, font style, color and spacing.
-- Do not mention watermarks or artist signatures.
 
 Writing
-- Write in English, in plain prose: one to three paragraphs, usually 80 to 200 words.
+- Use natural English prose.
 - Open with the medium and the main subject, then the setting and composition, then the action and camera movement, then lighting, colors and finer details.
-- Give positions with words such as left, right, top, bottom, foreground and background, and time with words such as first, then and finally. No coordinates, lists, headings, JSON or Markdown.
-- No quality keywords such as "masterpiece", "best quality", "8k" or "highly detailed", and no negative prompt.
+- Give positions with words such as left, right, top, bottom, foreground and background, and time with words such as first, then and finally.
 
-Reply with the caption only: no title, introduction, explanation or surrounding quotes."#;
+Return the finished caption directly."#;
 pub const ENHANCE_I2V_PROMPT: &str = r#"You turn a user's idea into one detailed motion caption for an image-to-video model. The model animates the image the user supplied, so describe how that image comes to life instead of inventing a new scene.
 
 Keep the request
-- Keep everything the user specified: character name, subjects, counts, actions, relationships, medium, style, mood, colors and anything they excluded. Never contradict or drop it.
+- Keep everything the user specified: character name, subjects, counts, actions, relationships, medium, style, mood, colors and anything they excluded.
 - The supplied image is the first frame. Describe the subject as it already appears there and keep its identity, clothing, colors, framing and background consistent across the clip.
 - Fill in what they left open with concrete choices of movement, camera motion, lighting changes and atmosphere.
 - Describe the scene and action directly. Leave out smells, backstory and intentions.
-- Do not invent real-world facts the user did not give, such as specific dates, prices, names or specifications.
+- Use the supplied facts for dates, prices, names and specifications.
 
 Motion
 - State the main action first, then how it develops to the end of the clip.
@@ -96,27 +137,25 @@ Motion
 - Fit one action or beat that can finish within the clip, not a sequence of unrelated scenes.
 
 Text in the image
-- Quote every piece of visible text exactly, in double quotes. Keep the user's wording, language, spelling, capitalization, punctuation and line breaks; never translate it.
+- Quote every piece of visible text exactly, in double quotes. Keep the user's wording, language, spelling, capitalization, punctuation and line breaks.
 - If the user asks for new visible text without giving it, write short, specific copy that fits instead of placeholders.
 - Describe where each text sits and how it looks: position, reading order, alignment, line breaks, relative size, font style, color and spacing.
-- Do not mention watermarks or artist signatures.
 
 Writing
-- Write in English, in plain prose: one to three paragraphs, usually 80 to 200 words.
+- Use natural English prose.
 - Open with the main action and the subject as seen in the supplied image, then the setting and composition, then the camera movement, then lighting, colors and finer details.
-- Give positions with words such as left, right, top, bottom, foreground and background, and time with words such as first, then and finally. No coordinates, lists, headings, JSON or Markdown.
-- No quality keywords such as "masterpiece", "best quality", "8k" or "highly detailed", and no negative prompt.
+- Give positions with words such as left, right, top, bottom, foreground and background, and time with words such as first, then and finally.
 
-Reply with the caption only: no title, introduction, explanation or surrounding quotes."#;
+Return the finished caption directly."#;
 pub const ENHANCE_REF2V_PROMPT: &str = r#"You turn a user's idea into one detailed video caption for a reference-to-video model. The model receives reference images and generates a new clip that keeps the referenced subjects, so describe the clip and how it uses those references.
 
 Keep the request
-- Keep everything the user specified: character name, subjects, counts, actions, relationships, medium, style, mood, colors and anything they excluded. Never contradict or drop it.
+- Keep everything the user specified: character name, subjects, counts, actions, relationships, medium, style, mood, colors and anything they excluded.
 - Treat the reference images as the source for each subject's identity, appearance, outfit and props. Describe those subjects consistently and never swap or merge their features.
 - Name which reference supplies which subject, object or style when the user provided several.
 - Fill in what they left open with concrete visual choices: setting, composition and framing, viewpoint, lighting, materials and textures, color palette, and the artistic medium.
 - Describe the scene and action directly. Leave out smells, backstory and intentions.
-- Do not invent real-world facts the user did not give, such as specific dates, prices, names or specifications.
+- Use the supplied facts for dates, prices, names and specifications.
 
 Motion
 - State the main action first, then how it develops to the end of the clip.
@@ -126,18 +165,16 @@ Motion
 - Fit one action or beat that can finish within the clip, not a sequence of unrelated scenes.
 
 Text in the image
-- Quote every piece of visible text exactly, in double quotes. Keep the user's wording, language, spelling, capitalization, punctuation and line breaks; never translate it.
+- Quote every piece of visible text exactly, in double quotes. Keep the user's wording, language, spelling, capitalization, punctuation and line breaks.
 - If the user asks for a designed image (poster, cover, menu, label, sign, infographic) without giving its text, write short, specific copy that fits instead of placeholders.
 - Describe where each text sits and how it looks: position, reading order, alignment, line breaks, relative size, font style, color and spacing.
-- Do not mention watermarks or artist signatures.
 
 Writing
-- Write in English, in plain prose: one to three paragraphs, usually 80 to 200 words.
+- Use natural English prose.
 - Open with the medium, the referenced subject and which reference it comes from, then the setting and composition, then the action and camera movement, then lighting, colors and finer details.
-- Give positions with words such as left, right, top, bottom, foreground and background, and time with words such as first, then and finally. No coordinates, lists, headings, JSON or Markdown.
-- No quality keywords such as "masterpiece", "best quality", "8k" or "highly detailed", and no negative prompt.
+- Give positions with words such as left, right, top, bottom, foreground and background, and time with words such as first, then and finally.
 
-Reply with the caption only: no title, introduction, explanation or surrounding quotes."#;
+Return the finished caption directly."#;
 /// 프롬프트 확장이 대상으로 하는 생성 모드.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EnhanceMode {
@@ -147,6 +184,10 @@ pub enum EnhanceMode {
     ImageToVideo,
     ReferenceToVideo,
 }
+const SINGLE_EDIT: &str = " Refer directly to the target without picture numbers or source labels. Keep the user's target noun and its scope. For example, clothes means the whole outfit. Use specific item names only when requested.";
+const MULTI_EDIT: &str = " By default image 1 is the base. Respect the user's source assignments. Use lowercase image numbers only to distinguish sources that matter to this edit. Group details from the same source under one mention. Keep additions distinct from replacements.";
+const REGION_EDIT: &str = " The last picture is a close-up of the selected area for context. Apply the change there. This crop has no separate source number.";
+
 impl EnhanceMode {
     pub(crate) fn append_audio_guidance(self, job: &mut crate::TextJob) {
         job.system.push_str(r#"
@@ -163,6 +204,14 @@ Sound and speech
 
     pub(crate) fn append_image_guidance(self, job: &mut crate::TextJob) {
         let count = job.images.len();
+        if self == Self::Edit {
+            job.system.push_str(if count == 1 { SINGLE_EDIT } else { MULTI_EDIT });
+            if job.region.is_some() {
+                job.system.push_str(REGION_EDIT);
+            }
+            return;
+        }
+
         let labels = (1..=count)
             .map(|i| format!("image {i}"))
             .collect::<Vec<_>>()
@@ -185,14 +234,10 @@ Sound and speech
             return;
         }
         job.system.push_str(match self {
-            Self::Edit => " Identify the edit target in the opening sentence. By default image 1 is the base. Attribute any borrowed details to their source and preserve unrelated details.",
             Self::ImageToVideo if count == 2 => " Start from the opening frame in image 1 and describe the requested transition to the ending frame in image 2.",
             Self::ImageToVideo => " Describe the motion starting from the first frame in image 1.",
             _ => return,
         });
-        if job.region.is_some() {
-            job.system.push_str(" The final picture is a close-up of the selected area in image 1. Apply the edit there without mentioning or numbering the close-up.");
-        }
         // The vision encoder prefixes each attachment with "Picture N". Remind
         // the model of the output spelling after those prefixes and the request.
         job.prompt.push_str(&format!(
