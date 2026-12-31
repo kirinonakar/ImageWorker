@@ -579,7 +579,10 @@ impl Studio {
             })
             .child(Self::section_header(
                 "sampling-toggle", t("샘플링 및 VRAM 설정", "Sampling & VRAM settings"),
-                self.cfg.sampling_collapsed, None,
+                self.cfg.sampling_collapsed,
+                self.cfg.sampling_collapsed.then(|| format!("{}  /  {}",
+                    self.fields["steps"].read(cx).text().trim(),
+                    self.fields["cfg"].read(cx).text().trim())),
             ).on_click(cx.listener(|s, _, _, cx| {
                 s.cfg.sampling_collapsed ^= true;
                 s.open_choice = None;

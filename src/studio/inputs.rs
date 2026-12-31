@@ -53,7 +53,7 @@ impl Studio {
         let mut recent = 0;
         self.history.retain(|(p, _)| {
             recent += 1;
-            recent <= paths.len().max(12) || self.merge_inputs.contains(p) || self.preview_group.contains(p)
+            recent <= paths.len().max(20) || self.merge_inputs.contains(p) || self.preview_group.contains(p)
                 || self.source_video.as_ref() == Some(p) || self.input.as_ref() == Some(p) || self.refs.contains(p)
         });
         self.cut_marks.retain(|p, _| self.history.iter().any(|(h, _)| h == p));
