@@ -82,21 +82,23 @@ impl Studio {
             return;
         }
         self.switch_view(source);
-        if self.busy || self.error {
+        if self.busy {
             return;
         }
         if source {
-            if self.showing_references() && self.preview_group.is_empty() {
-                self.show_reference_status();
-            } else if let Some(path) = &self.source_video {
-                self.status = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            } else if self.showing_references() {
-                self.show_reference_status();
-            } else if let Some(path) = &self.input {
-                self.status = self.input_status(path);
-            }
+            self.show_input_status();
         } else {
-            self.status.clone_from(&self.result_status);
+            self.set_status(self.result_status.clone());
+        }
+    }
+
+    fn show_input_status(&mut self) {
+        if self.showing_references() {
+            self.show_reference_status();
+        } else if let Some(path) = &self.source_video {
+            self.set_status(path.file_name().unwrap_or_default().to_string_lossy().into_owned());
+        } else if let Some(path) = &self.input {
+            self.set_status(self.input_status(path));
         }
     }
 
@@ -115,7 +117,7 @@ impl Studio {
         self.brush_slider = None;
         self.overlay_drag = None;
         match &path {
-            Some(p) => self.status = self.input_status(p),
+            Some(p) => self.set_status(self.input_status(p)),
             None => {
                 // 입력을 제거하면 미리보기도 닫아 결과 이미지가 남지 않게 한다.
                 self.result = None;
@@ -124,12 +126,12 @@ impl Studio {
                 self.video_result = false;
                 self.poster = None;
                 self.player = None;
-                self.status = self
+                self.set_status(self
                     .cat
                     .models
                     .get(self.current)
                     .map(|m| m.id.clone())
-                    .unwrap_or_default();
+                    .unwrap_or_default());
             }
         }
         self.input = path;
@@ -259,11 +261,7 @@ impl Studio {
         self.refs.clear();
         self.preview_group.clear();
         if rest.is_empty() {
-            self.status = if self.source_video.is_some() {
-                first.file_name().unwrap_or_default().to_string_lossy().into_owned()
-            } else {
-                self.input_status(first)
-            };
+            self.show_input_status();
         } else {
             let posters: Vec<_> = self.merge_inputs.iter()
                 .filter(|p| *p != first && !self.thumbs.contains_key(*p)).cloned().collect();
@@ -365,9 +363,8 @@ impl Studio {
 
     pub(super) fn select_source_video(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.input(None, cx);
-        self.error = false;
-        self.status = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         self.source_video = Some(path);
+        self.show_input_status();
         self.switch_view(true);
     }
 
@@ -395,7 +392,7 @@ impl Studio {
             Self::validate_image(&path)?;
         }
         if mask {
-            self.status = size_status(t("마스크  ·  ", "Mask  ·  "), &path);
+            self.set_status(size_status(t("마스크  ·  ", "Mask  ·  "), &path));
             self.mask = Some(path);
             self.region = None;
             self.switch_view(true);
@@ -409,25 +406,10 @@ impl Studio {
     /// 여러 레퍼런스 선택 상태를 상태 표시줄에 반영한다.
     fn show_reference_status(&mut self) {
         if !self.preview_group.is_empty() {
-            self.status = tr!("파일 {}개", "{} files", self.preview_group.len());
+            self.set_status(tr!("파일 {}개", "{} files", self.preview_group.len()));
             return;
         }
-        if self.accepts_end_frame() {
-            self.status = self.preview_note();
-            return;
-        }
-        let names = self.source_video.iter().chain(&self.input)
-            .chain(self.refs.iter())
-            .filter_map(|p| p.file_name())
-            .map(|n| n.to_string_lossy())
-            .collect::<Vec<_>>()
-            .join(", ");
-        self.status = tr!(
-            "참조 파일 {}개  ·  {}",
-            "{} references  ·  {}",
-            self.refs.len() + 1,
-            names
-        );
+        self.set_status(tr!("참조 파일 {}개", "{} references", self.refs.len() + 1));
     }
     /// 레퍼런스 이미지 한 장을 선택에 추가하거나 선택에서 해제한다.
     pub(super) fn toggle_reference(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -471,7 +453,7 @@ impl Studio {
             } else if let Some(model) = self.cat.models.get(self.current)
                 && !model.capabilities().allows_references(self.refs.len() + 1)
             {
-                self.status = t("참조 파일 수 한도에 도달했습니다", "Reference file limit reached").into();
+                self.set_status(t("참조 파일 수 한도에 도달했습니다", "Reference file limit reached").into());
                 return;
             }
             self.refs.push(path);
@@ -485,15 +467,7 @@ impl Studio {
         self.brush = None;
         self.start = None;
         self.reset_view();
-        if self.refs.is_empty() {
-            if let Some(p) = &self.source_video {
-                self.status = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            } else if let Some(p) = &self.input {
-                self.status = self.input_status(p);
-            }
-        } else {
-            self.show_reference_status();
-        }
+        self.show_input_status();
     }
     // Native dialogs run on their own thread; blocking here re-enters the app loop and crashes.
     pub(super) fn pick(&mut self, kind: Pick, cx: &mut Context<Self>) {

@@ -124,14 +124,13 @@ impl Studio {
                             .w(px(104.))
                             .px(px(4.))
                             .on_click(cx.listener(|s, _, _, cx| {
-                                if s.busy {
-                                    s.status = t(
-                                        "현재 작업이 끝나면 메모리를 정리합니다",
-                                        "Will clear memory after the current job finishes",
-                                    )
-                                    .into()
+                                if s.commands.send(Command::Clear).is_ok() {
+                                    s.set_status(if s.busy {
+                                        t("현재 작업이 끝나면 메모리를 정리합니다", "Will clear memory after the current job finishes")
+                                    } else {
+                                        t("메모리 정리 중…", "Clearing memory…")
+                                    }.into());
                                 }
-                                let _ = s.commands.send(Command::Clear);
                                 cx.notify()
                             })),
                     )

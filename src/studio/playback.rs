@@ -1161,7 +1161,7 @@ fn video_source_and_result_tabs() -> Result<()> {
         assert!(s.status_text().contains(&timing));
         s.select_preview_tab(true);
         assert_eq!(s.active_video(), Some(&clip));
-        assert_eq!(s.status, "source.mp4");
+        assert_eq!(s.status_text(), tr!("파일 {}개", "{} files", 2));
         s.select_preview_tab(false);
         assert_eq!(s.active_video(), Some(&output));
         s.toggle_merge_input(&clip);
@@ -1213,6 +1213,7 @@ fn video_source_and_result_tabs() -> Result<()> {
         s.sort_inputs(&second, &still, cx);
         assert_eq!(s.input.as_ref(), Some(&second));
         assert_eq!(s.refs, [still.clone()]);
+        assert_eq!(s.status_text(), tr!("참조 파일 {}개", "{} references", 2));
         s.input(None, cx);
         s.cat.models[0].id = "pika_h3_flex_ref2va".into();
         s.cat.models[0].family = Family::MiniMaxH3;
@@ -1232,6 +1233,7 @@ fn video_source_and_result_tabs() -> Result<()> {
         s.open_files(&[clip.clone(), wav.clone(), output.clone(), still.clone(), other.clone()], false, cx);
         assert!(s.showing_references());
         assert_eq!(s.refs, [wav.clone(), output.clone(), still.clone(), other.clone()]);
+        assert_eq!(s.status_text(), tr!("참조 파일 {}개", "{} references", 5));
         let selected = s.selected_media();
         let extra: Vec<_> = (0..13).map(|i| dir.path().join(format!("extra-{i}.png"))).collect();
         assert!(s.open_media(&extra[..8], true, cx).is_err());
@@ -1266,6 +1268,7 @@ fn video_source_and_result_tabs() -> Result<()> {
         s.open_files(&[clip.clone(), still.clone()], true, cx);
         assert_eq!(s.selected_media(), [wav.clone(), other.clone(), still.clone(), clip.clone()]);
         s.deselect_panel(&wav, cx);
+        assert_eq!(s.status_text(), tr!("참조 파일 {}개", "{} references", 3));
         assert_eq!(s.input.as_ref(), Some(&other));
         assert_eq!(s.refs, [still.clone(), clip.clone()]);
         s.deselect_panel(&clip, cx);

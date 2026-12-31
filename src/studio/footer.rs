@@ -362,7 +362,7 @@ impl Studio {
                                             .px(px(2.))
                                             .on_click(cx.listener(|s, _, _, cx| {
                                                 s.cancel.store(true, Ordering::Relaxed);
-                                                s.status = t("취소 요청 중…", "Cancelling…").into();
+                                                s.set_status(t("취소 요청 중…", "Cancelling…").into());
                                                 cx.notify()
                                             })),
                                     )
@@ -375,9 +375,7 @@ impl Studio {
                                             .on_click(cx.listener(|s, _, _, cx| {
                                                 s.queue.clear();
                                                 s.cancel.store(true, Ordering::Relaxed);
-                                                s.status =
-                                                    t("전체 취소 요청 중…", "Cancelling all…")
-                                                        .into();
+                                                s.set_status(t("전체 취소 요청 중…", "Cancelling all…").into());
                                                 cx.notify()
                                             })),
                                     ),

@@ -381,6 +381,11 @@ impl Studio {
         }
         cx.notify()
     }
+    pub(super) fn set_status(&mut self, message: String) {
+        self.status = message;
+        self.error = false;
+    }
+
     pub(super) fn fail(&mut self, e: anyhow::Error) {
         self.status = format!("{e:#}");
         self.error = true
@@ -414,5 +419,40 @@ fn stale_scan_and_avif_results_are_ignored() -> Result<()> {
         assert!(s.input_status(&path).contains("4096 × 2048"));
         assert!(s.source_frame.is_some());
     })?;
+    Ok(())
+}
+
+#[cfg(all(test, feature = "render-tests"))]
+#[core::prelude::v1::test]
+fn normal_captions_clear_previous_error_color() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let first = dir.path().join("one.png");
+    let second = dir.path().join("two.png");
+    for file in [&first, &second] {
+        image::RgbImage::new(96, 64).save(file)?;
+    }
+    let mut app = HeadlessAppContext::new(gpui_platform::current_platform(true).text_system());
+    let handle = app.open_window(size(px(1240.), px(850.)), |_, cx| {
+        cx.new(|cx| Studio::with_config(Err(anyhow::anyhow!("initial error")), cx))
+    })?;
+    handle.update(&mut app, |s, _, cx| -> Result<()> {
+        assert!(s.error);
+        s.open_media(std::slice::from_ref(&first), false, cx)?;
+        assert!(!s.error);
+        s.fail(anyhow::anyhow!("failed"));
+        s.event(Event::Cleared, cx);
+        assert!(s.error);
+        assert_eq!(s.status_text(), "failed");
+        s.open_media(std::slice::from_ref(&second), true, cx)?;
+        assert!(!s.error);
+        assert_eq!(s.status_text(), tr!("파일 {}개", "{} files", 2));
+        s.fail(anyhow::anyhow!("failed again"));
+        s.deselect_panel(&second, cx);
+        assert!(!s.error);
+        s.fail(anyhow::anyhow!("last error"));
+        s.input(None, cx);
+        assert!(!s.error);
+        Ok(())
+    })??;
     Ok(())
 }

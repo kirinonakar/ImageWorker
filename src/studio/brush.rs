@@ -767,7 +767,7 @@ impl Studio {
             media::save_image(&path, &format, view)?;
         }
         self.remember(path, false);
-        self.status = t("브러시 결과를 저장했습니다", "Saved brushed result").into();
+        self.set_status(t("브러시 결과를 저장했습니다", "Saved brushed result").into());
         Ok(())
     }
 }

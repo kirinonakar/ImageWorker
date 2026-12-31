@@ -209,7 +209,7 @@ impl Studio {
             jobs.into_iter()
                 .map(|job| Queued::Render { job, after_enhance }),
         );
-        self.status = if after_enhance.is_some() {
+        self.set_status(if after_enhance.is_some() {
             tr!(
                 "확장 완료 후 생성 예약 {}개",
                 "{} queued after enhancement",
@@ -217,7 +217,7 @@ impl Studio {
             )
         } else {
             tr!("예약 {}개", "{} queued", queued)
-        };
+        });
         Ok(())
     }
 
@@ -371,7 +371,7 @@ impl Studio {
                 from_result,
                 name,
             });
-            self.status = tr!("업스케일 예약 {}개", "{} upscale queued", self.queue.len());
+            self.set_status(tr!("업스케일 예약 {}개", "{} upscale queued", self.queue.len()));
             return Ok(());
         }
         self.dispatch_upscale(job, from_result, name)
