@@ -1123,9 +1123,9 @@ fn video_source_and_result_tabs() -> Result<()> {
         s.cut_marks.remove(&clip);
         s.open_media(std::slice::from_ref(&clip), cx)?;
         s.open_media(std::slice::from_ref(&output), cx)?;
-        assert_eq!(s.merge_inputs, [clip.clone(), output.clone()]);
-        assert!(s.showing_references());
-        assert_eq!(s.preview_group, [clip.clone(), output.clone()]);
+        assert_eq!(s.merge_inputs, [output.clone()]);
+        assert_eq!(s.selected_media(), [output.clone()]);
+        assert!(!s.showing_references());
         s.open_media(&[clip.clone(), output.clone()], cx)?;
         assert_eq!(s.merge_inputs, [clip.clone(), output.clone()]);
         assert_eq!(s.preview_group, s.merge_inputs);
@@ -1144,11 +1144,8 @@ fn video_source_and_result_tabs() -> Result<()> {
         assert_eq!(s.history[1].0, output);
         assert_eq!(s.active_video(), Some(&clip));
         s.open_media(&[still.clone(), clip.clone()], cx)?;
-        assert_eq!(s.selected_media(), [clip.clone(), output.clone(), still.clone()]);
-        assert_eq!(s.merge_inputs, [clip.clone(), output.clone()]);
-        // Start fresh to test both possible primary media types.
-        s.input(None, cx);
-        s.open_media(&[still.clone(), clip.clone()], cx)?;
+        assert_eq!(s.selected_media(), [still.clone(), clip.clone()]);
+        assert_eq!(s.merge_inputs, [clip.clone()]);
         assert!(s.source && s.result.is_none() && s.active_video().is_none());
         assert_eq!(s.input.as_ref(), Some(&still));
         assert!(s.history[1].1 == HistoryKind::Video);
@@ -1221,10 +1218,10 @@ fn video_source_and_result_tabs() -> Result<()> {
         s.cat.models[0].family = Family::MiniMaxH3;
         s.open_media(std::slice::from_ref(&clip), cx)?;
         s.open_media(std::slice::from_ref(&output), cx)?;
-        assert!(s.showing_references());
-        assert_eq!(s.source_video.as_ref(), Some(&clip));
-        assert_eq!(s.refs, [output.clone()]);
-        assert_eq!(s.merge_inputs, [clip.clone(), output.clone()]);
+        assert!(!s.showing_references());
+        assert_eq!(s.source_video.as_ref(), Some(&output));
+        assert!(s.refs.is_empty());
+        assert_eq!(s.merge_inputs, [output.clone()]);
         let wav = dir.path().join("test.wav");
         assert!(std::process::Command::new("ffmpeg").creation_flags(0x08000000)
             .args(["-v", "error", "-f", "lavfi", "-i", "anullsrc=d=1"])
@@ -1234,9 +1231,9 @@ fn video_source_and_result_tabs() -> Result<()> {
         std::fs::copy(&wav, &other)?;
         s.open_files(&[clip.clone(), wav.clone(), output.clone(), still.clone(), other.clone()], cx);
         assert!(s.showing_references());
-        assert_eq!(s.refs, [output.clone(), wav.clone(), still.clone(), other.clone()]);
+        assert_eq!(s.refs, [wav.clone(), output.clone(), still.clone(), other.clone()]);
         let selected = s.selected_media();
-        let extra: Vec<_> = (0..8).map(|i| dir.path().join(format!("extra-{i}.png"))).collect();
+        let extra: Vec<_> = (0..13).map(|i| dir.path().join(format!("extra-{i}.png"))).collect();
         assert!(s.open_media(&extra, cx).is_err());
         assert_eq!(s.selected_media(), selected);
         assert_eq!(s.merge_inputs, [clip.clone(), output.clone()]);
@@ -1253,15 +1250,16 @@ fn video_source_and_result_tabs() -> Result<()> {
         s.toggle_reference(other.clone(), cx);
         assert_eq!(s.refs, [still.clone(), output.clone()]);
         s.open_files(&[wav.clone(), other.clone()], cx);
-        assert_eq!(s.selected_media(), [clip.clone(), still.clone(), output.clone(), wav.clone(), other.clone()]);
-        s.input(None, cx);
-        s.open_files(&[wav.clone(), other.clone()], cx);
+        assert_eq!(s.selected_media(), [wav.clone(), other.clone()]);
+        assert!(s.merge_inputs.is_empty());
         assert!(s.showing_references());
         assert_eq!(s.input.as_ref(), Some(&wav));
         assert_eq!(s.refs, [other.clone()]);
         s.open_files(std::slice::from_ref(&still), cx);
+        assert_eq!(s.selected_media(), [still.clone()]);
         s.open_files(std::slice::from_ref(&clip), cx);
-        assert_eq!(s.selected_media(), [wav.clone(), other.clone(), still.clone(), clip.clone()]);
+        assert_eq!(s.selected_media(), [clip.clone()]);
+        s.open_files(&[wav.clone(), other.clone(), still.clone(), clip.clone()], cx);
         s.deselect_panel(&wav, cx);
         assert_eq!(s.input.as_ref(), Some(&other));
         assert_eq!(s.refs, [still.clone(), clip.clone()]);

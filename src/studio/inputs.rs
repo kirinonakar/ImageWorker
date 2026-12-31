@@ -209,7 +209,7 @@ impl Studio {
 
     pub(super) fn open_media(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) -> Result<()> {
         if paths.is_empty() { return Ok(()); }
-        let mut selection = self.selected_media();
+        let mut selection = Vec::with_capacity(paths.len());
         for path in paths {
             if !film::is_audio(path) && !film::is_video(path) {
                 Self::validate_image(path)?;
@@ -223,6 +223,7 @@ impl Studio {
                 "{}", t("참조 파일은 총 12개까지 가능합니다", "Select up to 12 reference files"));
         }
         self.remember_files(&selection, false);
+        self.history_scroll.set_offset(Default::default());
         self.apply_media_selection(selection, cx);
         self.record_files(paths, cx);
         Ok(())
@@ -434,8 +435,10 @@ impl Studio {
         if !self.preview_group.is_empty() {
             if self.preview_group.contains(&path) {
                 self.deselect_panel(&path, cx);
-            } else if let Err(e) = self.open_media(&[path], cx) {
-                self.fail(e);
+            } else {
+                let mut selection = self.preview_group.clone();
+                selection.push(path);
+                self.apply_media_selection(selection, cx);
             }
             return;
         }

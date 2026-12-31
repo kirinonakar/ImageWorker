@@ -104,6 +104,7 @@ impl Studio {
         row()
             .flex_none()
             .id("history-strip")
+            .track_scroll(&self.history_scroll)
             .overflow_x_scroll()
             .children(self.history.iter().enumerate().map(|(i, (p, kind))| {
                 let path = p.clone();

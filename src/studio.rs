@@ -143,6 +143,7 @@ pub(super) struct Studio {
     /// (경로, 동영상 여부)
     merge_inputs: Vec<PathBuf>,
     history: Vec<(PathBuf, HistoryKind)>,
+    history_scroll: ScrollHandle,
     source: bool,
     bounds: Rc<Cell<Bounds<Pixels>>>,
     start: Option<(f32, f32)>,
@@ -411,6 +412,7 @@ impl Studio {
             icon: app_icon(),
             merge_inputs: vec![],
             history: vec![],
+            history_scroll: ScrollHandle::default(),
             source: false,
             bounds: Default::default(),
             start: None,
