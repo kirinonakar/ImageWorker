@@ -673,10 +673,15 @@ impl Engine {
         }
         if let Some(rgb) = &inputs.rgb {
             if j.model.reference() {
-                let padded: Vec<_> = std::iter::once(rgb).chain(&inputs.refs)
-                    .map(|im| media::pad_rgb(im, j.model.canvas(im.dimensions())))
-                    .collect();
-                let refs: Vec<_> = padded.iter().map(|im| im.as_ref()).collect();
+                // Align the primary Qwen reference with the unpadded output. Other
+                // references use the model's own area budget and original aspect.
+                if j.model.family == Family::QwenImage21
+                    && media::fit_size(rgb.dimensions(), content, false) == content
+                {
+                    opts.set("ref_content_width", content.0)?;
+                    opts.set("ref_content_height", content.1)?;
+                }
+                let refs: Vec<_> = std::iter::once(rgb).chain(&inputs.refs).collect();
                 opts.tensors("ref_images", 3, &refs)?
             } else {
                 opts.tensor("init_image", 3, width, height, &media::pad_rgb(rgb, canvas))?;

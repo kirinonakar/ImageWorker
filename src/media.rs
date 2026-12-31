@@ -48,26 +48,8 @@ fn hires_rect([x, y, w, h]: [u32; 4]) -> [u32; 4] {
     let top = hires_size(y);
     [left, top, hires_size(x + w) - left, hires_size(y + h) - top]
 }
-/// 레퍼런스 이미지의 긴 변 최대 크기. 출력 크기와 따로 관리한다.
-const REFERENCE_MAX: u32 = 1536;
-
-/// 레퍼런스 이미지는 최대 1536을 넘을 때만 비율을 유지해 Lanczos로 줄이고,
-/// 그보다 작으면 원본 그대로 넘긴다.
-fn fit_reference(image: image::DynamicImage) -> image::DynamicImage {
-    let longest = image.width().max(image.height());
-    if longest <= REFERENCE_MAX {
-        return image;
-    }
-    let scale = REFERENCE_MAX as f32 / longest as f32;
-    image.resize_exact(
-        ((image.width() as f32 * scale).round() as u32).max(1),
-        ((image.height() as f32 * scale).round() as u32).max(1),
-        FilterType::Lanczos3,
-    )
-}
-
 // Preserve a size already rounded by the MP controls, including even video sizes.
-fn fit_size((iw, ih): (u32, u32), (w, h): (u32, u32), video: bool) -> (u32, u32) {
+pub(crate) fn fit_size((iw, ih): (u32, u32), (w, h): (u32, u32), video: bool) -> (u32, u32) {
     let (iw, ih) = (iw as f64, ih as f64);
     let tolerance = if video { 1. } else { 0.5 };
     if (iw * h as f64 - ih * w as f64).abs() <= tolerance * (iw + ih) {
@@ -191,29 +173,14 @@ impl Inputs {
         let requested = (w, h);
         let fit = |image: image::DynamicImage, (w, h): (u32, u32)| -> RgbImage {
             if reference {
-                fit_reference(image).into_rgb8()
+                // Native VAE and vision paths each sample the unpadded original.
+                image.into_rgb8()
             } else {
                 let size = fit_size((image.width(), image.height()), (w, h), j.model.video());
                 image.resize_exact(size.0, size.1, FilterType::Lanczos3).into_rgb8()
             }
         };
-        // Qwen 2.1 derives its reference grid from the padded aspect ratio
-        // and output area. Match the edit canvas before padding so a separate
-        // 1536px fit cannot change the grid or move the content boundaries.
-        let rgb = input.map(|im| {
-            let size = (im.width(), im.height());
-            if j.model.family == crate::Family::QwenImage21
-                && fit_size(size, requested, false) == requested
-            {
-                if size == requested {
-                    im.into_rgb8()
-                } else {
-                    im.resize_exact(w, h, FilterType::Lanczos3).into_rgb8()
-                }
-            } else {
-                fit(im, requested)
-            }
-        });
+        let rgb = input.map(|im| fit(im, requested));
         let (w, h) = if reference {
             source.as_ref().map_or(requested, |im| fit_size(im.dimensions(), requested, false))
         } else {
@@ -341,21 +308,16 @@ impl Inputs {
                     "Output and mask sizes differ"
                 )
             );
-            // 레퍼런스 이미지는 출력 크기와 해상도가 다를 수 있으므로 합성 크기에 맞춘다.
-            let resized = (src.dimensions() != out.dimensions()).then(|| {
-                image::imageops::resize(src, out.width(), out.height(), FilterType::Lanczos3)
-            });
-            let src = resized.as_ref().unwrap_or(src);
-            if let Some(region) = self.region {
-                if let Some(original) = &self.original {
-                    *out = restore_native(original, &*out, region);
-                } else {
-                    blend_region(src, out, region);
-                }
+            if let Some(original) = &self.original {
+                *out = match self.region {
+                    Some(region) => restore_native(original, &*out, region),
+                    None => blend_native_mask(original, &*out, mask),
+                };
                 return Ok(());
             }
-            if let Some(original) = &self.original {
-                *out = blend_native_mask(original, &*out, mask);
+            ensure!(src.dimensions() == out.dimensions(), "Edit source and mask sizes differ");
+            if let Some(region) = self.region {
+                blend_region(src, out, region);
                 return Ok(());
             }
             for ((dst, orig), alpha) in out.pixels_mut().zip(src.pixels()).zip(mask.iter()) {
@@ -1527,7 +1489,7 @@ mod region_tests {
     }
 
     #[test]
-    fn qwen_edit_matches_output_padding_only_for_aligned_primary() -> Result<()> {
+    fn references_reach_native_at_original_resolution() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("chart.png");
         let src = RgbImage::from_fn(1112, 1886, |x, y| Rgb([x as u8, y as u8, 42]));
@@ -1553,18 +1515,17 @@ mod region_tests {
             upscale: None,
         };
         (job.settings.width, job.settings.height) = src.dimensions();
-        let inputs = Inputs::new(&job)?;
-        let rgb = inputs.rgb.unwrap();
-        let canvas = job.model.canvas(src.dimensions());
-        assert_eq!(canvas, (1120, 1888));
-        let padded = pad_rgb(&rgb, canvas).into_owned();
-        assert_eq!(unpad(padded.into(), src.dimensions())?.into_rgb8(), src);
-        assert_eq!(inputs.refs[0].dimensions(), (906, 1536));
-
-        (job.settings.width, job.settings.height) = (556, 943);
-        assert_eq!(Inputs::new(&job)?.rgb.unwrap().dimensions(), (556, 943));
-        job.settings.width = 943;
-        assert_eq!(Inputs::new(&job)?.rgb.unwrap().dimensions(), (906, 1536));
+        for family in [Family::QwenImage21, Family::Flux3Klein, Family::Ideogram46, Family::MiniMaxH3Image] {
+            job.model.family = family;
+            for size in [src.dimensions(), (556, 943), (943, 943)] {
+                (job.settings.width, job.settings.height) = size;
+                let inputs = Inputs::new(&job)?;
+                assert_eq!(inputs.rgb.as_ref(), Some(&src));
+                assert_eq!(inputs.refs[0], src);
+            }
+        }
+        assert_eq!(fit_size(src.dimensions(), (556, 943), false), (556, 943));
+        assert_eq!(fit_size(src.dimensions(), (943, 943), false), (556, 943));
         Ok(())
     }
 

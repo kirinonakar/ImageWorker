@@ -1,0 +1,357 @@
+diff --git a/src/api/generation_h3.cpp b/src/api/generation_h3.cpp
+index 766c2ec..07961a4 100644
+--- a/src/api/generation_h3.cpp
++++ b/src/api/generation_h3.cpp
+@@ -11,6 +11,20 @@ namespace sd::api {
+         return result + "]";
+     }
+ 
++    // Include the 32px border in the vision token budget before resampling.
++    // Otherwise extremely wide references can be downsampled again by the LLM.
++    std::pair<int, int> h3_vision_size(int width, int height, double scale) {
++        scale = std::min(scale, 16384.0 / std::max(width, height));
++        for (;;) {
++            const int w = std::max(1, int(std::round(width * scale)));
++            const int h = std::max(1, int(std::round(height * scale)));
++            const int cw = (w + 31) / 32 * 32, ch = (h + 31) / 32 * 32;
++            if (cw * ch <= 12845056)
++                return {w, h};
++            scale = std::max(double(cw - 32) / width, double(ch - 32) / height);
++        }
++    }
++
+     void prepare_h3_references(GenerationTemplate& request, const std::string& first, const std::string& last) {
+         const auto images           = bound_tensors(request.options, "ref_images");
+         const auto videos           = bound_videos(request.options, "ref_videos");
+@@ -57,7 +71,7 @@ namespace sd::api {
+             bind_tensor(request.program, name, images[i]);
+             const int source_width = int(sd_tensor_dim(images[i], 1)), source_height = int(sd_tensor_dim(images[i], 2));
+             const double scale = std::min(1.0, std::sqrt(double(request.values.at("width").get<int>()) * request.values.at("height").get<int>() / (double(source_width) * source_height)));
+-            const int width = std::max(32, int(std::round(source_width * scale / 32)) * 32), height = std::max(32, int(std::round(source_height * scale / 32)) * 32);
++            const auto [width, height] = h3_vision_size(source_width, source_height, scale);
+             blocks.push_back(literal({{"kind", "image"}, {"video", visuals.size()}}));
+             encode_visual(name + "_pixels", {{"resize_image", true}, {"source", name}, {"width", width}, {"height", height}});
+             presentation.push_back("{image = " + name + "_pixels}");
+@@ -82,11 +96,8 @@ namespace sd::api {
+                 w *= scale;
+                 h *= scale;
+             }
+-            int width = std::max(32, int(std::round(w / 32)) * 32), height = std::max(32, int(std::round(h / 32)) * 32);
+-            if (source_width * source_height < width * height) {
+-                width  = std::max(32, int(std::round(double(source_width) / 32)) * 32);
+-                height = std::max(32, int(std::round(double(source_height) / 32)) * 32);
+-            }
++            const int width = std::min(source_width, std::max(1, int(std::round(w))));
++            const int height = std::min(source_height, std::max(1, int(std::round(h))));
+             auto block = nlohmann::json{{"kind", video.audio.data ? "video_audio" : "video"}, {"video", visuals.size()}};
+             if (video.audio.data) {
+                 block["audio"] = sounds.size();
+diff --git a/src/api/generation_image.cpp b/src/api/generation_image.cpp
+index 1f3f54d..499f9f9 100644
+--- a/src/api/generation_image.cpp
++++ b/src/api/generation_image.cpp
+@@ -24,25 +24,36 @@ namespace sd::api {
+         const int target_width = request.values.at("width"), target_height = request.values.at("height");
+         const int factor    = sd_version_is_qwen_image(version) ? 32 : 16;
+         const bool h3_image = sd_version_is_minimax_h3_image(version);
++        const bool qwen = version == VERSION_QWEN_IMAGE_2_1;
++        const bool fit = h3_image || qwen || sd_version_is_flux3(version) || version == VERSION_IDEOGRAM4_6;
++        const auto scaled_size = [width, height](double scale) {
++            scale = std::min(scale, 16384.0 / std::max(width, height));
++            return std::make_pair(std::max(1, int(std::round(width * scale))),
++                                  std::max(1, int(std::round(height * scale))));
++        };
++        const double area = double(width) * height;
++        const double target_area = double(target_width) * target_height;
+         int vision_width = 0, vision_height = 0;
+         if (h3_image) {
+-            const auto scaled_size = [width, height](double scale) {
+-                return std::make_pair(std::max(32, int(std::nearbyint(width * scale / 32)) * 32),
+-                                      std::max(32, int(std::nearbyint(height * scale / 32)) * 32));
+-            };
+             if (version == VERSION_P_H3_IMAGE) {
+-                const double area                     = double(width) * height;
+                 std::tie(vision_width, vision_height) = scaled_size(std::min(1.0, std::sqrt(1000000.0 / area)));
+-                std::tie(width, height)               = scaled_size(std::min(1.0, std::sqrt(double(target_width) * target_height / area)));
++                std::tie(width, height) = scaled_size(std::min(1.0, std::sqrt(target_area / area)));
+             } else {
+-                const int short_edge                  = std::min(width, height);
+-                std::tie(vision_width, vision_height) = scaled_size(1024.0 / short_edge);
+-                std::tie(width, height)               = scaled_size(double(std::clamp(short_edge, 1024, 2048)) / short_edge);
++                const int short_edge = std::min(width, height);
++                std::tie(vision_width, vision_height) = h3_vision_size(width, height, 1024.0 / short_edge);
++                std::tie(width, height) = scaled_size(double(std::clamp(short_edge, 1024, 2048)) / short_edge);
+             }
+         } else if (version == VERSION_IDEOGRAM4_6) {
+-            const double scale = std::min(1.0, std::sqrt(double(4096 * 4096) / (double(width) * height)));
+-            width              = std::max(32, int(width * scale) / 32 * 32);
+-            height             = std::max(32, int(height * scale) / 32 * 32);
++            std::tie(width, height) = scaled_size(std::min(1.0, std::sqrt(double(4096 * 4096) / area)));
++        } else if (qwen || sd_version_is_flux3(version)) {
++            if (qwen && index == 0 && request.image.ref_content_width && request.image.ref_content_height) {
++                // Logical output dimensions before sampling-grid padding.
++                width = request.image.ref_content_width;
++                height = request.image.ref_content_height;
++            } else {
++                const double budget = qwen ? target_area : std::min(1024.0 * 1024, target_area);
++                std::tie(width, height) = scaled_size(std::sqrt(budget / area));
++            }
+         } else if (version == VERSION_MOSS_IMAGE) {
+             const double scale = std::min(1.0, 1024.0 / std::max(width, height));
+             width              = std::max(factor, int(std::round(width * scale / factor)) * factor);
+@@ -52,7 +63,7 @@ namespace sd::api {
+                 width  = target_width;
+                 height = target_height;
+             } else {
+-                const int pixels = version == VERSION_QWEN_IMAGE_2_1 ? target_width * target_height : 1024 * 1024;
++                const int pixels = 1024 * 1024;
+                 if (version == VERSION_FIBO2) {
+                     std::tie(width, height) = sd::select_image_size_bucket(width, height, pixels, factor, target_width, target_height);
+                 } else {
+@@ -66,20 +77,20 @@ namespace sd::api {
+         const auto scale             = std::max(double(width) / sd_tensor_dim(tensor, 1), double(height) / sd_tensor_dim(tensor, 2));
+         const auto resize_width      = int(std::ceil(sd_tensor_dim(tensor, 1) * scale));
+         const auto resize_height     = int(std::ceil(sd_tensor_dim(tensor, 2) * scale));
+-        const auto mode              = version == VERSION_IDEOGRAM4_6 ? "bicubic" : h3_image ? "lanczos"
+-                                                                                             : "bilinear";
+         const bool resize_vision     = h3_image && (vision_width != width || vision_height != height);
+         const nlohmann::json options = {
+             {"name", name},
+             {"channels", request.definition.geometry.image_channels},
+             {"width", width},
+             {"height", height},
++            {"fit_reference", fit},
++            {"grid", sd_version_is_flux3(version) ? 16 : 32},
+             {"center_crop", version == VERSION_FIBO2},
+             {"resize_width", resize_width},
+             {"resize_height", resize_height},
+             {"crop_x", (resize_width - width) / 2},
+             {"crop_y", (resize_height - height) / 2},
+-            {"mode", literal(mode)},
++            {"mode", literal("bilinear")},
+             {"resize_vision", resize_vision},
+             {"vision_width", vision_width},
+             {"vision_height", vision_height},
+diff --git a/src/api/generation_program.h b/src/api/generation_program.h
+index 714e981..c6df1ae 100644
+--- a/src/api/generation_program.h
++++ b/src/api/generation_program.h
+@@ -27,6 +27,7 @@ namespace sd::api {
+     void prepare_video_program(GenerationTemplate& request);
+     void prepare_hires_program(GenerationTemplate& request);
+     void prepare_prompt_images(GenerationTemplate& request);
++    std::pair<int, int> h3_vision_size(int width, int height, double scale);
+     void prepare_h3_references(GenerationTemplate& request, const std::string& first, const std::string& last);
+ }
+ 
+diff --git a/src/api/options.cpp b/src/api/options.cpp
+index a4210b2..a98d36f 100644
+--- a/src/api/options.cpp
++++ b/src/api/options.cpp
+@@ -400,6 +400,8 @@ static void add_generation_specs(std::vector<ParamSpec>& specs) {
+     specs.push_back(parameter<LoraValues>("loras", ParamType::Loras, Image | Video, [](const LoraValues& value, sd::OptConfig& config) { config.image.loras = value.items.data(); config.image.lora_count = static_cast<decltype(config.image.lora_count)>(value.items.size()); config.video.loras = value.items.data(); config.video.lora_count = static_cast<decltype(config.video.lora_count)>(value.items.size()); }));
+     specs.push_back(parameter<std::string>("negative_prompt", ParamType::String, Image | Video, [](const std::string& value, sd::OptConfig& config) { config.image.negative_prompt = value.c_str(); config.video.negative_prompt = value.c_str(); }));
+     specs.push_back(parameter<std::string>("prompt", ParamType::String, Image | Video, [](const std::string& value, sd::OptConfig& config) { config.image.prompt = value.c_str(); config.video.prompt = value.c_str(); }));
++    specs.push_back(integer_parameter("ref_content_width", Image, [](const int64_t& value, sd::OptConfig& config) { config.image.ref_content_width = int(value); }, 1, 16384));
++    specs.push_back(integer_parameter("ref_content_height", Image, [](const int64_t& value, sd::OptConfig& config) { config.image.ref_content_height = int(value); }, 1, 16384));
+     specs.push_back(parameter<ImageValues>("ref_images", ParamType::Tensors, Image | Video, [](const ImageValues& value, sd::OptConfig& config) { config.image.ref_images = const_cast<sd::Image*>(value.items.data()); config.image.ref_images_count = static_cast<int>(value.items.size()); config.video.ref_images = config.image.ref_images; config.video.ref_images_count = config.image.ref_images_count; }));
+     specs.push_back(integer_parameter("seed", Image | Video, [](const int64_t& value, sd::OptConfig& config) { config.image.seed = static_cast<int64_t>(value); config.video.seed = static_cast<int64_t>(value); }));
+     specs.push_back(float_parameter(
+diff --git a/src/api/templates/image_reference.dgl b/src/api/templates/image_reference.dgl
+index 6d189fc..4b1f5c4 100644
+--- a/src/api/templates/image_reference.dgl
++++ b/src/api/templates/image_reference.dgl
+@@ -1,12 +1,14 @@
+     {{name}}_original = image::to_f32({{name}}, channels = {{channels}})
+-{% if center_crop %}
++{% if fit_reference %}
++    {{name}}_pixels = image::fit_reference({{name}}_original, width = {{width}}, height = {{height}}, grid = {{grid}})
++{% elif center_crop %}
+     {{name}}_resized = tensor::interpolate({{name}}_original, size = [{{resize_width}}, {{resize_height}}], mode = "lanczos")
+     {{name}}_pixels = tensor::crop({{name}}_resized, axes = [0, 1], start = [{{crop_x}}, {{crop_y}}], size = [{{width}}, {{height}}])
+ {% else %}
+     {{name}}_pixels = tensor::interpolate({{name}}_original, size = [{{width}}, {{height}}], mode = {{mode}})
+ {% endif %}
+ {% if resize_vision %}
+-    {{name}}_vision = tensor::interpolate({{name}}_original, size = [{{vision_width}}, {{vision_height}}], mode = {{mode}})
++    {{name}}_vision = image::fit_reference({{name}}_original, width = {{vision_width}}, height = {{vision_height}}, grid = 32)
+ {% endif %}
+ {% if encode %}
+ {% if flags.raw_reference %}
+diff --git a/src/api/templates/video_reference.dgl b/src/api/templates/video_reference.dgl
+index 7e295b2..ce0a517 100644
+--- a/src/api/templates/video_reference.dgl
++++ b/src/api/templates/video_reference.dgl
+@@ -2,9 +2,9 @@
+     {{name}} = audio_vae_encode(audio_vae, {{name}}_samples, sample_rate = {{sample_rate}})
+ {% else %}
+ {% if resize_video %}
+-    {{source}}_pixels = image::to_f32(tensor::interpolate(tensor::index_select({{source}}, axis = 3, indices = {{indices}}), size = [{{width}}, {{height}}], axes = [1, 2]), channels = 3)
++    {{source}}_pixels = image::fit_reference(image::to_f32(tensor::index_select({{source}}, axis = 3, indices = {{indices}}), channels = 3), width = {{width}}, height = {{height}}, grid = 32)
+ {% elif resize_image %}
+-    {{source}}_pixels = image::to_f32(tensor::interpolate({{source}}, size = [{{width}}, {{height}}], axes = [1, 2]), channels = 3)
++    {{source}}_pixels = image::fit_reference(image::to_f32({{source}}, channels = 3), width = {{width}}, height = {{height}}, grid = 32)
+ {% endif %}
+     {{name}}_raw = vae_to_dit_latents(vae, vae_encode(vae, {{pixels}}, rng = encode_rng{{vae_run_options}}))
+     {{name}} = h3_reference_noise({{name}}_raw, seed)
+diff --git a/src/conditioning/llm_conditioner.cpp b/src/conditioning/llm_conditioner.cpp
+index b2200ba..ac454bd 100644
+--- a/src/conditioning/llm_conditioner.cpp
++++ b/src/conditioning/llm_conditioner.cpp
+@@ -768,19 +768,6 @@ struct LLMEmbedder : public Conditioner {
+         return new_hidden_states;
+     }
+ 
+-    static void fit_h3_vision_dims(int height, int width, int& h_bar, int& w_bar, int factor) {
+-        const double area = static_cast<double>(h_bar) * w_bar;
+-        if (area > 12845056) {
+-            const double beta = std::sqrt(static_cast<double>(height) * width / 12845056);
+-            h_bar             = std::max(factor, static_cast<int>(std::floor(height / beta / factor)) * factor);
+-            w_bar             = std::max(factor, static_cast<int>(std::floor(width / beta / factor)) * factor);
+-        } else if (area < 3136) {
+-            const double beta = std::sqrt(3136.0 / (static_cast<double>(height) * width));
+-            h_bar             = static_cast<int>(std::ceil(height * beta / factor)) * factor;
+-            w_bar             = static_cast<int>(std::ceil(width * beta / factor)) * factor;
+-        }
+-    }
+-
+     bool expand_vision_marker(const std::string& prompt,
+                               size_t& marker_start,
+                               std::vector<sd::Tensor<float>> outputs,
+@@ -904,14 +891,9 @@ struct LLMEmbedder : public Conditioner {
+                 const int factor     = patch_size * llm->config.vision.spatial_merge_size;
+ 
+                 auto resize_for_vision = [&](const sd::Tensor<float>& image) {
+-                    int height = static_cast<int>(image.shape()[1]);
+-                    int width  = static_cast<int>(image.shape()[0]);
+-                    int h_bar  = std::max(factor, static_cast<int>(std::round(static_cast<double>(height) / factor)) * factor);
+-                    int w_bar  = std::max(factor, static_cast<int>(std::round(static_cast<double>(width) / factor)) * factor);
+-                    fit_h3_vision_dims(height, width, h_bar, w_bar, factor);
+-                    auto resized = sd::ops::interpolate(
+-                        image,
+-                        std::vector<int64_t>{w_bar, h_bar, image.shape()[2], image.shape()[3]});
++                    // Prepared references already meet the vision area budget.
++                    // The encoder may need extra border pixels, never a second resize.
++                    auto resized = sd::resize_reference(image, image.shape()[0], image.shape()[1], factor);
+                     for (int64_t i = 0; i < resized.numel(); ++i) {
+                         resized[i] = std::clamp(resized[i], 0.f, 1.f) * 2.f - 1.f;
+                     }
+diff --git a/src/config.h b/src/config.h
+index f520baa..fac564e 100644
+--- a/src/config.h
++++ b/src/config.h
+@@ -152,6 +152,7 @@ namespace sd {
+         const char* negative_prompt{};
+         int clip_skip{};
+         sd::Image init_image{};
++        int ref_content_width{}, ref_content_height{};
+         sd::Image* ref_images{};
+         int ref_images_count{};
+         sd::Image mask_image{};
+diff --git a/src/core/image_geometry.cpp b/src/core/image_geometry.cpp
+index 5ec86f1..048f205 100644
+--- a/src/core/image_geometry.cpp
++++ b/src/core/image_geometry.cpp
+@@ -41,6 +41,40 @@ namespace sd {
+         return ops::interpolate(image, std::move(shape), ops::InterpolateMode::Lanczos, false, true);
+     }
+ 
++    Tensor<float> resize_reference(const Tensor<float>& image, int64_t width, int64_t height, int64_t grid) {
++        // The caller rounds both content dimensions from ONE scale. Only the
++        // canvas is grid-aligned. Match ImageWorker's floor-biased center crop.
++        auto shape = image.shape();
++        shape[0] = width;
++        shape[1] = height;
++        const int64_t cw = (width + grid - 1) / grid * grid;
++        const int64_t ch = (height + grid - 1) / grid * grid;
++        LOG_DEBUG("reference %lldx%lld -> %lldx%lld padded to %lldx%lld",
++                  (long long)image.shape()[0], (long long)image.shape()[1], (long long)width,
++                  (long long)height, (long long)cw, (long long)ch);
++        Tensor<float> scaled;
++        if (shape != image.shape())
++            scaled = ops::interpolate(image, shape, ops::InterpolateMode::Lanczos, false, true);
++        const auto& src = scaled.empty() ? image : scaled;
++        if (width == cw && height == ch)
++            return scaled.empty() ? image : std::move(scaled);
++        shape[0] = cw;
++        shape[1] = ch;
++        Tensor<float> out(shape);
++        const auto left = (cw - width) / 2, top = (ch - height) / 2;
++        for (int64_t plane = 0; plane < src.numel() / (width * height); ++plane) {
++            for (int64_t y = 0; y < ch; ++y) {
++                const auto sy = std::clamp<int64_t>(y - top, 0, height - 1);
++                const float* row = src.data() + (plane * height + sy) * width;
++                float* dst = out.data() + (plane * ch + y) * cw;
++                std::fill_n(dst, left, row[0]);
++                std::copy_n(row, width, dst + left);
++                std::fill(dst + left + width, dst + cw, row[width - 1]);
++            }
++        }
++        return out;
++    }
++
+     Tensor<float> pad_video_tensor(const Tensor<float>& video, int64_t frames) {
+         if (video.empty() || video.dim() != 5 || frames < video.shape()[2])
+             throw std::invalid_argument("video padding requires a nonempty video and cannot remove frames");
+diff --git a/src/core/image_geometry.h b/src/core/image_geometry.h
+index 229939e..b206fae 100644
+--- a/src/core/image_geometry.h
++++ b/src/core/image_geometry.h
+@@ -10,6 +10,7 @@ namespace sd {
+     int64_t align_video_frame_count(int64_t frames, int64_t multiple, int64_t minimum = 1);
+     // An empty result means no adjustment is needed; borrow the original tensor.
+     Tensor<float> fit_image_tensor(const Tensor<float>& image, int64_t multiple, const char* operation);
++    Tensor<float> resize_reference(const Tensor<float>& image, int64_t width, int64_t height, int64_t grid);
+     Tensor<float> pad_video_tensor(const Tensor<float>& video, int64_t frames);
+ }
+ 
+diff --git a/src/dgl/bindings/image.cpp b/src/dgl/bindings/image.cpp
+index 0715a73..6da299e 100644
+--- a/src/dgl/bindings/image.cpp
++++ b/src/dgl/bindings/image.cpp
+@@ -1,5 +1,6 @@
+ #include "dgl/bindings/image.h"
+ 
++#include "core/image_geometry.h"
+ #include "core/image_tensor.h"
+ #include "dgl/bindings/arguments.h"
+ #include "dgl/bindings/conversion.h"
+@@ -13,6 +14,12 @@ namespace sd::dgl {
+         return image_to_u8(pixels(args.at("pixels"), decoded));
+     }
+ 
++    Value execute_fit_reference(Values& args, RunState&) {
++        sd::Tensor<float> decoded;
++        const auto& input = pixels(args.at("image"), decoded);
++        return tensor_value(sd::resize_reference(input, get_int(args, "width"), get_int(args, "height"), get_int(args, "grid")));
++    }
++
+     Value execute_image_to_f32(Values& args, RunState&) {
+         const auto& image = args.at("image");
+         sd::Tensor<float> decoded;
+diff --git a/src/dgl/bindings/image.h b/src/dgl/bindings/image.h
+index ec763f8..c56c8da 100644
+--- a/src/dgl/bindings/image.h
++++ b/src/dgl/bindings/image.h
+@@ -6,6 +6,7 @@
+ namespace sd::dgl {
+     struct RunState;
+ 
++    Value execute_fit_reference(Values& args, RunState&);
+     Value execute_image_to_f32(Values& args, RunState&);
+     Value execute_image_to_u8(Values& args, RunState&);
+     Value execute_load_image(Values& args, RunState&);
+diff --git a/src/dgl/bindings/registration.cpp b/src/dgl/bindings/registration.cpp
+index 9cde147..394a86d 100644
+--- a/src/dgl/bindings/registration.cpp
++++ b/src/dgl/bindings/registration.cpp
+@@ -267,6 +267,9 @@ namespace sd::dgl {
+     }
+ 
+     static void register_image_operations(Registry& registry) {
++        registry["image::fit_reference"] = make_operation(
++            {required("image", Kind::Tensor), integer("width", 1, 16384), integer("height", 1, 16384), integer("grid", 1, 128)},
++            {Kind::Tensor}, execute_fit_reference);
+         registry["image::to_f32"] = make_operation(
+             {required("image", Kind::Tensor), integer("channels", 0, 4, 0)}, {Kind::Tensor}, execute_image_to_f32);
+         registry["image::to_u8"] = make_operation(
