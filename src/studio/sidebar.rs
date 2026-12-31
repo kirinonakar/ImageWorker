@@ -523,9 +523,11 @@ impl Studio {
                     })),
             )
             .child(self.size_controls(cx))
-            .when(self.input.is_some() || (self.is_video() && self.source && self.source_video.is_some() && self.video_info.is_some()), |d| {
+            .when(self.input.is_some() || (video && self.source && self.source_video.is_some()
+                && (self.video_info.is_some() || self.showing_references())), |d| {
                 d.child(
                     button("match", self.match_input_label(), false)
+                        .when(self.source_video.is_some() && self.video_info.is_none(), |b| b.opacity(0.5))
                         .role(Role::Button)
                         .accessibility_id("match")
                         .aria_label(self.match_input_label())

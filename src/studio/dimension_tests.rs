@@ -469,3 +469,87 @@ fn append_mixed_panels_and_deselect_by_click() -> Result<()> {
     }
     Ok(())
 }
+
+#[core::prelude::v1::test]
+fn dragging_video_preserves_sidebar_and_preview() -> Result<()> {
+    let mut app = HeadlessAppContext::new(gpui_platform::current_platform(true).text_system());
+    let handle = app.open_window(size(px(1240.), px(850.)), |_, cx| cx.new(Studio::new))?;
+    let one = PathBuf::from("a.mp4");
+    let two = PathBuf::from("b.mp4");
+    let info = media::VideoInfo { width: 640, height: 480, fps: 24., duration: 3. };
+    handle.update(&mut app, |s, _, cx| {
+        s.scan_seq += 1;
+        s.events.close();
+        let mut model = video_model(Family::MiniMaxH3, false);
+        model.id = "pika_h3_flex_ref2va".into();
+        s.cat.models = vec![model];
+        s.current = 0;
+        s.source = true;
+        s.source_video = Some(one.clone());
+        s.refs = vec![two.clone()];
+        s.merge_inputs = vec![one.clone(), two.clone()];
+        s.result = Some("result.mp4".into());
+        s.video_info = Some(info);
+        for path in [&one, &two] {
+            s.history.push((path.clone(), HistoryKind::Video));
+            s.gallery.entry(path.clone()).or_default().info = Some(media::VideoInfo {
+                width: if path == &two { 800 } else { 640 }, ..info
+            });
+        }
+        cx.notify();
+    })?;
+    app.run_until_parked();
+    let sidebar_bounds = |app: &mut HeadlessAppContext| {
+        app.update_window(handle.into(), |_, w, cx| {
+            w.draw(cx).clear(cx);
+            let scale = w.scale_factor();
+            let mut bounds = w.painted_quads().into_iter()
+                .filter(|q| q.bounds.right().0 <= sidebar::SIDEBAR_WIDTH * scale
+                    && q.bounds.size.width.0 >= 60. * scale)
+                .map(|q| (q.bounds.left(), q.bounds.top(), q.bounds.right(), q.bounds.bottom()))
+                .collect::<Vec<_>>();
+            bounds.sort();
+            bounds.dedup();
+            bounds
+        })
+    };
+    handle.update(&mut app, |s, _, _| assert!(s.mixed_references() && s.showing_references()))?;
+    let before = sidebar_bounds(&mut app)?;
+    assert!(before.len() > 5);
+    let mut thumbs = app.update_window(handle.into(), |_, w, cx| {
+        w.draw(cx).clear(cx);
+        let scale = w.scale_factor();
+        w.painted_quads().into_iter().filter(|q| q.bounds.size.width.0 == 46. * scale
+            && q.bounds.size.height.0 == 46. * scale)
+            .map(|q| point(px(q.bounds.center().x.0 / scale), px(q.bounds.center().y.0 / scale)))
+            .collect::<Vec<_>>()
+    })?;
+    thumbs.sort_by_key(|p| p.x);
+    thumbs.dedup();
+    assert_eq!(thumbs.len(), 2);
+    let (start, end) = (thumbs[1], thumbs[0]);
+    for event in [
+        PlatformInput::MouseMove(MouseMoveEvent { position: start, ..Default::default() }),
+        PlatformInput::MouseDown(MouseDownEvent { position: start, button: MouseButton::Left, click_count: 1, ..Default::default() }),
+        PlatformInput::MouseMove(MouseMoveEvent { position: start - point(px(10.), px(0.)), pressed_button: Some(MouseButton::Left), ..Default::default() }),
+        PlatformInput::MouseMove(MouseMoveEvent { position: end, pressed_button: Some(MouseButton::Left), ..Default::default() }),
+        PlatformInput::MouseUp(MouseUpEvent { position: end, button: MouseButton::Left, click_count: 1, ..Default::default() }),
+    ] {
+        app.update_window(handle.into(), |_, w, cx| {
+            w.draw(cx).clear(cx);
+            w.dispatch_event(event, cx);
+        })?;
+        assert_eq!(sidebar_bounds(&mut app)?, before);
+    }
+    app.run_until_parked();
+    assert_eq!(sidebar_bounds(&mut app)?, before);
+    handle.update(&mut app, |s, _, _| {
+        assert_eq!(s.history[0].0, two, "drag {start:?} to {end:?}");
+        assert_eq!(s.source_video.as_ref(), Some(&two));
+        assert_eq!(s.refs, [one.clone()]);
+        assert_eq!(s.merge_inputs, [two, one]);
+        assert_eq!(s.result, Some("result.mp4".into()));
+        assert_eq!(s.video_info.unwrap().width, 800);
+    })?;
+    Ok(())
+}

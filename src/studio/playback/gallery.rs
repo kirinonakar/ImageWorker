@@ -2,12 +2,24 @@ use super::*;
 
 #[derive(Default)]
 pub(in crate::studio) struct GalleryItem {
-    pub(super) info: Option<media::VideoInfo>,
+    pub(in crate::studio) info: Option<media::VideoInfo>,
     pub(super) position: f32,
+    frames: Option<u64>,
     frame: Option<Arc<RenderImage>>,
 }
 
 impl Studio {
+    // Reordering a loaded gallery must not reopen the file or reset playback.
+    pub(in crate::studio) fn promote_gallery_video(&mut self, path: PathBuf) {
+        self.source_video = Some(path.clone());
+        if self.source {
+            let item = self.gallery.get(&path);
+            self.video_info = item.and_then(|g| g.info);
+            self.video_frames = item.and_then(|g| g.frames);
+            self.poster = self.thumbs.get(&path).cloned();
+        }
+    }
+
     pub(in crate::studio) fn stop_unselected_player(&mut self) {
         if self.source
             && self
@@ -68,9 +80,9 @@ impl Studio {
                         height: 0,
                         fps: 1000.,
                         duration,
-                    })
+                    }).map(|info| (info, None))
                 } else {
-                    media::video_metadata(&file).map(|(info, _)| info)
+                    media::video_metadata(&file)
                 }
             });
             let target = path.clone();
@@ -79,7 +91,14 @@ impl Studio {
                 let _ = this.update(cx, |s, cx| {
                     if let Some(item) = s.gallery.get_mut(&target) {
                         match result {
-                            Ok(info) => item.info = Some(info),
+                            Ok((info, frames)) => {
+                                item.info = Some(info);
+                                item.frames = frames;
+                                if s.source && s.source_video.as_ref() == Some(&target) && s.video_info.is_none() {
+                                    s.video_info = Some(info);
+                                    s.video_frames = frames;
+                                }
+                            }
                             Err(e) => s.fail(e.context(target.display().to_string())),
                         }
                         cx.notify();

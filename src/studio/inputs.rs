@@ -297,7 +297,11 @@ impl Studio {
             if paths.len() == self.refs.len() + 1 {
                 let first = paths.remove(0);
                 if self.source_video.as_ref().or(self.input.as_ref()) != Some(&first) {
-                    self.select_primary(first, cx);
+                    if self.source_video.is_some() && film::is_video(&first) {
+                        self.promote_gallery_video(first);
+                    } else {
+                        self.select_primary(first, cx);
+                    }
                 }
                 self.refs = paths;
                 if self.source { self.show_reference_status(); }
