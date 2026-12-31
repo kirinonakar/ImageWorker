@@ -436,9 +436,8 @@ fn append_mixed_panels_and_deselect_by_click() -> Result<()> {
     handle.update(&mut app, |s, _, cx| {
         s.cfg_ready = false;
         s.cat.models.clear();
-        for path in [&picture, &clip, &audio, &second, &picture] {
-            s.open_files(std::slice::from_ref(path), cx);
-        }
+        s.open_files(&[picture.clone(), clip.clone()], cx);
+        s.open_files(&[clip.clone(), audio.clone(), second.clone(), picture.clone(), audio.clone()], cx);
         assert_eq!(s.selected_media(), [picture.clone(), clip.clone(), audio.clone(), second.clone()]);
         assert_eq!(s.merge_inputs, [clip.clone(), second.clone()]);
     })?;

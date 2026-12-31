@@ -1144,9 +1144,15 @@ fn video_source_and_result_tabs() -> Result<()> {
         assert_eq!(s.history[1].0, output);
         assert_eq!(s.active_video(), Some(&clip));
         s.open_media(&[still.clone(), clip.clone()], cx)?;
+        assert_eq!(s.selected_media(), [clip.clone(), output.clone(), still.clone()]);
+        assert_eq!(s.merge_inputs, [clip.clone(), output.clone()]);
+        // Start fresh to test both possible primary media types.
+        s.input(None, cx);
+        s.open_media(&[still.clone(), clip.clone()], cx)?;
         assert!(s.source && s.result.is_none() && s.active_video().is_none());
         assert_eq!(s.input.as_ref(), Some(&still));
         assert!(s.history[1].1 == HistoryKind::Video);
+        s.input(None, cx);
         s.open_media(&[clip.clone(), still.clone()], cx)?;
         assert!(s.source && s.result.is_none() && s.input.is_none());
         assert_eq!(s.active_video(), Some(&clip));
@@ -1205,6 +1211,7 @@ fn video_source_and_result_tabs() -> Result<()> {
             missing: vec![], preset_lora: None,
         });
         s.current = 0;
+        s.input(None, cx);
         s.open_media(&[still.clone(), second.clone()], cx)?;
         s.sort_inputs(&second, &still, cx);
         assert_eq!(s.input.as_ref(), Some(&second));
@@ -1227,8 +1234,12 @@ fn video_source_and_result_tabs() -> Result<()> {
         std::fs::copy(&wav, &other)?;
         s.open_files(&[clip.clone(), wav.clone(), output.clone(), still.clone(), other.clone()], cx);
         assert!(s.showing_references());
-        assert_eq!(s.refs, [wav.clone(), output.clone(), still.clone(), other.clone()]);
-        assert!(s.open_media(&vec![clip.clone(); 13], cx).is_err());
+        assert_eq!(s.refs, [output.clone(), wav.clone(), still.clone(), other.clone()]);
+        let selected = s.selected_media();
+        let extra: Vec<_> = (0..8).map(|i| dir.path().join(format!("extra-{i}.png"))).collect();
+        assert!(s.open_media(&extra, cx).is_err());
+        assert_eq!(s.selected_media(), selected);
+        assert_eq!(s.merge_inputs, [clip.clone(), output.clone()]);
         s.sort_inputs(&wav, &clip, cx);
         assert_eq!(s.input.as_ref(), Some(&wav));
         assert_eq!(s.refs[0], clip);
@@ -1241,6 +1252,9 @@ fn video_source_and_result_tabs() -> Result<()> {
         assert_eq!(s.merge_inputs, [clip.clone(), output.clone()]);
         s.toggle_reference(other.clone(), cx);
         assert_eq!(s.refs, [still.clone(), output.clone()]);
+        s.open_files(&[wav.clone(), other.clone()], cx);
+        assert_eq!(s.selected_media(), [clip.clone(), still.clone(), output.clone(), wav.clone(), other.clone()]);
+        s.input(None, cx);
         s.open_files(&[wav.clone(), other.clone()], cx);
         assert!(s.showing_references());
         assert_eq!(s.input.as_ref(), Some(&wav));

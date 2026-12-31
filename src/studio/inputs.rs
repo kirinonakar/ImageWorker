@@ -209,12 +209,12 @@ impl Studio {
 
     pub(super) fn open_media(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) -> Result<()> {
         if paths.is_empty() { return Ok(()); }
-        let mut selection = if paths.len() == 1 { self.selected_media() } else { Vec::new() };
+        let mut selection = self.selected_media();
         for path in paths {
             if !film::is_audio(path) && !film::is_video(path) {
                 Self::validate_image(path)?;
             }
-            if paths.len() > 1 || !selection.contains(path) {
+            if !selection.contains(path) {
                 selection.push(path.clone());
             }
         }
