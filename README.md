@@ -212,7 +212,7 @@ Supports image and video generation, editing, upscaling, frame interpolation, an
 
 `models` lists each model's ID, family, missing files, output type and input modes. The `edit` flag matches the studio's edit badge for reference-image and inpaint models. Check `inputs` for supported input modes. Call `model_details` with `{"model":"<id>"}` for one model's defaults, current settings and capabilities. `max_references` counts additional files after `input` (null means no fixed limit). `dimension_multiple` is the required alignment and `preferred_dimension_multiple` is the suggested grid.
 
-MCP follows the model folder saved by the GUI on the next model-related call when both use the same ImageWorker home. Passing `--root` pins the server to that folder. Queued jobs retain their original paths.
+When MCP and the GUI share an ImageWorker home, new requests use the latest saved presets, model folder, output folder and CUDA path. Model queries and generation rescan the catalog for new files. Passing `--root` or `--output-dir` pins the corresponding folder. Queued jobs keep their submitted settings and paths. If a generation worker fails to respond within 30 seconds of cancellation, ImageWorker terminates it.
 
 Video generation returns a background job ID by default. Images and filters on local paths run synchronously by default. An explicit `background` overrides these defaults. To queue a pipeline without waiting between stages, use the actual IDs returned in the same MCP session in place of the examples below.
 
@@ -231,7 +231,7 @@ Filters with a job ID run in the background by default. If a prior stage fails o
 
 `job_status` returns immediately by default. Set `wait_seconds` to an integer from 0 to 60 below your client's timeout. The call returns on completion, failure, cancellation or expiry. Repeat while the status is `queued` or `running`, then read `result.path` on success. Cancelling a status request leaves the job running. Use `job_cancel` to stop the job.
 
-To use another model folder, set `"args": ["--root", "D:/ComfyUI/models", "mcp"]`. Reconnect the MCP server after changing models or presets.
+To use another model folder, set `"args": ["--root", "D:/ComfyUI/models", "mcp"]`. For agents that use the CLI, the distribution includes `skills/ImageWorker/SKILL.md`.
 
 ## Memory and Speed
 

@@ -207,11 +207,10 @@ fn main() -> Result<()> {
         Err(err) if doctor => (Config::default(), Some(err)),
         Err(err) => return Err(err),
     };
-    let follow_gui = cli.root.is_none();
-    if let Some(root) = cli.root {
+    if let Some(root) = cli.root.clone() {
         cfg.root = root
     }
-    if let Some(dir) = cli.output_dir {
+    if let Some(dir) = cli.output_dir.clone() {
         cfg.output = dir
     }
     if doctor {
@@ -449,23 +448,25 @@ fn main() -> Result<()> {
                     };
                     let cancel = shared.register(id);
                     // Jobs already submitted own their paths. Only refresh future requests.
-                    if follow_gui && req["method"] == "tools/call"
-                        && !matches!(req["params"]["name"].as_str(), Some("job_status" | "job_cancel" | "release_memory"))
-                        && let Ok(saved) = Config::read()
-                        && (saved.root != cfg.root || saved.model_files != cfg.model_files
-                            || saved.added_models != cfg.added_models || saved.hidden_models != cfg.hidden_models
-                            || saved.package_files != cfg.package_files || saved.background_model != cfg.background_model
-                            || cat.is_err())
+                    let tool = req["params"]["name"].as_str().unwrap_or_default();
+                    if req["method"] == "tools/call"
+                        && !matches!(tool, "job_status" | "job_cancel" | "release_memory")
                     {
-                        cfg.root = saved.root;
-                        cfg.model_files = saved.model_files;
-                        cfg.added_models = saved.added_models;
-                        cfg.hidden_models = saved.hidden_models;
-                        cfg.package_files = saved.package_files;
-                        cfg.background_model = saved.background_model;
-                        cfg.presets = saved.presets;
-                        cfg.last = saved.last;
-                        cat = cfg.catalog().map_err(|e| format!("{e:#}\n{CATALOG_FIX}"));
+                        if let Ok(mut saved) = Config::read() {
+                            if let Some(root) = &cli.root {
+                                saved.root.clone_from(root);
+                            }
+                            if let Some(dir) = &cli.output_dir {
+                                saved.output.clone_from(dir);
+                            }
+                            cfg = saved;
+                        }
+                        // Files can appear or disappear without a settings change.
+                        if matches!(tool, "models" | "model_details" | "loras" | "upscalers"
+                            | "video_upscalers" | "generate" | "upscale")
+                        {
+                            cat = cfg.catalog().map_err(|e| format!("{e:#}\n{CATALOG_FIX}"));
+                        }
                     }
                     if let Some(reply) = rpc(&req, &cat, &cfg, &shared, &gpu_tx, &cancel) {
                         shared.unregister(id);
@@ -585,6 +586,7 @@ struct JobEntry {
 /// One queued GPU task. `request` is the JSON-RPC id of a synchronous call;
 /// the GPU thread sends that reply when the task finishes.
 struct GpuJob {
+    cuda: PathBuf,
     id: String,
     request: Option<Value>,
     token: Option<Value>,
@@ -654,6 +656,7 @@ impl Shared {
     fn submit(
         &self,
         gpu: &mpsc::SyncSender<()>,
+        cuda: &Path,
         mut task: Task,
         request: &Value,
         background: bool,
@@ -726,6 +729,7 @@ impl Shared {
                 },
             );
             jobs.queue.push_back(GpuJob {
+                cuda: cuda.to_owned(),
                 id: id.clone(),
                 request: reply,
                 token,
@@ -946,6 +950,7 @@ impl Shared {
             self.complete(&job, Err(anyhow::anyhow!("Cancelled")));
             return;
         }
+        session.set_cuda(job.cuda.clone());
         let result = match &job.task {
             Task::Generate(task, source) => {
                 run_generation(
@@ -1261,7 +1266,7 @@ fn rpc(
                         let job = background::Job::new(
                             cfg, args.input, args.model.as_deref(), args.output, args.output_dir,
                         )?;
-                        shared.submit(gpu, Task::RemoveBackground(job), id, args.background, token, cancel)
+                        shared.submit(gpu, &cfg.cuda, Task::RemoveBackground(job), id, args.background, token, cancel)
                     }
                     "upscale" => {
                         let background = args["background"].as_bool().unwrap_or(false);
@@ -1294,7 +1299,7 @@ fn rpc(
                             args.format,
                             args.vram,
                         )?;
-                        shared.submit(gpu, Task::Upscale(job), id, background, token, cancel)
+                        shared.submit(gpu, &cfg.cuda, Task::Upscale(job), id, background, token, cancel)
                     }
                     name @ ("video_merge" | "video_cut") => {
                         let edit = if name == "video_merge" {
@@ -1303,7 +1308,7 @@ fn rpc(
                             video::Edit::Cut(serde_json::from_value(args.clone())?)
                         };
                         let (job, background) = edit.job(cfg, Some(shared))?;
-                        shared.submit(gpu, Task::Video(job), id, background, token, cancel)
+                        shared.submit(gpu, &cfg.cuda, Task::Video(job), id, background, token, cancel)
                     }
                     name @ ("video_upscale" | "video_interpolate") => {
                         let args: VideoArgs = serde_json::from_value(args.clone())?;
@@ -1319,6 +1324,7 @@ fn rpc(
                         };
                         shared.submit(
                             gpu,
+                            &cfg.cuda,
                             Task::Video(job),
                             id,
                             args.background.unwrap_or(parent.is_some()),
@@ -1326,7 +1332,7 @@ fn rpc(
                             cancel,
                         )
                     }
-                    "release_memory" => shared.submit(gpu, Task::Release, id, false, token, cancel),
+                    "release_memory" => shared.submit(gpu, &cfg.cuda, Task::Release, id, false, token, cancel),
                     "generate" => {
                         let mut input = args.clone();
                         if let Some(map) = input.as_object_mut() {
@@ -1337,7 +1343,7 @@ fn rpc(
                         let background = args["background"]
                             .as_bool()
                             .unwrap_or_else(|| job.model.video());
-                        shared.submit(gpu, Task::Generate(job, source), id, background, token, cancel)
+                        shared.submit(gpu, &cfg.cuda, Task::Generate(job, source), id, background, token, cancel)
                     }
                     _ => bail!("unknown tool"),
                 }
@@ -1518,6 +1524,7 @@ mod queue_tests {
     fn mcp_models_and_video_pipeline() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let cfg = Config {
+            cuda: temp.path().join("cuda"),
             root: temp.path().into(),
             output: temp.path().into(),
             ..Default::default()
@@ -1584,6 +1591,7 @@ mod queue_tests {
         assert!(call("job_status", json!({"job_id":"job1","wait_seconds":-1})).is_err());
         let next = || shared.jobs.lock().unwrap().start_next().unwrap();
         let producer = next();
+        assert_eq!(producer.cuda, cfg.cuda);
         let Task::Generate(job, _) = &producer.task else { unreachable!() };
         assert_eq!(job.prompt, "# 파도\nwaves");
         let path = temp.path().join("render.mp4");
@@ -1658,7 +1666,7 @@ mod queue_tests {
     fn cancelling_a_long_poll_leaves_the_job_queued() -> Result<()> {
         let shared = Arc::new(Shared::new());
         let (tx, _rx) = mpsc::sync_channel(1);
-        shared.submit(&tx, Task::Release, &json!(1), true, None, &Arc::default())?;
+        shared.submit(&tx, Path::new(""), Task::Release, &json!(1), true, None, &Arc::default())?;
         let request = json!(2);
         let flag = shared.register(&request);
         assert!(
@@ -1688,7 +1696,7 @@ mod queue_tests {
         let shared = Shared::new();
         let (tx, _rx) = mpsc::sync_channel(1);
         let submit = || -> Result<String> {
-            let reply = shared.submit(&tx, Task::Release, &json!(1), true, None,
+            let reply = shared.submit(&tx, Path::new(""), Task::Release, &json!(1), true, None,
                 &Arc::new(AtomicBool::new(false)))?.unwrap();
             Ok(reply["job_id"].as_str().unwrap().to_owned())
         };
@@ -1711,7 +1719,7 @@ mod queue_tests {
         assert_eq!(shared.status(&ids[1])?["queue_length"], MAX_QUEUED - 1);
         let request = json!(42);
         let flag = shared.register(&request);
-        shared.submit(&tx, Task::Release, &request, false, None, &flag)?;
+        shared.submit(&tx, Path::new(""), Task::Release, &request, false, None, &flag)?;
         shared.cancel(&request);
         assert!(shared.cancels.lock().unwrap().active.is_empty());
         submit()?;

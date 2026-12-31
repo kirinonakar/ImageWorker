@@ -135,12 +135,33 @@ impl Drop for Finish<'_> {
     }
 }
 /// Forwards a cancel request to the worker while `finished` is unset.
-fn forward_cancel(stdin: Arc<Mutex<ChildStdin>>, cancel: &AtomicBool, finished: &AtomicBool) {
+fn forward_cancel(
+    stdin: Arc<Mutex<ChildStdin>>,
+    cancel: &AtomicBool,
+    finished: &AtomicBool,
+    child: &mut Child,
+    upscaling: &AtomicBool,
+) {
     while !finished.load(Ordering::Relaxed) {
         if cancel.load(Ordering::Relaxed) {
             let mut out = stdin.lock().unwrap_or_else(|e| e.into_inner());
             let _ = out.write_all(b"{\"cancel\":true}\n");
             let _ = out.flush();
+            drop(out);
+            // Native model loading may never reach a cooperative cancellation point.
+            let start = Instant::now();
+            while !finished.load(Ordering::Relaxed) {
+                let grace = if upscaling.load(Ordering::Relaxed) {
+                    Duration::from_millis(300)
+                } else {
+                    Duration::from_secs(30)
+                };
+                if start.elapsed() >= grace {
+                    let _ = child.kill();
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
             break;
         }
         thread::sleep(Duration::from_millis(10));
@@ -276,19 +297,7 @@ impl Session {
             let finished = &finished;
             let child = &mut p.child;
             let stage = &upscaling;
-            scope.spawn(move || {
-                forward_cancel(stdin, cancel, finished);
-                // ESRGAN has no cooperative stop. Allow DGL to return cleanly
-                // before terminating a worker blocked inside native upscale.
-                let deadline = Instant::now() + Duration::from_millis(300);
-                while !finished.load(Ordering::Relaxed) {
-                    if stage.load(Ordering::Relaxed) && Instant::now() >= deadline {
-                        let _ = child.kill();
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(10));
-                }
-            });
+            scope.spawn(move || forward_cancel(stdin, cancel, finished, child, stage));
             let _done = Finish(finished);
             let mut line = String::new();
             loop {
@@ -357,19 +366,19 @@ impl Session {
         let outcome = thread::scope(|scope| -> Result<String> {
             let stdin = p.stdin.clone();
             let finished = &finished;
-            scope.spawn(move || forward_cancel(stdin, cancel, finished));
+            let child = &mut p.child;
+            scope.spawn(move || forward_cancel(stdin, cancel, finished, child, &AtomicBool::new(false)));
             let _done = Finish(finished);
             let mut line = String::new();
             loop {
                 line.clear();
                 if p.stdout.read_line(&mut line)? == 0 {
-                    let status = p.child.wait()?;
+                    ensure!(!cancel.load(Ordering::Relaxed), "{}", crate::tr!("취소됨", "Cancelled"));
                     bail!(
                         "{}",
                         crate::tr!(
-                            "CUDA 작업 프로세스 종료 {}. DLL과 CUDA 설치를 확인하세요",
-                            "CUDA worker process exited {}. Check the DLL and CUDA installation",
-                            status
+                            "CUDA 작업 프로세스 종료. DLL과 CUDA 설치를 확인하세요",
+                            "CUDA worker process exited. Check the DLL and CUDA installation"
                         )
                     )
                 }
@@ -397,13 +406,23 @@ impl Session {
 
 #[test]
 fn cancel_upscale_without_progress() -> Result<()> {
+    cancel_silent_worker(true, "session::cancel_upscale_without_progress")
+}
+
+#[test]
+fn cancel_generation_without_progress() -> Result<()> {
+    cancel_silent_worker(false, "session::cancel_generation_without_progress")
+}
+
+#[cfg(test)]
+fn cancel_silent_worker(upscale: bool, test: &str) -> Result<()> {
     const CHILD: &str = "IW_SILENT_UPSCALE_TEST";
     if std::env::var_os(CHILD).is_some() {
-        thread::sleep(Duration::from_secs(5));
+        thread::sleep(Duration::from_secs(45));
         return Ok(());
     }
     let mut child = Command::new(std::env::current_exe()?)
-        .arg("session::cancel_upscale_without_progress")
+        .arg(test)
         .env(CHILD, "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -424,10 +443,13 @@ fn cancel_upscale_without_progress() -> Result<()> {
             thread::sleep(Duration::from_millis(100));
             cancel.store(true, Ordering::Relaxed);
         });
-        session.image_request(&json!({}), true, &cancel, |_| true).unwrap_err()
+        session.image_request(&json!({}), upscale, &cancel, |_| true).unwrap_err()
     });
     assert_eq!(error.to_string(), crate::tr!("취소됨", "Cancelled"));
-    assert!(start.elapsed() < Duration::from_secs(3));
+    if !upscale {
+        assert!(start.elapsed() >= Duration::from_secs(30));
+    }
+    assert!(start.elapsed() < Duration::from_secs(if upscale { 3 } else { 35 }));
     assert!(!session.active());
     Ok(())
 }

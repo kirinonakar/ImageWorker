@@ -1,4 +1,5 @@
 use super::*;
+use anyhow::bail;
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
@@ -166,61 +167,74 @@ fn download(
     size: u64,
     hash: &str,
     stop: &AtomicBool,
-    progress: impl FnMut(u64),
+    mut progress: impl FnMut(bool, u64),
 ) -> Result<()> {
-    let dir = path.parent().unwrap();
-    fs::create_dir_all(dir)?;
-    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-    let mut child = Process::new("curl.exe")
-        .creation_flags(0x08000000)
-        .args([
-            "-q",
-            "-fsSL",
-            "--proto",
-            "=https",
-            "--connect-timeout",
-            "20",
-            "--speed-limit",
-            "1",
-            "--speed-time",
-            "30",
-            url,
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("curl.exe")?;
-    let result = transfer(
-        child.stdout.take().unwrap(),
-        &mut temp,
-        size,
-        hash,
-        stop,
-        progress,
-    );
-    if !matches!(result, Ok(true)) {
-        let _ = child.kill();
+    fs::create_dir_all(path.parent().unwrap())?;
+    let mut name = path.as_os_str().to_owned();
+    name.push(".part");
+    let part = PathBuf::from(name);
+    let mut offset = match fs::metadata(&part) {
+        Ok(meta) => meta.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(e.into()),
+    };
+    if offset > size {
+        fs::remove_file(&part)?;
+        offset = 0;
     }
-    let out = child.wait_with_output()?;
-    let valid = result?;
-    ensure!(
-        out.status.success(),
-        "curl {} {}",
-        out.status,
-        String::from_utf8_lossy(&out.stderr)
-    );
-    ensure!(
-        valid,
-        "{}",
-        t("크기 또는 SHA-256 불일치", "Size or SHA-256 mismatch")
-    );
-    temp.as_file().sync_all()?;
-    ensure!(
-        !stop.load(Ordering::Relaxed),
-        "{}",
-        t("취소됨", "Cancelled")
-    );
-    temp.persist(path)?;
+    while offset < size {
+        ensure!(!stop.load(Ordering::Relaxed), "{}", t("취소됨", "Cancelled"));
+        progress(false, offset);
+        let mut child = Process::new("curl.exe")
+            .creation_flags(0x08000000)
+            .args([
+                "-q", "-fsSL", "--proto", "=https", "--connect-timeout", "20",
+                "--speed-limit", "1", "--speed-time", "30", "--max-filesize",
+            ])
+            .arg(size.to_string())
+            .args(["-C", "-", "-o"])
+            .arg(&part)
+            .arg(url)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("curl.exe")?;
+        while child.try_wait()?.is_none() {
+            if stop.load(Ordering::Relaxed) {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("{}", t("취소됨", "Cancelled"));
+            }
+            if let Ok(meta) = part.metadata() {
+                progress(false, meta.len().min(size));
+            }
+            thread::sleep(Duration::from_millis(150));
+        }
+        let out = child.wait_with_output()?;
+        // A server without range support needs one fresh request.
+        if offset > 0 && out.status.code() == Some(33) {
+            fs::remove_file(&part)?;
+            offset = 0;
+            continue;
+        }
+        ensure!(out.status.success(), "curl {} {}", out.status, String::from_utf8_lossy(&out.stderr));
+        break;
+    }
+
+    progress(true, 0);
+    let file = File::options().read(true).write(true).open(&part)?;
+    if !transfer(&file, std::io::sink(), size, hash, stop, |n| progress(true, n))? {
+        let incomplete = file.metadata()?.len() < size;
+        drop(file);
+        if !incomplete {
+            fs::remove_file(&part)?;
+        }
+        bail!("{}", t("크기 또는 SHA-256 불일치", "Size or SHA-256 mismatch"));
+    }
+    file.sync_all()?;
+    drop(file);
+    ensure!(!stop.load(Ordering::Relaxed), "{}", t("취소됨", "Cancelled"));
+    fs::rename(part, path)?;
     Ok(())
 }
 
@@ -284,8 +298,9 @@ fn run(
         if let Some(url) = file.url.as_deref().filter(|_| install) {
             let action = t("다운로드 중", "Downloading");
             report(status(action, 0), &bad);
-            download(path, url, size, hash, stop, |n| {
-                report(status(action, n), &bad)
+            download(path, url, size, hash, stop, |verifying, n| {
+                let label = if verifying { t("검증 중", "Verifying") } else { action };
+                report(status(label, n), &bad)
             })
             .context(title)?;
             bad[i] = false;
@@ -547,7 +562,7 @@ impl Studio {
 
 #[cfg(test)]
 mod tests {
-    use super::{AtomicBool, Package, Result, missing_count, run, transfer};
+    use super::{AtomicBool, Package, Result, download, fs, missing_count, run, transfer};
 
     #[test]
     fn explicit_weights_and_automatic_discovery() -> Result<()> {
@@ -583,6 +598,28 @@ mod tests {
             }), 0);
         }
         assert_eq!(missing_count(&files, |_, f| !f.rmbg3_variant), 4);
+    }
+
+    #[test]
+    fn verify_completed_part_before_replacing_weights() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("model.gguf");
+        let part = dir.path().join("model.gguf.part");
+        let hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let install = |stop| download(&path, "", 3, hash, &AtomicBool::new(stop), |_, _| {});
+        fs::write(&path, "old")?;
+        fs::write(&part, "ab")?;
+        assert!(install(true).is_err());
+        assert_eq!(fs::read(&part)?, b"ab");
+        fs::write(&part, "xyz")?;
+        assert!(install(false).is_err());
+        assert_eq!(fs::read(&path)?, b"old");
+        assert!(!part.exists());
+        fs::write(&part, "abc")?;
+        install(false)?;
+        assert_eq!(fs::read(&path)?, b"abc");
+        assert!(!part.exists());
+        Ok(())
     }
 
     #[test]

@@ -348,3 +348,38 @@ fn mcp_follows_saved_model_folder_unless_pinned() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn mcp_refreshes_presets_and_new_files_without_folder_changes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let cat = catalog(root)?;
+    let model = cat.find("/a.")?;
+    let mut cfg = Config { root: root.into(), ..Default::default() };
+    let settings = root.join("settings.json");
+    fs::write(&settings, serde_json::to_vec(&cfg)?)?;
+    let mut proc = Command::new(env!("CARGO_BIN_EXE_iw"))
+        .arg("mcp").env("IMAGEWORKER_HOME", root)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+    let mut input = proc.stdin.take().unwrap();
+    let mut lines = BufReader::new(proc.stdout.take().unwrap()).lines();
+    let mut call = |id: u64, name: &str, arguments: Value| -> Result<Value> {
+        writeln!(input, "{}", json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+            "params":{"name":name,"arguments":arguments}}))?;
+        let reply: Value = serde_json::from_str(&lines.next().unwrap()?)?;
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        Ok(serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap())?)
+    };
+    let args = json!({"model":model.id});
+    let mut preset = model.defaults();
+    assert_eq!(call(1, "model_details", args.clone())?["settings"]["steps"], preset.steps);
+    preset.steps += 1;
+    cfg.presets.insert(model.id.clone(), preset.clone());
+    fs::write(&settings, serde_json::to_vec(&cfg)?)?;
+    assert_eq!(call(2, "model_details", args)?["settings"]["steps"], preset.steps);
+    fs::write(root.join("loras/new.safetensors"), [])?;
+    assert_eq!(call(3, "loras", json!({}))?, json!(["new.safetensors", "test.safetensors"]));
+    drop(input);
+    assert!(proc.wait()?.success());
+    Ok(())
+}

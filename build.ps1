@@ -106,6 +106,8 @@ if ($Test) {
 cargo build --release --locked
 if ($LASTEXITCODE) { throw "Rust build failed" }
 New-Item -ItemType Directory -Force dist | Out-Null
+New-Item -ItemType Directory -Force dist/skills/ImageWorker | Out-Null
+Copy-Item skills/ImageWorker/SKILL.md dist/skills/ImageWorker/
 Copy-Item target/release/ImageWorker.exe,target/release/iw.exe,target/release/stable-diffusion.dll,$tok,LICENSE,README.md dist/
 # Clean up legacy background removal libraries on upgrades.
 foreach ($file in 'onnxruntime.dll','onnxruntime_providers_shared.dll','onnxruntime_providers_cuda.dll','LICENSE-onnxruntime.txt','ThirdPartyNotices-onnxruntime.txt') {
