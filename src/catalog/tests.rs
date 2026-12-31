@@ -80,11 +80,41 @@ fn video_generation_inputs() -> Result<()> {
 }
 
 #[test]
+fn enhance_selection_is_persistent_and_independent() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let moss = "text_encoders/qwen3.5_9b_int8_convrot.safetensors";
+    let flux = "clip/sub/qwen3.5_9b_flux3_prompt_upsampler_w4a8.safetensors";
+    let h3 = "text_encoders/p-h3-image_prompt_upsampler_w4a8.safetensors";
+    for file in [moss, flux, h3, "tokenizers/tokenizer_qwen3.5.json",
+        "text_encoders/p-h3-image_text_encoder_int8_convrot.safetensors"] {
+        let p = root.join(file);
+        fs::create_dir_all(p.parent().unwrap())?;
+        fs::write(p, [])?;
+    }
+    let mut cfg = Config { root: root.into(), ..Default::default() };
+    let job = |cfg: &Config| cfg.catalog()?.enhance_job("sky", 0., EnhanceMode::Generate);
+    assert_eq!(cfg.catalog()?.enhance_models.len(), 3);
+    assert_eq!(job(&cfg)?.llm_path, root.join(moss));
+    for id in [flux, h3] {
+        cfg.enhance_model = id.into();
+        let saved = serde_json::from_str(&serde_json::to_string(&cfg)?)?;
+        assert_eq!(job(&saved)?.llm_path, root.join(id));
+    }
+    fs::remove_file(root.join(h3))?;
+    assert!(job(&cfg).is_err());
+    cfg.enhance_model.clear();
+    fs::remove_file(root.join(moss))?;
+    assert_eq!(job(&cfg)?.llm_path, root.join(flux));
+    Ok(())
+}
+
+#[test]
 fn enhance_video_sound_and_reference_tags() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
     let mut cat = h3_workflow_catalog(root)?;
-    cat.moss_llm = Some(root.join("encoder"));
+    cat.enhance_llm = Some(root.join("encoder"));
     cat.moss_tokenizer = Some(root.join("tokenizer"));
     let model = cat.find(PIKA_REF)?;
     let mixed = cat.enhance_with_input(
@@ -131,7 +161,7 @@ fn h3_endpoints_and_references_are_distinct() -> Result<()> {
         },
     )
     .save(&last)?;
-    cat.moss_llm = Some(first.clone());
+    cat.enhance_llm = Some(first.clone());
     cat.moss_tokenizer = Some(last.clone());
 
     for id in [PIKA_FL, "minimax_h3_fl2va", PIKA_REF, "minimax_h3_ref2va"] {

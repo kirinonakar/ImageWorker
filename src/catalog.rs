@@ -22,9 +22,11 @@ pub struct Catalog {
     #[serde(skip)]
     pub upscale_files: Vec<ModelFile>,
     #[serde(skip)]
-    moss_llm: Option<PathBuf>,
+    pub enhance_models: Vec<(String, &'static str)>,
     #[serde(skip)]
-    moss_tokenizer: Option<PathBuf>,
+    enhance_llm: Option<PathBuf>,
+    #[serde(skip)]
+    pub moss_tokenizer: Option<PathBuf>,
     pub models: Vec<Model>,
     pub loras: BTreeMap<String, PathBuf>,
     pub upscalers: BTreeMap<String, Upscaler>,
@@ -35,17 +37,17 @@ impl Catalog {
 
     pub fn enhance_job(&self, prompt: &str, vram: f64, mode: EnhanceMode) -> Result<TextJob> {
         Ok(TextJob {
-            llm_path: self.moss_llm.clone().with_context(|| {
+            llm_path: self.enhance_llm.clone().with_context(|| {
                 tr!(
-                    "MOSS Image 텍스트 인코더 누락: {}",
-                    "MOSS Image text encoder missing: {}",
+                    "모델 설정에서 Prompt Enhance 모델을 확인하세요 (기본값: {})",
+                    "Check Prompt Enhance in Model settings (default: {})",
                     MOSS_LLM
                 )
             })?,
             tokenizer: self.moss_tokenizer.clone().with_context(|| {
                 tr!(
-                    "MOSS Image 토크나이저 누락: {}",
-                    "MOSS Image tokenizer missing: {}",
+                    "Prompt Enhance 토크나이저 누락: {}",
+                    "Prompt Enhance tokenizer missing: {}",
                     MOSS_TOKENIZER
                 )
             })?,

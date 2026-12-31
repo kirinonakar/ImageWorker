@@ -186,6 +186,56 @@ fn list_scrollbars() -> Result<()> {
 }
 
 #[core::prelude::v1::test]
+fn prompt_enhance_selection_stays_in_editor_until_save() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let id = "text_encoders/p-h3-image_prompt_upsampler_w4a8.safetensors";
+    std::fs::create_dir(tmp.path().join("text_encoders"))?;
+    std::fs::write(tmp.path().join(id), [])?;
+    let mut app = HeadlessAppContext::new(gpui_platform::current_platform(true).text_system());
+    let handle = app.open_window(size(px(1240.), px(850.)), |_, cx| {
+        cx.new(|cx| {
+            let cfg = Config { root: tmp.path().into(), ..Default::default() };
+            let mut s = Studio::with_config(Ok(cfg), cx);
+            s.events.close();
+            s.cfg_ready = false;
+            s.cat = s.cfg.catalog().unwrap();
+            s.open_model_editor(cx);
+            s.model_editor.as_mut().unwrap().show_enhance = true;
+            s
+        })
+    })?;
+    app.run_until_parked();
+    app.update_window(handle.into(), |_, w, cx| {
+        w.draw(cx).clear(cx);
+        let scale = w.scale_factor();
+        // The only installed model is the full-width inactive button below Auto.
+        let center = w.painted_quads().iter()
+            .filter(|q| q.background == solid_background(rgb(0x293240))
+                && (q.bounds.size.height.0 / scale - 34.).abs() < 1.)
+            .max_by(|a, b| a.bounds.size.width.0.total_cmp(&b.bounds.size.width.0))
+            .expect("installed encoder").bounds.center();
+        let position = point(px(center.x.0 / scale), px(center.y.0 / scale));
+        for e in [
+            PlatformInput::MouseMove(MouseMoveEvent { position, ..Default::default() }),
+            PlatformInput::MouseDown(MouseDownEvent {
+                position, button: MouseButton::Left, click_count: 1, ..Default::default()
+            }),
+            PlatformInput::MouseUp(MouseUpEvent {
+                position, button: MouseButton::Left, click_count: 1, ..Default::default()
+            }),
+        ] {
+            w.dispatch_event(e, cx);
+        }
+    })?;
+    app.run_until_parked();
+    handle.update(&mut app, |s, _, _| {
+        assert_eq!(s.model_editor.as_ref().unwrap().enhance_model, id);
+        assert!(s.cfg.enhance_model.is_empty());
+    })?;
+    Ok(())
+}
+
+#[core::prelude::v1::test]
 fn model_list_preview_and_category_reset() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let original = "checkpoints/baseXL.safetensors";

@@ -76,10 +76,29 @@ impl Catalog {
                 }
             }
         }
-        cat.moss_llm = parts
+        // These encoders share the native Qwen3.5 decoder, vision tower and tokenizer.
+        for (prefix, label) in [
+            (MOSS_LLM, "MOSS Image · Qwen3.5 9B INT8"),
+            ("qwen3.5_9b_flux3_prompt_upsampler_w4a8", "FLUX.3 · W4A8"),
+            ("p-h3-image_prompt_upsampler_w4a8", "P-H3 Image · W4A8"),
+        ] {
+            for (name, path) in &parts {
+                if name.starts_with(prefix)
+                    && (name.ends_with(".safetensors") || name.ends_with(".gguf"))
+                    && (path.starts_with(root.join("text_encoders")) || path.starts_with(root.join("clip")))
+                {
+                    let id = path.strip_prefix(&root)?.to_string_lossy().replace('\\', "/");
+                    cat.enhance_models.push((id, label));
+                }
+            }
+        }
+        let moss_llm = parts
             .iter()
             .find(|(name, _)| name.starts_with(MOSS_LLM))
             .map(|(_, path)| path.clone());
+        cat.enhance_llm = cat.enhance_models.iter()
+            .find(|(id, _)| cfg.enhance_model.is_empty() || *id == cfg.enhance_model)
+            .map(|(id, _)| root.join(id));
         cat.moss_tokenizer = [
             root.join("tokenizers").join(MOSS_TOKENIZER),
             std::env::current_exe()?.with_file_name(MOSS_TOKENIZER),
@@ -271,7 +290,7 @@ impl Catalog {
                 }
                 if family == MossImage {
                     for (key, name, file) in [
-                        ("llm_path", MOSS_LLM, &cat.moss_llm),
+                        ("llm_path", MOSS_LLM, &moss_llm),
                         ("tokenizer", MOSS_TOKENIZER, &cat.moss_tokenizer),
                     ] {
                         resolver.bind(&mut m, rows, key, name, file.as_ref());
