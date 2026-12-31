@@ -197,7 +197,23 @@ impl Inputs {
                 image.resize_exact(size.0, size.1, FilterType::Lanczos3).into_rgb8()
             }
         };
-        let rgb = input.map(|im| fit(im, requested));
+        // Qwen 2.1 derives its reference grid from the padded aspect ratio
+        // and output area. Match the edit canvas before padding so a separate
+        // 1536px fit cannot change the grid or move the content boundaries.
+        let rgb = input.map(|im| {
+            let size = (im.width(), im.height());
+            if j.model.family == crate::Family::QwenImage21
+                && fit_size(size, requested, false) == requested
+            {
+                if size == requested {
+                    im.into_rgb8()
+                } else {
+                    im.resize_exact(w, h, FilterType::Lanczos3).into_rgb8()
+                }
+            } else {
+                fit(im, requested)
+            }
+        });
         let (w, h) = if reference {
             source.as_ref().map_or(requested, |im| fit_size(im.dimensions(), requested, false))
         } else {
@@ -1507,6 +1523,48 @@ mod region_tests {
         assert_eq!(padded[(0, 0)], src[(0, 0)]);
         assert_eq!(padded[(111, 79)], src[(100, 72)]);
         assert_eq!(unpad(padded.into(), src.dimensions())?.into_rgb8(), src);
+        Ok(())
+    }
+
+    #[test]
+    fn qwen_edit_matches_output_padding_only_for_aligned_primary() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("chart.png");
+        let src = RgbImage::from_fn(1112, 1886, |x, y| Rgb([x as u8, y as u8, 42]));
+        src.save(&path)?;
+        let model = Model {
+            id: "qwen".into(),
+            family: Family::QwenImage21,
+            files: Default::default(),
+            missing: vec![],
+            preset_lora: None,
+        };
+        let mut job = Job {
+            settings: model.defaults(),
+            model,
+            prompt: "edit".into(),
+            negative: String::new(),
+            input: Some(path.clone()),
+            refs: vec![path],
+            mask: None,
+            region: None,
+            output: dir.path().join("out.png"),
+            adapters: vec![],
+            upscale: None,
+        };
+        (job.settings.width, job.settings.height) = src.dimensions();
+        let inputs = Inputs::new(&job)?;
+        let rgb = inputs.rgb.unwrap();
+        let canvas = job.model.canvas(src.dimensions());
+        assert_eq!(canvas, (1120, 1888));
+        let padded = pad_rgb(&rgb, canvas).into_owned();
+        assert_eq!(unpad(padded.into(), src.dimensions())?.into_rgb8(), src);
+        assert_eq!(inputs.refs[0].dimensions(), (906, 1536));
+
+        (job.settings.width, job.settings.height) = (556, 943);
+        assert_eq!(Inputs::new(&job)?.rgb.unwrap().dimensions(), (556, 943));
+        job.settings.width = 943;
+        assert_eq!(Inputs::new(&job)?.rgb.unwrap().dimensions(), (906, 1536));
         Ok(())
     }
 
