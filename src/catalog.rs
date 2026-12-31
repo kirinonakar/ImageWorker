@@ -22,7 +22,7 @@ pub struct Catalog {
     #[serde(skip)]
     pub upscale_files: Vec<ModelFile>,
     #[serde(skip)]
-    pub enhance_models: Vec<(String, &'static str)>,
+    pub enhance_models: Vec<ModelFile>,
     #[serde(skip)]
     enhance_llm: Option<PathBuf>,
     #[serde(skip)]
@@ -34,6 +34,12 @@ pub struct Catalog {
 
 impl Catalog {
     pub const UPSCALE_FILES: &str = "upscale_models";
+
+    pub fn enhance_choice(&self, selected: &str) -> Option<&ModelFile> {
+        self.enhance_models.iter().find(|row| {
+            !row.missing && (selected.is_empty() || row.value == selected)
+        })
+    }
 
     pub fn enhance_job(&self, prompt: &str, vram: f64, mode: EnhanceMode) -> Result<TextJob> {
         Ok(TextJob {

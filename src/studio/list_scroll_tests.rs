@@ -190,6 +190,7 @@ fn prompt_enhance_selection_stays_in_editor_until_save() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let id = "text_encoders/p-h3-image_prompt_upsampler_w4a8.safetensors";
     std::fs::create_dir(tmp.path().join("text_encoders"))?;
+    std::fs::write(tmp.path().join("text_encoders/qwen3.5_9b_int8_convrot.safetensors"), [])?;
     std::fs::write(tmp.path().join(id), [])?;
     let mut app = HeadlessAppContext::new(gpui_platform::current_platform(true).text_system());
     let handle = app.open_window(size(px(1240.), px(850.)), |_, cx| {
@@ -208,12 +209,20 @@ fn prompt_enhance_selection_stays_in_editor_until_save() -> Result<()> {
     app.update_window(handle.into(), |_, w, cx| {
         w.draw(cx).clear(cx);
         let scale = w.scale_factor();
-        // The only installed model is the full-width inactive button below Auto.
+        // MOSS is selected by default. Only P-H3 should be inactive in the form.
         let center = w.painted_quads().iter()
             .filter(|q| q.background == solid_background(rgb(0x293240))
                 && (q.bounds.size.height.0 / scale - 34.).abs() < 1.)
             .max_by(|a, b| a.bounds.size.width.0.total_cmp(&b.bounds.size.width.0))
             .expect("installed encoder").bounds.center();
+        let options = w.painted_quads().iter().filter(|q| {
+            (q.background == solid_background(rgb(0x293240))
+                || q.background == solid_background(rgb(ACCENT)))
+                && (q.bounds.center().x.0 - center.x.0).abs() < 1.
+                && (q.bounds.size.height.0 / scale - 34.).abs() < 1.
+        }).map(|q| q.bounds.origin.y.0.round() as i32)
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(options.len(), 2, "one button per encoder, no duplicate Auto row");
         let position = point(px(center.x.0 / scale), px(center.y.0 / scale));
         for e in [
             PlatformInput::MouseMove(MouseMoveEvent { position, ..Default::default() }),
@@ -232,6 +241,33 @@ fn prompt_enhance_selection_stays_in_editor_until_save() -> Result<()> {
         assert_eq!(s.model_editor.as_ref().unwrap().enhance_model, id);
         assert!(s.cfg.enhance_model.is_empty());
     })?;
+    let extra = "custom.gguf";
+    let replacement = "replacement.safetensors";
+    for file in [extra, replacement] {
+        std::fs::write(tmp.path().join(file), [])?;
+    }
+    handle.update(&mut app, |s, _, cx| -> Result<()> {
+        s.change_enhance_list(None, Some(extra.into()), cx)?;
+        assert!(s.change_enhance_list(None, Some(extra.into()), cx).is_err());
+        s.change_enhance_list(Some(extra), Some(replacement.into()), cx)?;
+        let editor = s.model_editor.as_ref().unwrap();
+        let (cfg, cat) = editor.preview.as_ref().unwrap();
+        assert_eq!(cat.enhance_models.len(), 3);
+        assert_eq!(editor.enhance_model, replacement);
+        let mut saved: Config = serde_json::from_value(serde_json::to_value(cfg)?)?;
+        saved.enhance_model.clone_from(&editor.enhance_model);
+        let restored = saved.catalog()?;
+        assert!(restored.enhance_choice(&saved.enhance_model).is_some());
+        assert!(restored.enhance_choice(extra).is_none());
+        assert!(s.cfg.enhance_files.is_empty());
+        s.change_enhance_list(Some(replacement), None, cx)?;
+        assert!(tmp.path().join(replacement).is_file());
+        s.change_enhance_list(None, None, cx)?;
+        let editor = s.model_editor.as_ref().unwrap();
+        assert_eq!(editor.catalog(&s.cat).enhance_models.len(), 2);
+        assert!(editor.enhance_model.is_empty());
+        Ok(())
+    })??;
     Ok(())
 }
 

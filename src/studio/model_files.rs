@@ -1,6 +1,8 @@
 use super::*;
 use video_install::{Package, Weight};
 
+const ADD_ENHANCE: &str = "add-enhance";
+const REPLACE_ENHANCE: &str = "replace-enhance/";
 const ADD_MODEL: &str = "add-model";
 const CATEGORIES: &[(Family, &str)] = &[
     (Family::Anima, "Anima"),
@@ -85,6 +87,8 @@ fn title(key: &str) -> &str {
         ),
         "tokenizer" => "Tokenizer",
         _ if key.starts_with("ae/") => "Kandinsky ImageSR · FLUX AE",
+        ADD_ENHANCE => t("프롬프트 확장 모델 추가", "Add Prompt Enhance model"),
+        _ if key.starts_with(REPLACE_ENHANCE) => t("프롬프트 확장 모델 변경", "Replace Prompt Enhance model"),
         ADD_MODEL => t("모델 추가", "Add model"),
         ADD_UPSCALER => t("업스케일 모델 추가", "Add upscale model"),
         _ if key.starts_with("model/") => t("업스케일 모델", "Upscale model"),
@@ -92,6 +96,32 @@ fn title(key: &str) -> &str {
         _ if key.starts_with("preset/") => t("저장된 LoRA", "Saved LoRA"),
         _ => key,
     }
+}
+
+fn model_list_item(
+    id: impl Into<ElementId>,
+    name: impl Into<SharedString>,
+    active: bool,
+    compact: bool,
+    missing: Option<usize>,
+) -> Stateful<Div> {
+    column()
+        .id(id)
+        .flex_none()
+        .px(px(9.))
+        .py(px(if compact { 6. } else { 9. }))
+        .rounded(px(7.))
+        .cursor_pointer()
+        .bg(rgb(if active { 0x1d3a57 } else { PANEL }))
+        .hover(|d| d.bg(rgb(0x354455)))
+        .child(
+            row()
+                .children(missing.map(|count| availability(count == 0)))
+                .child(div().flex_1().min_w_0().text_size(px(13.)).child(name.into()))
+                .when_some(missing.filter(|&count| compact && count > 0), |r, count| {
+                    r.child(label(count.to_string()).text_color(rgb(0xffb66b)))
+                }),
+        )
 }
 
 pub(super) fn availability(ready: bool) -> Div {
@@ -164,7 +194,10 @@ impl Studio {
         let family = editor.family;
         let root = self.cfg.root.clone();
         let package = editor.package.filter(|p| *p != Package::Upscalers);
-        let extensions: &[&str] = if package.is_some() {
+        let enhance = key == ADD_ENHANCE || key.starts_with(REPLACE_ENHANCE);
+        let extensions: &[&str] = if enhance {
+            &["safetensors", "gguf"]
+        } else if package.is_some() {
             &[key.rsplit('.').next().unwrap()]
         } else if key == "tokenizer" {
             &["json"]
@@ -195,6 +228,12 @@ impl Studio {
                     return;
                 };
                 let value = path.to_string_lossy().replace('\\', "/");
+                if enhance {
+                    if let Err(err) = s.change_enhance_list(key.strip_prefix(REPLACE_ENHANCE), Some(value), cx) {
+                        s.fail(err);
+                    }
+                    return;
+                }
                 if let Some(package) = package {
                     s.set_package_file(package, &key, Some(value), cx);
                     return;
@@ -291,6 +330,52 @@ impl Studio {
         cx.notify();
     }
 
+    // Neither path means reset. Changes live in the editor preview until Save.
+    fn change_enhance_list(
+        &mut self,
+        old: Option<&str>,
+        new: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let editor = self.model_editor.as_mut().unwrap();
+        let (base, cat) = editor.preview.as_ref()
+            .map_or((&self.cfg, &self.cat), |(cfg, cat)| (cfg, cat));
+        let mut cfg = base.clone();
+        let mut selected = editor.enhance_model.clone();
+        if let Some(path) = &new {
+            if old.is_some_and(|id| id.eq_ignore_ascii_case(path)) {
+                return Ok(());
+            }
+            ensure!(
+                !cat.enhance_models.iter().any(|r| r.value.eq_ignore_ascii_case(path)),
+                t("이미 등록된 파일입니다", "File already added")
+            );
+            cfg.enhance_files.insert(path.clone(), true);
+        }
+        if let Some(id) = old {
+            cfg.enhance_files.insert(id.to_owned(), false);
+            if selected == id || (selected.is_empty()
+                && cat.enhance_choice("").is_some_and(|r| r.value == id))
+            {
+                selected = new.clone().unwrap_or_default();
+            }
+        } else if let Some(path) = &new {
+            selected.clone_from(path);
+        } else {
+            cfg.enhance_files.clear();
+            selected.clear();
+        }
+        let cat = cfg.catalog()?;
+        if let Some(path) = new {
+            ensure!(cat.enhance_choice(&path).is_some(),
+                "{} {}", t("모델 파일을 확인하세요", "Check the model file"), path);
+        }
+        editor.enhance_model = selected;
+        editor.preview = Some((cfg, cat));
+        cx.notify();
+        Ok(())
+    }
+
     fn change_upscale_list(&mut self, remove: Option<&str>, cx: &mut Context<Self>) {
         let editor = self.model_editor.as_mut().unwrap();
         let mut cfg = editor
@@ -339,6 +424,7 @@ impl Studio {
             }
         }
         if let Some((preview, _)) = &editor.preview {
+            base.enhance_files.clone_from(&preview.enhance_files);
             base.hidden_models.clone_from(&preview.hidden_models);
             base.added_models.clone_from(&preview.added_models);
             base.model_files.remove(Catalog::UPSCALE_FILES);
@@ -361,7 +447,7 @@ impl Studio {
         }
         if cfg.enhance_model != self.cfg.enhance_model && !cfg.enhance_model.is_empty() {
             ensure!(
-                cat.enhance_models.iter().any(|(id, _)| id == &cfg.enhance_model),
+                cat.enhance_choice(&cfg.enhance_model).is_some(),
                 "{} {}", t("파일을 찾을 수 없습니다", "File not found"), cfg.enhance_model
             );
         }
@@ -463,50 +549,63 @@ impl Studio {
                 "자동 확장과 지금 확장에 함께 사용합니다.",
                 "Used for automatic Enhance and Enhance now.",
             )));
-        let auto = cat.enhance_models.first().map_or(
-            t("설치된 모델 없음", "No installed models"),
-            |(_, name)| *name,
-        );
-        let options = std::iter::once((String::new(), format!("{} · {auto}", t("자동", "Auto"))))
-            .chain(
-                cat.enhance_models
-                    .iter()
-                    .map(|(id, name)| (id.clone(), name.to_string())),
-            );
-        for (i, (id, name)) in options.enumerate() {
-            let selected = editor.enhance_model == id;
-            let path = (!id.is_empty()).then(|| label(id.clone()));
+        form = form.child(
+            row().flex_none()
+                .child(button(ADD_ENHANCE, t("파일 추가…", "Add file…"), true)
+                    .on_click(cx.listener(|s, _, _, cx| s.pick_component(ADD_ENHANCE.into(), cx))))
+                .child(button("reset-enhance", t("초기화", "Reset"), false)
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        if let Err(err) = s.change_enhance_list(None, None, cx) {
+                            s.fail(err);
+                        }
+                    }))),
+        ).child(label(t(
+            "파일명을 눌러 호환되는 Qwen3.5 9B 모델로 변경하세요. 제거해도 파일은 유지됩니다.",
+            "Click a filename to choose a compatible Qwen3.5 9B model. Removing it keeps the file.",
+        )));
+        if cat.enhance_models.is_empty() {
+            form = form.child(label(t("설치된 모델 없음", "No installed models")));
+        }
+        let active = cat.enhance_choice(&editor.enhance_model);
+        for (i, file) in cat.enhance_models.iter().enumerate() {
+            let id = file.value.clone();
+            let selected = active.is_some_and(|r| r.value == id);
+            let key = format!("{REPLACE_ENHANCE}{id}");
+            let remove = id.clone();
+            let pick = row()
+                .id(("enhance-pick", i))
+                .flex_1()
+                .min_w_0()
+                .cursor_pointer()
+                .rounded(px(7.))
+                .p(px(8.))
+                .bg(rgb(0x293240))
+                .hover(|d| d.bg(rgb(0x354455)))
+                .child(availability(!file.missing))
+                .child(div().flex_1().min_w_0().text_size(px(13.)).child(id.clone()))
+                .child(label("…").text_color(rgb(ACCENT)))
+                .on_click(cx.listener(move |s, _, _, cx| s.pick_component(key.clone(), cx)));
             form = form.child(
-                column()
-                    .flex_none()
-                    .child(
-                        button(("enhance-model", i), name, selected).on_click(cx.listener(
-                            move |s, _, _, cx| {
-                                s.model_editor
-                                    .as_mut()
-                                    .unwrap()
-                                    .enhance_model
-                                    .clone_from(&id);
-                                cx.notify();
-                            },
-                        )),
-                    )
-                    .children(path),
+                column().flex_none().gap(px(3.))
+                    .child(button(("enhance-model", i), file.expected.clone(), selected)
+                        .when(!file.missing, |b| b.on_click(cx.listener(move |s, _, _, cx| {
+                            s.model_editor.as_mut().unwrap().enhance_model.clone_from(&id);
+                            cx.notify();
+                        }))))
+                    .child(row().child(pick).child(
+                        button(("remove-enhance", i), t("제거", "Remove"), false)
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                if let Err(err) = s.change_enhance_list(Some(&remove), None, cx) {
+                                    s.fail(err);
+                                }
+                            })),
+                    )),
             );
         }
-        if !editor.enhance_model.is_empty()
-            && !cat
-                .enhance_models
-                .iter()
-                .any(|(id, _)| id == &editor.enhance_model)
-        {
+        if !editor.enhance_model.is_empty() && active.is_none() {
             form = form.child(
-                label(format!(
-                    "{} · {}",
-                    t("누락", "Missing"),
-                    editor.enhance_model
-                ))
-                .text_color(rgb(0xffb66b)),
+                label(format!("{} · {}", t("누락", "Missing"), editor.enhance_model))
+                    .text_color(rgb(0xffb66b)),
             );
         }
         form = form
@@ -613,23 +712,13 @@ impl Studio {
             if active {
                 visible = items;
             }
-            let item = column()
-                .id(("combo", i))
-                .flex_none()
-                .px(px(9.))
-                .py(px(if package.is_some() { 6. } else { 9. }))
-                .rounded(px(7.))
-                .cursor_pointer()
-                .bg(rgb(if active { 0x1d3a57 } else { PANEL }))
-                .hover(|d| d.bg(rgb(0x354455)))
-                .child(
-                    row()
-                        .when(!empty, |r| r.child(availability(missing == 0)))
-                        .child(div().flex_1().min_w_0().text_size(px(13.)).child(name))
-                        .when(package.is_some() && missing > 0, |r| {
-                            r.child(label(missing.to_string()).text_color(rgb(0xffb66b)))
-                        }),
-                )
+            let item = model_list_item(
+                ("combo", i),
+                name,
+                active,
+                package.is_some(),
+                (!empty).then_some(missing),
+            )
                 .when(package.is_none() && missing > 0, |d| {
                     d.child(
                         label(tr!("누락 {}개", "{} missing", missing)).text_color(rgb(0xffb66b)),
@@ -659,8 +748,8 @@ impl Studio {
         }
         let aliases = "Prompt Enhance 프롬프트 확장 향상 Qwen3.5";
         let show_entry = sidebar::matches_search([aliases], &terms)
-            || cat.enhance_models.iter().any(|(id, name)| {
-                sidebar::matches_search([aliases, id, name], &terms)
+            || cat.enhance_models.iter().any(|r| {
+                sidebar::matches_search([aliases, &r.value, &r.expected], &terms)
             });
         if !found && !show_entry {
             list = list.child(label(t("검색 결과가 없습니다", "No matches")));
@@ -679,19 +768,24 @@ impl Studio {
                 })
             })
             .when(show_entry, |d| {
-                let ready = cat.moss_tokenizer.is_some() && cat.enhance_models.iter()
-                    .any(|(id, _)| editor.enhance_model.is_empty() || id == &editor.enhance_model);
-                d.child(row().child(availability(ready)).child(
-                    button("prompt-enhance", "Prompt Enhance", editor.show_enhance)
-                        .flex_1()
-                        .on_click(cx.listener(|s, _, _, cx| {
-                            let editor = s.model_editor.as_mut().unwrap();
-                            editor.form_scroll = ListScroll::default();
-                            editor.package = None;
-                            editor.show_enhance = true;
-                            cx.notify();
-                        })),
-                ))
+                let ready = cat.moss_tokenizer.is_some()
+                    && cat.enhance_choice(&editor.enhance_model).is_some();
+                d.child(
+                    model_list_item(
+                        "prompt-enhance",
+                        "Prompt Enhance",
+                        editor.show_enhance,
+                        true,
+                        Some(usize::from(!ready)),
+                    )
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        let editor = s.model_editor.as_mut().unwrap();
+                        editor.form_scroll = ListScroll::default();
+                        editor.package = None;
+                        editor.show_enhance = true;
+                        cx.notify();
+                    })),
+                )
             })
             .child(editor.list_scroll.wrap(list));
         let upscale = editor.package == Some(Package::Upscalers);

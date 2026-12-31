@@ -88,17 +88,39 @@ impl Catalog {
                     && (path.starts_with(root.join("text_encoders")) || path.starts_with(root.join("clip")))
                 {
                     let id = path.strip_prefix(&root)?.to_string_lossy().replace('\\', "/");
-                    cat.enhance_models.push((id, label));
+                    if cfg.enhance_files.get(&id) != Some(&false) {
+                        cat.enhance_models.push(crate::ModelFile {
+                            key: "llm_path".into(),
+                            value: id,
+                            expected: label.into(),
+                            missing: false,
+                            custom: false,
+                        });
+                    }
                 }
             }
+        }
+        let resolver = Resolver::new(cfg, &root, &cat.loras);
+        for (id, enabled) in &cfg.enhance_files {
+            if !enabled || cat.enhance_models.iter().any(|row| row.value.eq_ignore_ascii_case(id)) {
+                continue;
+            }
+            let path = Path::new(id);
+            let supported = path.extension().and_then(|ext| ext.to_str())
+                .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "gguf" | "safetensors"));
+            cat.enhance_models.push(crate::ModelFile {
+                key: "llm_path".into(),
+                value: id.clone(),
+                expected: path.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
+                missing: !supported || resolver.lookup("llm_path", id).is_none(),
+                custom: true,
+            });
         }
         let moss_llm = parts
             .iter()
             .find(|(name, _)| name.starts_with(MOSS_LLM))
             .map(|(_, path)| path.clone());
-        cat.enhance_llm = cat.enhance_models.iter()
-            .find(|(id, _)| cfg.enhance_model.is_empty() || *id == cfg.enhance_model)
-            .map(|(id, _)| root.join(id));
+        cat.enhance_llm = cat.enhance_choice(&cfg.enhance_model).map(|row| root.join(&row.value));
         cat.moss_tokenizer = [
             root.join("tokenizers").join(MOSS_TOKENIZER),
             std::env::current_exe()?.with_file_name(MOSS_TOKENIZER),
