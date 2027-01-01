@@ -165,7 +165,7 @@ enum Cmd {
     VideoUpscalers,
     /// Upscale a video with Kandinsky VSR or an ESRGAN/SRVGG/MoSR/DAT/HAT model (MP4, WebP, AVIF or GIF)
     VideoUpscale(VideoArgs),
-    /// Double the frame rate of an existing video with FILM (MP4, WebP, AVIF or GIF)
+    /// Double the frame rate of an existing video using the saved VFI model (FILM or GIMM)
     VideoInterpolate(VideoArgs),
     /// Read one JSON request per line, keeping the worker warm
     Batch,
@@ -175,6 +175,14 @@ enum Cmd {
     Mcp,
     #[command(hide = true)]
     Worker,
+    #[command(hide = true)]
+    GimmWorker {
+        weights: PathBuf,
+        #[arg(long)]
+        sintel: Option<PathBuf>,
+        width: i32,
+        height: i32,
+    },
     #[command(hide = true)]
     FilmWorker { weights: PathBuf, width: i32, height: i32 },
     #[command(hide = true)]
@@ -186,6 +194,9 @@ fn main() -> Result<()> {
         return background::worker();
     }
     let cli = Cli::parse();
+    if let Cmd::GimmWorker { weights, sintel, width, height } = cli.cmd {
+        return film::gimm_worker(&weights, sintel.as_deref(), width, height);
+    }
     if let Cmd::FilmWorker { weights, width, height } = cli.cmd {
         return film::worker(&weights, width, height);
     }
@@ -504,7 +515,7 @@ fn main() -> Result<()> {
                 }
             }
         }
-        Cmd::BackgroundModels | Cmd::RemoveBackground { .. } | Cmd::Doctor | Cmd::Worker | Cmd::FilmWorker { .. } | Cmd::EsrganWorker { .. } | Cmd::VideoUpscale(_) | Cmd::VideoInterpolate(_) | Cmd::Merge(_) | Cmd::Cut(_) => unreachable!(),
+        Cmd::BackgroundModels | Cmd::RemoveBackground { .. } | Cmd::Doctor | Cmd::Worker | Cmd::GimmWorker { .. } | Cmd::FilmWorker { .. } | Cmd::EsrganWorker { .. } | Cmd::VideoUpscale(_) | Cmd::VideoInterpolate(_) | Cmd::Merge(_) | Cmd::Cut(_) => unreachable!(),
     }
     Ok(())
 }
@@ -936,7 +947,7 @@ impl Shared {
                 count += 1;
                 let message = if total > 0 {
                     format!("{stage} {done} / {total}")
-                } else if matches!(stage, "vsr" | "esrgan" | "film") {
+                } else if matches!(stage, "vsr" | "esrgan" | "film" | "gimm") {
                     format!("{stage} {done} frames processed")
                 } else {
                     stage.to_owned()
@@ -1149,7 +1160,7 @@ fn tools() -> Value {
             "type":"object","required":["input","start","end"],"additionalProperties":false,"properties":{
                 "input":{"type":"string","minLength":1},"start":{"type":"number","minimum":0},"end":{"type":"number","exclusiveMinimum":0},
                 "output":{"type":"string"},"output_dir":output_dir,"background":background}}},
-        {"name":"video_interpolate","description":"Double video frame rate with FILM. Returns MP4 with optional audio, animated WebP, AVIF or GIF.","inputSchema":video_schema},
+        {"name":"video_interpolate","description":"Double video frame rate with the selected VFI model (FILM or GIMM). Returns MP4 with optional audio, animated WebP, AVIF or GIF.","inputSchema":video_schema},
         {"name":"models","description":"Choose an ID with missing: [] and matching output and inputs. Use model_details for settings.","inputSchema":empty},
         {"name":"model_details","description":"Get defaults and current settings for one model.","inputSchema":{
             "type":"object","required":["model"],"additionalProperties":false,"properties":{"model":{"type":"string","minLength":1,"description":"ID from models."}}

@@ -1,0 +1,610 @@
+// Native GIMM-VFI-F midpoint inference with embedded or external FlowFormer weights.
+// Architecture reference: https://github.com/kijai/ComfyUI-GIMM-VFI
+// Rust verifies the selected checkpoint digests before calling this worker.
+#include "gimm_tensor.cuh"
+#include <fcntl.h>
+#include <io.h>
+#include <map>
+#include <nlohmann/json.hpp>
+
+namespace gimm {
+std::map<S, T> params;
+enum class Source { Combined, GimmOnly, Sintel };
+void load(const unsigned char *data, size_t bytes, Source source) {
+    bool sintel = source == Source::Sintel;
+    uint64_t n;
+    require(bytes == (sintel ? 64932100 : 122632368), "Unexpected GIMM or Sintel checkpoint size");
+    memcpy(&n, data, 8);
+    require(n > 0 && n < 1000000);
+    auto dict = nlohmann::json::parse(data + 8, data + 8 + n);
+    for (auto &[name, item] : dict.items()) {
+        if (name == "__metadata__" || item.at("dtype") != "F32")
+            continue;
+        // The embedded estimator differs from Sintel. Never mix the two sets.
+        if (source == Source::GimmOnly && name.rfind("flow_estimator.", 0) == 0)
+            continue;
+        auto offsets = item.at("data_offsets").get<std::vector<size_t>>();
+        T tensor(item.at("shape").get<Shape>());
+        auto a = offsets.at(0), b = offsets.at(1);
+        require(a < b && b <= bytes - 8 - n && b - a == tensor.numel() * sizeof(float),
+                "Invalid GIMM tensor");
+        GPU(cudaMemcpy(tensor.data(), data + 8 + n + a, b - a, cudaMemcpyHostToDevice));
+        params.emplace(sintel ? "flow_estimator." + name : name, tensor);
+    }
+}
+T weight(S p) {
+    auto it = params.find(p);
+    require(it != params.end(), "Missing parameter " + p);
+    return it->second;
+}
+T conv(T x, S p, I stride = 1, I padding = -1, I groups = 1) {
+    auto w = weight(p + ".weight");
+    auto bias = params.find(p + ".bias");
+    I ph = padding < 0 ? w.size(2) / 2 : padding, pw = padding < 0 ? w.size(3) / 2 : padding;
+    return convolution(x, w, bias == params.end() ? T() : bias->second, stride, ph, pw, groups);
+}
+T fc(T x, S p) {
+    return mm(x, weight(p + ".weight"), true) + weight(p + ".bias");
+}
+T ln(T x, S p, float eps = 1e-5f) {
+    auto scale = weight(p + ".weight"), bias = weight(p + ".bias");
+    int n = x.size(-1);
+    T y(x.shape);
+    auto a = x.data(), b = y.data(), s = scale.data(), r = bias.data();
+    each(
+        x.numel() / n, DEVICE {
+            float sum = 0, var = 0;
+            for (int j = 0; j < n; j++)
+                sum += a[i * n + j];
+            sum /= n;
+            for (int j = 0; j < n; j++) {
+                float v = a[i * n + j] - sum;
+                var += v * v;
+            }
+            float inv = rsqrtf(var / n + eps);
+            for (int j = 0; j < n; j++)
+                b[i * n + j] = (a[i * n + j] - sum) * inv * s[j] + r[j];
+        });
+    return y;
+}
+T seq(T x) {
+    return x.flatten(2).transpose(1, 2);
+}
+T spatial(T x, I h, I w) {
+    return x.transpose(1, 2).reshape({x.size(0), -1, h, w});
+}
+T coords(I h, I w) {
+    T xy({1, h * w, 2});
+    auto p = xy.data();
+    each(
+        h * w, DEVICE {
+            p[2 * i] = i % w;
+            p[2 * i + 1] = i / w;
+        });
+    return xy;
+}
+T position(T xy, I dim) {
+    T z({xy.size(0), xy.size(1), dim});
+    auto a = xy.data(), b = z.data();
+    each(
+        z.numel(), DEVICE {
+            int band = i % dim / (dim / 4);
+            float angle = a[i / dim * 2 + band / 2] * 3.14f * (i % (dim / 4)) / 200;
+            b[i] = band % 2 ? cosf(angle) : sinf(angle);
+        });
+    return z;
+}
+T attention(T q, T k, T v, I heads = 8) {
+    auto split = [&](T x) { return x.reshape({x.size(0), x.size(1), heads, -1}).transpose(1, 2); };
+    auto qs = split(q), ks = split(k), vs = split(v);
+    // Learned queries are shared over the cost-map batch.
+    if (qs.size(0) != ks.size(0))
+        qs = qs.expand({ks.size(0), -1, -1, -1});
+    auto scores = mm(qs, ks, true, 1.f / sqrtf(float(qs.size(3))));
+    return mm(scores.softmax(3), vs).transpose(1, 2).flatten(2);
+}
+T pad4(T x, int left, int right, int top, int bottom, int mode = 0) {
+    int n = x.size(0), c = x.size(1), h = x.size(2), w = x.size(3), oh = h + top + bottom,
+        ow = w + left + right;
+    if (oh == h && ow == w)
+        return x;
+    T z({n, c, oh, ow});
+    auto a = x.data(), b = z.data();
+    each(
+        z.numel(), DEVICE {
+            int u = i % ow - left, v = i / ow % oh - top;
+            bool outside = u < 0 || v < 0 || u >= w || v >= h;
+            if (mode == 1) {
+                u = min(w - 1, max(0, u));
+                v = min(h - 1, max(0, v));
+            }
+            if (mode == 2) {
+                u = abs(u);
+                v = abs(v);
+                if (u >= w)
+                    u = 2 * w - 2 - u;
+                if (v >= h)
+                    v = 2 * h - 2 - v;
+            }
+            b[i] = outside && !mode ? 0 : a[(i / (oh * ow) * h + v) * w + u];
+        });
+    return z;
+}
+T windows(T x, I h, I w) {
+    I a = (h + 6) / 7, b = (w + 6) / 7;
+    x = seq(pad4(spatial(x, h, w), 0, b * 7 - w, 0, a * 7 - h));
+    return x.reshape({-1, a, 7, b, 7, x.size(-1)}).transpose(2, 3).reshape({-1, 49, x.size(-1)});
+}
+// Both the image encoder and the vertical cost encoder alternate local
+// windows and spatially reduced global attention.
+T block(T x, S p, I h, I w, bool local, T ctx = {}) {
+    bool vertical = ctx.defined();
+    auto eps = vertical ? 1e-5 : 1e-6;
+    auto a = p + ".attn.";
+    auto z = ln(x, p + ".norm1", eps);
+    auto heads = vertical ? 8 : x.size(2) / 32;
+    T q, k, v;
+    if (vertical)
+        ctx = fc(seq(ctx), a + "context_proj").expand({x.size(0), -1, -1});
+    if (local) {
+        auto u = windows(z, h, w);
+        if (vertical) {
+            auto r = windows(cat({z, ctx}, 2), h, w) + position(coords(7, 7), 192);
+            q = fc(r, a + "q");
+            k = fc(r, a + "k");
+            v = fc(u, a + "v");
+        } else {
+            auto parts = fc(u, a + "qkv").chunk(3, 2);
+            q = parts[0];
+            k = parts[1];
+            v = parts[2];
+        }
+    } else if (vertical) {
+        auto r = cat({z, ctx}, 2);
+        q = fc(r + position(coords(h, w), 192), a + "q");
+        auto reduce = [&](T t, S key) { return ln(seq(conv(spatial(t, h, w), a + key, 4, 0)), a + "norm"); };
+        k = fc(reduce(r, "sr_key") + position(coords(h / 4, w / 4) * 4, 128), a + "k");
+        v = fc(reduce(z, "sr_value"), a + "v");
+    } else {
+        q = fc(z, a + "q");
+        auto kv =
+            fc(ln(seq(conv(spatial(z, h, w), a + "sr", 32 / heads, 0)), a + "norm"), a + "kv").chunk(2, 2);
+        k = kv[0];
+        v = kv[1];
+    }
+    auto y = attention(q, k, v, heads);
+    if (local) {
+        I m = (h + 6) / 7, n = (w + 6) / 7;
+        y = y.reshape({-1, m, n, 7, 7, x.size(2)})
+                .transpose(2, 3)
+                .reshape({-1, m * 7, n * 7, x.size(2)})
+                .slice(1, 0, h)
+                .slice(2, 0, w)
+                .flatten(1, 2);
+    }
+    x = x + fc(y, a + "proj");
+    return x + fc(gelu(fc(ln(x, p + ".norm2", eps), p + ".mlp.fc1")), p + ".mlp.fc2");
+}
+std::vector<T> twins(T img, S prefix) {
+    std::vector<T> levels;
+    for (int i = 0; i < 2; i++) {
+        auto idx = std::to_string(i), p = prefix + ".svt.patch_embeds." + idx;
+        img = conv(img, p + ".proj", i ? 2 : 4, 0);
+        I h = img.size(2), w = img.size(3);
+        auto x = ln(seq(img), p + ".norm");
+        auto base = prefix + ".svt.blocks." + idx;
+        x = block(x, base + ".0", h, w, true);
+        x = x + seq(conv(spatial(x, h, w), prefix + ".svt.pos_block." + idx + ".proj.0", 1, 1, x.size(2)));
+        img = spatial(block(x, base + ".1", h, w, false), h, w);
+        levels.push_back(img);
+    }
+    return levels;
+}
+T ffn(T x, S p) {
+    return x + fc(gelu(fc(ln(x, p + ".norm2"), p + ".ffn.0")), p + ".ffn.3");
+}
+T latent(T query, S p, T target = {}) {
+    auto z = ln(query, p + ".norm1");
+    if (!target.defined())
+        target = z;
+    auto y = attention(fc(z, p + ".q"), fc(target, p + ".k"), fc(target, p + ".v"));
+    return ffn(query + fc(y, p + ".proj"), p);
+}
+// Compress each correlation map into eight tokens. Alternate attention
+// across the tokens and across the source image's spatial positions.
+T memory(T cost, T context) {
+    S base = "flow_estimator.memory_encoder.cost_perceiver_encoder.", p = base + "patch_embed.";
+    I h = cost.size(2), w = cost.size(3);
+    auto x = pad4(cost, 0, (8 - w % 8) % 8, 0, (8 - h % 8) % 8);
+    for (int i : {0, 2, 4}) {
+        x = conv(x, p + "proj." + std::to_string(i), 2, 2);
+        if (i < 4)
+            x = relu(x);
+    }
+    I a = x.size(2), b = x.size(3);
+    auto pe = position(coords(a, b) * 8 + 4, 64).expand({h * w, -1, -1});
+    x = cat({x, spatial(pe, a, b)}, 1);
+    x = conv(relu(conv(x, p + "ffn_with_coord.0")), p + "ffn_with_coord.2");
+    x = latent(weight(base + "latent_tokens"), base + "input_layer", ln(seq(x), p + "norm"));
+    auto initial = x;
+    for (int i = 0; i < 3; i++) {
+        auto id = std::to_string(i);
+        x = latent(x, base + "encoder_layers." + id).transpose(0, 1);
+        auto layer = base + "vertical_encoder_layers." + id;
+        x = block(x, layer + ".local_block", h, w, true, context);
+        x = block(x, layer + ".global_block", h, w, false, context).transpose(0, 1);
+    }
+    return x + initial;
+}
+
+__device__ float fetch(const float *a, int x, int y, int w, int h, bool border) {
+    if (border) {
+        x = min(w - 1, max(x, 0));
+        y = min(h - 1, max(y, 0));
+    }
+    return x < 0 || y < 0 || x >= w || y >= h ? 0 : a[y * w + x];
+}
+__device__ float bilinear(const float *a, float x, float y, int w, int h, bool border = true) {
+    int u = __float2int_rd(x), v = __float2int_rd(y);
+    float fx = x - u, fy = y - v;
+    return (1 - fy) * ((1 - fx) * fetch(a, u, v, w, h, border) + fx * fetch(a, u + 1, v, w, h, border)) +
+           fy * ((1 - fx) * fetch(a, u, v + 1, w, h, border) + fx * fetch(a, u + 1, v + 1, w, h, border));
+}
+T resize2(T x, float s) {
+    if (s == 1)
+        return x;
+    int h = x.size(2), w = x.size(3), oh = int(h * s), ow = int(w * s);
+    T z({x.size(0), x.size(1), oh, ow});
+    auto a = x.data(), b = z.data();
+    each(
+        z.numel(), DEVICE {
+            b[i] = bilinear(a + i / (oh * ow) * h * w, (i % ow + .5f) / s - .5f,
+                            (i / ow % oh + .5f) / s - .5f, w, h);
+        });
+    return z;
+}
+T warp(T image, T flow) {
+    int h = image.size(2), w = image.size(3), c = image.size(1), n = h * w;
+    require(flow.shape == Shape{image.size(0), 2, h, w}, "GIMM warp dimensions");
+    T z(image.shape);
+    auto a = image.data(), f = flow.data(), b = z.data();
+    each(
+        z.numel(), DEVICE {
+            int j = i / (c * n) * 2 * n + i % n;
+            b[i] = bilinear(a + i / n * n, i % w + f[j], i / w % h + f[j + n], w, h);
+        });
+    return z;
+}
+T lookup(T cost, T points, I h, I w) {
+    int cw = cost.size(3), ch = cost.size(2);
+    T z({1, 81, h, w});
+    auto a = cost.data(), p = points.data(), b = z.data();
+    each(
+        z.numel(), DEVICE {
+            int j = i % (h * w), k = i / (h * w);
+            b[i] = bilinear(a + j * cw * ch, p[2 * j] + k / 9 - 4, p[2 * j + 1] + k % 9 - 4, cw, ch, false);
+        });
+    return z;
+}
+T neighborhoods(T x) {
+    int h = x.size(2), w = x.size(3), n = h * w;
+    T z({1, 2, 9, 1, 1, h, w});
+    auto a = x.data(), b = z.data();
+    each(
+        z.numel(), DEVICE {
+            int k = i / n % 9;
+            b[i] = fetch(a + i / (9 * n) * n, i % w + k % 3 - 1, i / w % h + k / 3 - 1, w, h, false);
+        });
+    return z;
+}
+T motion(T flow, T corr, S p, bool amt = false) {
+    auto act = [amt](T v) { return amt ? leaky_relu(v, .1) : relu(v); };
+    auto c = act(conv(act(conv(corr, p + "convc1")), p + "convc2"));
+    auto f = act(conv(act(conv(flow, p + "convf1")), p + "convf2"));
+    return cat({act(conv(cat({c, f}, 1), p + "conv")), flow}, 1);
+}
+// FlowFormer recurrent refinement. Only the last pass needs a full-resolution mask.
+T optical_flow(T costs, T context) {
+    I h = context.size(2), w = context.size(3);
+    auto cost = costs.reshape({h * w, 1, h, w});
+    auto mem = memory(cost, context);
+    S d = "flow_estimator.memory_decoder.", p = d + "decoder_layer.cross_attend", u = d + "update_block.";
+    auto kv = conv(context, d + "proj").chunk(2, 1);
+    auto net = tanh(kv[0]), inp = relu(kv[1]);
+    auto qk = seq(conv(inp, d + "att.to_qk")).chunk(2, 2);
+    auto affinity = mm(qk[0] / sqrt(128.), qk[1].transpose(1, 2)).softmax(2);
+    auto key = fc(mem, p + ".k"), value = fc(mem, p + ".v");
+    auto origin = coords(h, w), points = origin;
+    for (int i = 0; i < 32; i++) {
+        auto local = lookup(cost, points, h, w);
+        auto token = conv(gelu(conv(local, d + "flow_token_encoder.0")), d + "flow_token_encoder.2");
+        auto x = seq(token).reshape({h * w, 1, 64});
+        auto q = fc(ln(x, p + ".norm1") + position(points.reshape({h * w, 1, 2}), 64), p + ".q");
+        x = ffn(x + fc(cat({attention(q, key, value), x}, 2), p + ".proj"), p);
+        auto correlation = cat({spatial(x.reshape({1, h * w, 64}), h, w), local}, 1);
+        auto m = motion(spatial(points - origin, h, w), correlation, u + "encoder.");
+        auto global = m + weight(u + "aggregator.gamma") *
+                              spatial(mm(affinity, seq(conv(m, u + "aggregator.to_v"))), h, w);
+        auto inputs = cat({inp, m, global}, 1);
+        for (S axis : {"1", "2"}) {
+            auto hx = cat({net, inputs}, 1);
+            auto z = sigmoid(conv(hx, u + "gru.convz" + axis)), r = sigmoid(conv(hx, u + "gru.convr" + axis));
+            auto candidate = tanh(conv(cat({r * net, inputs}, 1), u + "gru.convq" + axis));
+            net = (1 - z) * net + z * candidate;
+        }
+        points = points + seq(conv(relu(conv(net, u + "flow_head.conv1")), u + "flow_head.conv2"));
+    }
+    auto mask = conv(relu(conv(net, u + "mask.0")), u + "mask.2") * .25;
+    mask = mask.reshape({1, 1, 9, 8, 8, h, w}).softmax(2);
+    auto patches = neighborhoods(spatial(points - origin, h, w) * 8);
+    return (mask * patches.reshape({1, 2, 9, 1, 1, h, w}))
+        .sum(2)
+        .permute({0, 1, 4, 2, 5, 3})
+        .reshape({1, 2, h * 8, w * 8});
+}
+
+T encode(T x, S p, int blocks) {
+    x = leaky_relu(conv(conv(x, p + "0"), p + "1"), .1);
+    for (int i = 3; i < 3 + blocks; i++) {
+        S r = p + std::to_string(i) + ".layers.";
+        x = x + conv(leaky_relu(conv(x, r + "0"), .1), r + "2");
+    }
+    return conv(pad4(leaky_relu(x, .1), 1, 1, 1, 1, 2), p + std::to_string(blocks + 4), 1, 0);
+}
+
+// Scatter each pixel to four neighbours, carrying the normalization weight.
+T splat(T features, T flow, T metric) {
+    int h = flow.size(2), w = flow.size(3), n = h * w, c = features.size(1);
+    T accum({2, c + 1, h, w}), out(features.shape);
+    auto a = features.data(), f = flow.data(), m = metric.data(), b = accum.data(), z = out.data();
+    GPU(cudaMemsetAsync(b, 0, accum.numel() * sizeof(float)));
+    each(
+        accum.numel(), DEVICE {
+            int batch = i / ((c + 1) * n), channel = i / n % (c + 1), j = i % n, k = batch * 2 * n + j;
+            float x = j % w + f[k] * .5f, y = j / w + f[k + n] * .5f;
+            int u = __float2int_rd(x), v = __float2int_rd(y);
+            float val = m[batch * n + j] * (channel == c ? 1 : a[(batch * c + channel) * n + j]);
+            for (int r = v; r <= v + 1; r++)
+                for (int s = u; s <= u + 1; s++)
+                    if (r >= 0 && r < h && s >= 0 && s < w)
+                        atomicAdd(b + i / n * n + r * w + s, val * (1 - fabsf(x - s)) * (1 - fabsf(y - r)));
+        });
+    each(
+        out.numel(), DEVICE {
+            int batch = i / (n * c);
+            float norm = b[(batch * (c + 1) + c) * n + i % n];
+            z[i] = b[i + batch * n] / (norm == 0 ? 1 : norm);
+        });
+    return out;
+}
+// Confidence combines local flow variance with forward/backward consistency.
+// The implicit network consumes splatted features and (time, y, x).
+T midpoint_flow(T flow) {
+    int h = flow.size(2), w = flow.size(3);
+    auto first = flow.slice(0, 0, 1), second = flow.slice(0, 1);
+    T scale({1});
+    auto f = flow.data(), p = scale.data();
+    GPU(cudaMemsetAsync(p, 0, sizeof(float)));
+    each(flow.numel(), DEVICE { atomicMax((int *)p, __float_as_int(fmaxf(1e-9f, fabsf(f[i])))); });
+    auto tmp = pad4(cat({flow.square(), flow}, 1), 1, 1, 1, 1, 2);
+    auto averages = convolution(tmp.reshape({-1, 1, h + 2, w + 2}), weight("g_filter").reshape({1, 1, 3, 3}),
+                                {}, 1, 0, 0, 1)
+                        .reshape({2, 4, h, w})
+                        .chunk(2, 1);
+    auto dev = (averages[0] - averages[1].square()).clamp_min(1e-9).sqrt().mean(1, true);
+    auto error = (flow + warp(cat({second, first}, 0), flow)).abs().mean(1, true);
+    auto metric = (1 + error * weight("alpha_fe")).reciprocal() + (1 + dev * weight("alpha_v")).reciprocal();
+    auto norm = cat({first, -second}, 0) / scale;
+    auto feat = encode((norm + 1) * .5, "cnn_encoder.", 3);
+    auto warped = splat(feat, flow, metric).reshape({1, 32, h, w});
+    auto z = warped + encode(cat({feat.reshape({1, 32, h, w}), warped}, 1), "res_conv.", 1);
+    auto grid = coords(h, w);
+    auto x = (grid.slice(2, 0, 1) + .5) * (2. / w) - 1, y = (grid.slice(2, 1) + .5) * (2. / h) - 1;
+    auto hidden = cat({seq(z), x * 0 + .5, y, x}, 2);
+    for (int i = 0; i < 5; i++) {
+        auto wb = weight("hyponet.params_dict.linear_wb" + std::to_string(i));
+        auto mat = wb.slice(0, 0, -1);
+        mat = mat / mat.square().sum(0, true).sqrt().clamp_min(1e-12);
+        hidden = mm(hidden, mat) + wb.slice(0, -1);
+        if (i < 4)
+            hidden = hidden.sin();
+    }
+    return spatial(hidden, h, w) * 2 * scale;
+}
+T activated(T x, S p) {
+    auto z = conv(x, p + ".0");
+    auto slopes = weight(p + ".1.weight").reshape({1, -1, 1, 1});
+    return binary(z, slopes, [] __device__(float v, float s) { return v >= 0 ? v : v * s; });
+}
+T decode(T x, S p) {
+    x = activated(x, p + "0");
+    for (int i = 1; i <= 3; i++) {
+        S base = p + std::to_string(i) + ".";
+        auto z = x;
+        for (int j : {1, 3}) {
+            z = activated(z, base + "conv" + std::to_string(j));
+            z = cat({z.slice(1, 0, -64), activated(z.slice(1, -64), base + "conv" + std::to_string(j + 1))},
+                    1);
+        }
+        x = binary(x + conv(z, base + "conv5"), weight(base + "prelu.weight").reshape({1, -1, 1, 1}),
+                   [] __device__(float v, float s) { return v >= 0 ? v : v * s; });
+    }
+    return conv(x, p + "4");
+}
+T up_features(T x, S p, int steps) {
+    for (int i = 0; i < steps; i++) {
+        int h = x.size(2), w = x.size(3);
+        x = x.reshape({2, -1, 2, 2, h, w}).permute({0, 1, 4, 2, 5, 3}).reshape({2, -1, 2 * h, 2 * w});
+    }
+    for (int i = steps; i < steps + 5; i++)
+        x = activated(x, p + std::to_string(i));
+    x = conv(x, p + std::to_string(steps + 5));
+    auto bn = [&](S key) { return weight(p + std::to_string(steps + 6) + "." + key).reshape({1, -1, 1, 1}); };
+    return relu((x - bn("running_mean")) / (bn("running_var") + 1e-5).sqrt() * bn("weight") + bn("bias"));
+}
+T pyramid(T cost, T flow) {
+    int h = flow.size(2), w = flow.size(3);
+    auto points = coords(h, w) + seq(flow) * 2;
+    auto maps = cost.reshape({h * w, 1, h, w}) / 16;
+    std::vector<T> levels;
+    for (int i = 0; i < 4; i++) {
+        levels.push_back(lookup(maps, points, h, w));
+        if (i < 3) {
+            maps = maps.reshape({h * w, 1, maps.size(2) / 2, 2, maps.size(3) / 2, 2}).mean(5).mean(3);
+            points = points * .5;
+        }
+    }
+    return cat(levels, 1);
+}
+void refine(T &features, T &flow, T corr, bool low) {
+    S p = low ? "amt_update4_low." : "amt_update4_high.";
+    auto in = motion(low ? resize2(flow, .5) * .5 : flow, corr, p, true);
+    auto head = [&](T z, S layer) {
+        return conv(leaky_relu(conv(z, p + layer + ".0"), .1), p + layer + ".2");
+    };
+    auto hidden = head(cat({in, low ? resize2(features, .5) : features}, 1), "gru");
+    features = features + resize2(head(hidden, "feat_head"), low ? 2 : 1);
+    flow = flow + resize2(head(hidden, "flow_head"), low ? 2 : 1) * (low ? 2 : 1);
+}
+T channels(T x) {
+    return x.reshape({1, -1, x.size(2), x.size(3)});
+}
+// AMT decodes the initial field at quarter resolution, refines both
+// directions and combines three full-resolution warp candidates.
+T synthesize(T full, T image, const std::vector<T> &ctx, T cost, T middle, int scale) {
+    S init = "amt_init_decoder.", last = "amt_final_decoder.";
+    int h = image.size(2), w = image.size(3);
+    auto flow = resize2(cat({-middle, middle}, 0), .25) * .125;
+    auto features = up_features(ctx[1], init + "upsample.", 1);
+    auto small = resize2(image, .25);
+    auto x = decode(
+        cat({channels(warp(features, flow)), channels(flow), channels(small), channels(warp(small, flow))},
+            1),
+        init + "convblock.");
+    flow = channels(flow) + x.slice(1, 0, 4);
+    auto mask = x.slice(1, 4, 5), net = x.slice(1, 5);
+    auto lr = (resize2(flow, .5) * .5).chunk(2, 1);
+    auto corr = cat({pyramid(cost, lr[1]), pyramid(cost.transpose(1, 2), lr[0])}, 1);
+    refine(net, flow, corr, true);
+    refine(net, flow, resize2(corr, 2), false);
+    flow = resize2(flow, 4).reshape({2, 2, h, w}) * 4;
+    mask = resize2(mask, 4);
+    features = up_features(ctx[0], last + "upsample.", 2);
+    x = decode(cat({resize2(net, 4), channels(warp(features, flow)), channels(flow), mask, channels(image),
+                    channels(warp(image, flow))},
+                   1),
+               last + "convblock.");
+    int H = h * scale, W = w * scale;
+    auto blend = resize2(sigmoid(x.slice(1, 12, 15) + mask), scale).reshape({3, 1, H, W});
+    auto residual = resize2(x.slice(1, 15), scale).reshape({3, 3, H, W});
+    auto fields = resize2((x.slice(1, 0, 12).reshape({2, 3, 2, h, w}) + flow.reshape({2, 1, 2, h, w}))
+                              .reshape({6, 2, h, w}),
+                          scale) *
+                  scale;
+    auto warped =
+        warp(full.reshape({2, 1, 3, H, W}).expand({2, 3, 3, H, W}).reshape({6, 3, H, W}), fields).chunk(2, 0);
+    auto candidates = blend * warped[0] + (1 - blend) * warped[1] + residual;
+    auto delta = conv(activated(channels(candidates), "amt_comb_block"), "amt_comb_block.2");
+    return (candidates.mean(0, true) + delta + 1) * .5;
+}
+T midpoint(T full, int scale) {
+    auto image = resize2(full, 1.f / scale);
+    auto ctx = twins(image, "flow_estimator.context_encoder");
+    auto feats = seq(conv(twins(image, "flow_estimator.memory_encoder.feat_encoder")[1],
+                          "flow_estimator.memory_encoder.channel_convertor"))
+                     .chunk(2, 0);
+    auto cost = mm(feats[0], feats[1], true);
+    auto forward = optical_flow(cost, ctx[1].slice(0, 0, 1));
+    auto backward = optical_flow(cost.transpose(1, 2), ctx[1].slice(0, 1));
+    auto mid = midpoint_flow(cat({forward, backward}, 0));
+    return synthesize(full, image, ctx, cost, mid, scale);
+}
+using Byte = unsigned char;
+void filter(int width, int height) {
+    require(width > 0 && height > 0 && width <= 8192 && height <= 8192, "Invalid GIMM dimensions");
+    int scale = 1;
+    // Limit all-pairs attention and the full-resolution AMT decoder workspace.
+    size_t free_bytes, total_bytes;
+    GPU(cudaMemGetInfo(&free_bytes, &total_bytes));
+    // A 64x64 tile maps to 8x8 tokens, divisible by all correlation pyramid levels.
+    int budget = free_bytes >= (20ull << 30) ? 144 : free_bytes >= (10ull << 30) ? 96 : 48;
+    auto tiles = [](int size, int factor) { return std::max(2, (size + 64 * factor - 1) / (64 * factor)); };
+    while (tiles(width, scale) * tiles(height, scale) > budget)
+        scale *= 2;
+    int w = tiles(width, scale) * 64 * scale;
+    int h = tiles(height, scale) * 64 * scale;
+    int left = (w - width) / 2, top = (h - height) / 2;
+    std::vector<Byte> raw(width * height * 3), middle(raw.size());
+    auto rgb = device<Byte>(raw.size());
+    auto pixels = rgb.get();
+    _setmode(_fileno(stdin), _O_BINARY);
+    _setmode(_fileno(stdout), _O_BINARY);
+    auto write = [](const std::vector<Byte> &frame) {
+        require(fwrite(frame.data(), 1, frame.size(), stdout) == frame.size(), "Video encoder closed");
+    };
+    T previous;
+    int frames = 0;
+    for (;;) {
+        auto n = fread(raw.data(), 1, raw.size(), stdin);
+        if (!n && feof(stdin))
+            break;
+        require(n == raw.size(), "Incomplete GIMM frame");
+        GPU(cudaMemcpy(pixels, raw.data(), n, cudaMemcpyHostToDevice));
+        T current({1, 3, h, w});
+        auto dst = current.data();
+        each(
+            current.numel(), DEVICE {
+                int x = min(width - 1, max(0, i % w - left)), y = min(height - 1, max(0, i / w % h - top));
+                dst[i] = pixels[3 * (y * width + x) + i / (w * h)] * (2.f / 255) - 1;
+            });
+        if (frames) {
+            auto mid = midpoint(cat({previous, current}, 0), scale);
+            auto src = mid.data();
+            each(
+                width * height * 3, DEVICE {
+                    pixels[i] = __float2uint_rn(
+                        255 *
+                        __saturatef(src[i % 3 * h * w + (i / 3 / width + top) * w + i / 3 % width + left]));
+                });
+            GPU(cudaMemcpy(middle.data(), pixels, n, cudaMemcpyDeviceToHost));
+            write(middle);
+        }
+        write(raw);
+        previous = current;
+        fprintf(stderr, "frame %d\n", ++frames);
+    }
+    require(frames >= 2, "GIMM requires at least two frames");
+    write(raw);
+    require(fflush(stdout) == 0, "Video encoder closed");
+}
+} // namespace gimm
+extern "C" __declspec(dllexport) int gimm_flow_filter(const unsigned char *data, size_t bytes,
+                                                   const unsigned char *sintel, size_t sintel_bytes,
+                                                   int w, int h) {
+    using namespace gimm;
+    int status = 0;
+    blas = nullptr;
+    dnn = nullptr;
+    try {
+        cudaMemPool_t pool;
+        GPU(cudaDeviceGetDefaultMemPool(&pool, 0));
+        uint64_t threshold = UINT64_MAX;
+        GPU(cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &threshold));
+        DNN(cudnnCreate(&dnn));
+        require(cublasCreate(&blas) == CUBLAS_STATUS_SUCCESS, "cuBLAS initialization failed");
+        require((sintel != nullptr) == (sintel_bytes != 0), "Invalid FlowFormer input");
+        load(data, bytes, sintel ? Source::GimmOnly : Source::Combined);
+        if (sintel)
+            load(sintel, sintel_bytes, Source::Sintel);
+        filter(w, h);
+    } catch (const std::exception &e) {
+        fprintf(stderr, "GIMM: %s\n", e.what());
+        status = 1;
+    }
+    params.clear();
+    if (blas)
+        cublasDestroy(blas);
+    if (dnn)
+        cudnnDestroy(dnn);
+    return status;
+}

@@ -344,8 +344,8 @@ impl Studio {
                 .item(upscale_width, upscale)
                 .item(
                     button_width(t("보간 2×", "Interpolate 2×")),
-                    button("film-2x", t("보간 2×", "Interpolate 2×"), false)
-                        .tooltip(tip(t("FILM 프레임 보간 2×", "FILM frame interpolation 2×")))
+                    button("vfi-2x", t("보간 2×", "Interpolate 2×"), false)
+                        .tooltip(tip(tr!("{} 프레임 보간 2×", "{} frame interpolation 2×", self.cfg.vfi_model.name())))
                         .on_click(cx.listener(|s, _, _, cx| {
                             s.open_choice = None;
                             if let Err(e) = s.filter_video(false, cx) {

@@ -747,8 +747,8 @@ impl Studio {
                     [id, film::VSR_MODEL, "동영상 업스케일 video upscale"],
                     &terms,
                 ),
-                Some(Package::Film) => sidebar::matches_search(
-                    [id, "film_net_fp32.pt", "프레임 보간 frame interpolation"],
+                Some(Package::Vfi) => sidebar::matches_search(
+                    [id, film::FILM_FILE, film::GIMM_FILE, film::SINTEL_FILE, "프레임 보간 frame interpolation"],
                     &terms,
                 ),
                 Some(Package::Background) => sidebar::matches_search(
@@ -768,7 +768,7 @@ impl Studio {
                 && family.is_none_or(|f| f == editor.family);
             let name = match package {
                 Some(Package::Vsr) => "VSR".into(),
-                Some(Package::Film) => "FILM".into(),
+                Some(Package::Vfi) => "VFI".into(),
                 Some(Package::Background) => "BG".into(),
                 Some(Package::Upscalers) => t("업스케일", "Upscale").into(),
                 None => format!("{id}  ·  {}", items.len()),
@@ -779,7 +779,7 @@ impl Studio {
                         + usize::from(cat.upscale_files.is_empty())
                 }
                 Some(p) => self.video_installs[p as usize]
-                    .missing(&self.cfg.root, &editor.weights[p as usize]),
+                    .missing(&self.cfg, &editor.weights[p as usize]),
                 None => items
                     .iter()
                     .map(|key| self.cfg.missing_count(cat, key))

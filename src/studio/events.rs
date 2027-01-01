@@ -146,6 +146,7 @@ impl Studio {
                     )),
                     "vsr" => Some((t("Kandinsky 비디오 업스케일", "Kandinsky video upscale"), true)),
                     "esrgan" => Some((t("비디오 업스케일", "Video upscale"), true)),
+                    "gimm" => Some((t("GIMM 프레임 보간", "GIMM interpolation"), true)),
                     "film" => Some((t("FILM 프레임 보간", "FILM interpolation"), true)),
                     _ => None,
                 };

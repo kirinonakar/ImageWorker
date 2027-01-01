@@ -95,6 +95,10 @@ pub struct Config {
     /// Relative paths explicitly added (true) or hidden (false) in Prompt Enhance.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub enhance_files: BTreeMap<String, bool>,
+    #[serde(default)]
+    pub vfi_model: crate::film::Vfi,
+    #[serde(default)]
+    pub gimm_flowformer: crate::film::FlowFormer,
     /// Background model file name under RMBG. Empty selects the first installed model.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub background_model: String,
@@ -134,6 +138,8 @@ impl Default for Config {
             enhance_replace_system: false,
             enhance_files: BTreeMap::new(),
             background_model: String::new(),
+            vfi_model: Default::default(),
+            gimm_flowformer: Default::default(),
         }
     }
 }
@@ -142,6 +148,8 @@ impl Config {
         Box::new(Self {
             root: self.root.clone(),
             cuda: self.cuda.clone(),
+            vfi_model: self.vfi_model,
+            gimm_flowformer: self.gimm_flowformer,
             package_files: self.package_files.clone(),
             ..Default::default()
         })

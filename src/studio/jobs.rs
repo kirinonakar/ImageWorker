@@ -500,7 +500,7 @@ impl Studio {
         let input = self.active_video().cloned()
             .context(t("동영상을 열어주세요", "Open a video"))?;
         let (filter, status) = if !upscale {
-            (VideoFilter::Interpolate, t("FILM 준비 중…", "Preparing FILM…").into())
+            (VideoFilter::Interpolate, tr!("{} 준비 중…", "Preparing {}…", self.cfg.vfi_model.name()))
         } else if self.cfg.video_upscale.is_empty() {
             (VideoFilter::Upscale, t("Kandinsky VSR 준비 중…", "Preparing Kandinsky VSR…").into())
         } else {
@@ -515,7 +515,7 @@ impl Studio {
             ))?;
             (VideoFilter::Esrgan { path: model.path.clone(), scale }, tr!("{} 준비 중…", "Preparing {}…", display_name(id)))
         };
-        let suffix = filter.suffix();
+        let suffix = filter.suffix(&self.cfg);
         let format = self.video_output_format();
         let output = unique_path(self.cfg.output_dir().join(format!("iw_{}-{suffix}.{format}", file_stamp())));
         self.cancel.store(false, Ordering::Relaxed);

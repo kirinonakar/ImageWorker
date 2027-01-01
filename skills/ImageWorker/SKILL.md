@@ -82,7 +82,7 @@ Use `-i` for local input files. Replace `UPSCALER_ID` with an exact ID from the 
 - Background removal keeps the source size and transparency. Omit `-m` for the Studio selection or pass an ID with `available: true`, e.g. `-m rmbg3-int8`. See `missing` for required files. Output must be PNG.
 - Image upscaling requires `-m`. `--scale` sets the total factor up to 8 (0 or omitted uses native). Kandinsky ImageSR accepts 1, 2 or 4. `--vram` applies to diffusion upscalers.
 - Merge follows input order. Cut uses start and end times in seconds. Both write a new MP4.
-- Video upscaling preserves fps. Default Kandinsky VSR is fixed at 2x. Use `-m` from `video-upscalers` and `--scale` for per-frame alternatives. Interpolation uses FILM to double fps without model or scale options. Both support MP4, animated WebP, AVIF and GIF. Use MP4 to preserve audio. Set the output extension or use `--format` for automatic naming. Without either, the saved video format applies, defaulting to MP4.
+- Video upscaling preserves fps. Default Kandinsky VSR is fixed at 2x. Use `-m` from `video-upscalers` and `--scale` for per-frame alternatives. Interpolation uses the saved VFI model (FILM or GIMM) to double fps without model or scale options. Both support MP4, animated WebP, AVIF and GIF. Use MP4 to preserve audio. Set the output extension or use `--format` for automatic naming. Without either, the saved video format applies, defaulting to MP4.
 
 ## Output
 

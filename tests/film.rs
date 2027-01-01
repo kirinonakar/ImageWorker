@@ -49,3 +49,62 @@ fn film_weights_follow_the_selected_root() -> Result<()> {
     assert_eq!(film::find_weights(&root)?, preferred);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires CUDA 13, cuDNN 9, release iw-sr.dll and IW_GIMM_WEIGHTS"]
+fn gimm_translates_texture_and_preserves_originals() -> Result<()> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let weights = std::env::var("IW_GIMM_WEIGHTS")?;
+    for external in [false, true] {
+        let mut command = imageworker::cuda::command(
+            env!("CARGO_BIN_EXE_iw").as_ref(),
+            std::path::Path::new(""),
+        )?;
+        command.arg("gimm-worker").arg(&weights);
+        if external {
+            command.arg("--sintel").arg(
+                std::path::Path::new(&weights).with_file_name("flowformer_sintel_fp32.safetensors"),
+            );
+        }
+        let mut child = command
+            .args(["224", "150"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let frame = |shift: usize| -> Vec<u8> {
+            (0..224 * 150 * 3)
+                .map(|i| {
+                    let x = i / 3 % 224 + shift;
+                    let y = i / 3 / 224;
+                    (((x / 8 * 137) ^ (y / 8 * 61) ^ (x / 16 * y / 16 * 23)) % 256) as u8
+                })
+                .collect()
+        };
+        let (start, mid, end) = (frame(0), frame(8), frame(16));
+        let mut stdin = child.stdin.take().unwrap();
+        let input = [start.as_slice(), end.as_slice()].concat();
+        let writer = std::thread::spawn(move || stdin.write_all(&input));
+        let result = child.wait_with_output()?;
+        writer.join().unwrap()?;
+        assert!(result.status.success());
+        let frames: Vec<_> = result.stdout.chunks(start.len()).collect();
+        assert_eq!(frames.len(), 4);
+        assert_eq!(frames[0], start);
+        assert_eq!(frames[2], end);
+        assert_eq!(frames[3], end);
+        let error = |data: &[u8]| -> u64 {
+            data.iter()
+                .zip(&mid)
+                .map(|(a, b)| a.abs_diff(*b) as u64)
+                .sum()
+        };
+        let blend: Vec<_> = start
+            .iter()
+            .zip(&end)
+            .map(|(a, b)| a.midpoint(*b))
+            .collect();
+        assert!(error(frames[1]) < error(&blend));
+    }
+    Ok(())
+}

@@ -31,7 +31,7 @@ const SOURCES: [(&str, &str, &str); 3] = [
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Package {
     Vsr,
-    Film,
+    Vfi,
     Background,
     Upscalers,
 }
@@ -39,7 +39,7 @@ pub(super) enum Package {
 #[derive(Clone)]
 pub(super) struct Weight {
     pub(super) key: String,
-    rmbg3_variant: bool,
+    variant: bool,
     title: &'static str,
     path: PathBuf,
     size: u64,
@@ -47,13 +47,24 @@ pub(super) struct Weight {
     hash: &'static str,
 }
 
+impl Weight {
+    fn inactive(&self, (model, flow): (film::Vfi, film::FlowFormer)) -> bool {
+        match self.key.as_str() {
+            film::FILM_FILE => model != film::Vfi::Film,
+            film::GIMM_FILE => model != film::Vfi::Gimm,
+            film::SINTEL_FILE => model != film::Vfi::Gimm || flow != film::FlowFormer::Sintel,
+            _ => false,
+        }
+    }
+}
+
 impl Package {
-    pub(super) const ALL: [Self; 4] = [Self::Vsr, Self::Film, Self::Background, Self::Upscalers];
+    pub(super) const ALL: [Self; 4] = [Self::Vsr, Self::Vfi, Self::Background, Self::Upscalers];
 
     pub(super) fn name(self) -> &'static str {
         match self {
             Self::Vsr => "Kandinsky VSR 2×",
-            Self::Film => "FILM 2×",
+            Self::Vfi => "VFI 2×",
             Self::Background => "Background Removal",
             Self::Upscalers => t("업스케일 모델", "Upscale models"),
         }
@@ -67,7 +78,7 @@ impl Package {
                 .into_iter()
                 .zip(SOURCES)
                 .map(|((folder, name, size), (title, remote, hash))| Weight {
-                    rmbg3_variant: false,
+                    variant: false,
                     title,
                     key: film::vsr_key(folder, name),
                     path: cfg.package_path(&film::vsr_key(folder, name)),
@@ -85,21 +96,37 @@ impl Package {
                     ModelKind::Rmbg => (884_878_856, "566ed80c3d95f87ada6864d4cbe2290a1c5eb1c7bb0b123e984f60f76b02c3a7"),
                     ModelKind::BiRefNet => (885_082_437, "11341a6a1c12646627e8d28da025bfec8aad027929d377cbe8fd4759636cc77c"),
                 };
-                Weight { rmbg3_variant: kind.diffusion(), title, key: kind.key(), path: cfg.package_path(&kind.key()), size, hash, url: None }
+                Weight { variant: kind.diffusion(), title, key: kind.key(), path: cfg.package_path(&kind.key()), size, hash, url: None }
             }).chain([
-                Weight { rmbg3_variant: false, title: "RMBG 3.0 · Qwen3-VL 4B", key: background::ENCODER.into(), path: cfg.package_path(background::ENCODER),
+                Weight { variant: false, title: "RMBG 3.0 · Qwen3-VL 4B", key: background::ENCODER.into(), path: cfg.package_path(background::ENCODER),
                     size: 4_858_559_240, hash: "32de113cbf8282b02cbff0794b637b9d6676da09314a1db5a30bcea9bf4ee01c", url: None },
-                Weight { rmbg3_variant: false, title: "RMBG 3.0 · FLUX.2 VAE", key: background::VAE.into(), path: cfg.package_path(background::VAE),
+                Weight { variant: false, title: "RMBG 3.0 · FLUX.2 VAE", key: background::VAE.into(), path: cfg.package_path(background::VAE),
                     size: 336_213_556, hash: "d64f3a68e1cc4f9f4e29b6e0da38a0204fe9a49f2d4053f0ec1fa1ca02f9c4b5", url: None },
             ]).collect(),
-            Self::Film => vec![Weight {
-                rmbg3_variant: false,
-                title: t("프레임 보간", "Frame interpolation"),
+            Self::Vfi => vec![Weight {
+                variant: false,
+                title: "FILM",
                 key: film::FILM_FILE.into(),
                 path: cfg.package_path(film::FILM_FILE),
                 size: film::FILM_BYTES,
                 url: Some(FILM_URL.into()),
                 hash: film::FILM_SHA256,
+            }, Weight {
+                variant: false,
+                title: "GIMM-F FP32",
+                key: film::GIMM_FILE.into(),
+                path: cfg.package_path(film::GIMM_FILE),
+                size: film::GIMM_BYTES,
+                url: None,
+                hash: film::GIMM_SHA256,
+            }, Weight {
+                variant: false,
+                title: "GIMM · FlowFormer Sintel FP32",
+                key: film::SINTEL_FILE.into(),
+                path: cfg.package_path(film::SINTEL_FILE),
+                size: film::SINTEL_BYTES,
+                url: None,
+                hash: film::SINTEL_SHA256,
             }],
         };
         for file in &mut files {
@@ -238,12 +265,12 @@ fn download(
     Ok(())
 }
 
-fn missing_count(files: &[Weight], mut missing: impl FnMut(usize, &Weight) -> bool) -> usize {
+fn missing_count(files: &[Weight], model: (film::Vfi, film::FlowFormer), mut missing: impl FnMut(usize, &Weight) -> bool) -> usize {
     let mut count = 0;
     let mut needs_variant = None;
     for (i, file) in files.iter().enumerate() {
-        let absent = missing(i, file);
-        if file.rmbg3_variant {
+        let absent = !file.inactive(model) && missing(i, file);
+        if file.variant {
             *needs_variant.get_or_insert(true) &= absent;
         } else {
             count += usize::from(absent);
@@ -256,6 +283,7 @@ fn run(
     root: &Path,
     files: &[Weight],
     install: bool,
+    model: (film::Vfi, film::FlowFormer),
     stop: &AtomicBool,
     mut report: impl FnMut(String, &[bool]),
 ) -> Result<String> {
@@ -307,7 +335,7 @@ fn run(
             report(status(action, size), &bad);
         }
     }
-    Ok(if missing_count(files, |i, _| bad[i]) > 0 {
+    Ok(if missing_count(files, model, |i, _| bad[i]) > 0 {
         t(
             "누락되거나 손상된 파일이 있습니다",
             "Missing or damaged files",
@@ -336,8 +364,8 @@ impl Install {
         }
     }
 
-    pub(super) fn missing(&self, root: &Path, files: &[Weight]) -> usize {
-        missing_count(files, |i, f| self.state(root, i, &f.path, f.size).is_some())
+    pub(super) fn missing(&self, cfg: &Config, files: &[Weight]) -> usize {
+        missing_count(files, (cfg.vfi_model, cfg.gimm_flowformer), |i, f| self.state(&cfg.root, i, &f.path, f.size).is_some())
     }
 }
 
@@ -368,9 +396,10 @@ impl Studio {
         };
         let (tx, rx) = async_channel::unbounded();
         let files = package.files(&self.cfg);
+        let model = (self.cfg.vfi_model, self.cfg.gimm_flowformer);
         thread::spawn(move || {
             let mut bad = Vec::new();
-            let result = run(&root, &files, install, &stop, |msg, flags| {
+            let result = run(&root, &files, install, model, &stop, |msg, flags| {
                 bad = flags.to_vec();
                 if tx.send_blocking((msg, bad.clone())).is_err() {
                     stop.store(true, Ordering::Relaxed);
@@ -426,6 +455,57 @@ impl Studio {
             "파일명을 눌러 모델 폴더에서 선택하세요. 자동을 누르면 기본 경로로 돌아갑니다.",
             "Click a filename to choose a file in the model folder. Auto restores default lookup.",
         )));
+        if package == Package::Vfi {
+            use film::{FlowFormer, Vfi};
+            let ready = |model, flow| {
+                !pending && job.stop.is_none() && files.iter().enumerate().all(|(i, f)| {
+                    f.inactive((model, flow)) || job.state(root, i, &f.path, f.size).is_none()
+                })
+            };
+            let mut choices = row().flex_none();
+            for model in [Vfi::Film, Vfi::Gimm] {
+                let choice = button(model.key(), model.name(), self.cfg.vfi_model == model).w(px(150.));
+                let flow = if model == Vfi::Gimm && !ready(model, self.cfg.gimm_flowformer) {
+                    FlowFormer::Embedded
+                } else {
+                    self.cfg.gimm_flowformer
+                };
+                choices = if ready(model, flow) {
+                    choices.child(choice.on_click(cx.listener(move |s, _, _, cx| {
+                        s.cfg.vfi_model = model;
+                        s.cfg.gimm_flowformer = flow;
+                        s.video_installs[Package::Vfi as usize].message.clear();
+                        s.schedule_save(cx);
+                        cx.notify();
+                    })))
+                } else {
+                    choices.child(choice.opacity(0.5).cursor_default())
+                };
+            }
+            panel = panel
+                .child(label(t("프레임 보간에 사용할 모델 · 자동 저장", "Interpolation model · Saved automatically")))
+                .child(choices);
+            if self.cfg.vfi_model == Vfi::Gimm {
+                let mut sources = row().flex_none().flex_wrap();
+                for (id, flow, title) in [
+                    ("flow-embedded", FlowFormer::Embedded, t("내장", "Embedded")),
+                    ("flow-sintel", FlowFormer::Sintel, t("외장 (Sintel)", "External (Sintel)")),
+                ] {
+                    let choice = button(id, title, self.cfg.gimm_flowformer == flow).w(px(150.));
+                    sources = if ready(Vfi::Gimm, flow) {
+                        sources.child(choice.on_click(cx.listener(move |s, _, _, cx| {
+                            s.cfg.gimm_flowformer = flow;
+                            s.video_installs[Package::Vfi as usize].message.clear();
+                            s.schedule_save(cx);
+                            cx.notify();
+                        })))
+                    } else {
+                        sources.child(choice.opacity(0.5).cursor_default())
+                    };
+                }
+                panel = panel.child(label("FlowFormer")).child(sources);
+            }
+        }
         if package == Package::Background {
             use background::ModelKind;
             let selected = ModelKind::selected(&self.cfg);
@@ -447,12 +527,12 @@ impl Studio {
                 .child(choices);
         }
         let has_variant = files.iter().enumerate().any(|(i, f)| {
-            f.rmbg3_variant && job.state(root, i, &f.path, f.size).is_none()
+            f.variant && job.state(root, i, &f.path, f.size).is_none()
         });
         let mut needed = 0;
         for (i, file) in files.iter().enumerate() {
             let state = job.state(root, i, &file.path, file.size);
-            let optional = file.rmbg3_variant && has_variant && !file.path.exists();
+            let optional = (file.inactive((self.cfg.vfi_model, self.cfg.gimm_flowformer)) || (file.variant && has_variant)) && !file.path.exists();
             if state.is_some() && file.url.is_some() {
                 needed += file.size;
             }
@@ -516,6 +596,10 @@ impl Studio {
         }
         let can_download = needed > 0;
         panel
+            .when(package == Package::Vfi, |p| {
+                p.child(label(t("외장 모드에서만 FlowFormer Sintel 파일이 필요합니다.",
+                    "Only external mode requires the FlowFormer Sintel file.")))
+            })
             .when(package == Package::Background, |p| {
                 p.child(label(t("RMBG 3.0은 한 가지 버전과 Qwen3-VL 4B, FLUX.2 VAE가 필요합니다.",
                     "RMBG 3.0 requires one variant, Qwen3-VL 4B and FLUX.2 VAE.")))
@@ -570,8 +654,8 @@ mod tests {
         let mut cfg = super::Config { root: dir.path().into(), ..Default::default() };
         let film = dir.path().join("film_net_fp32.pt");
         std::fs::write(&film, [])?;
-        assert_eq!(Package::Film.files(&cfg)[0].path, film);
-        for package in [Package::Vsr, Package::Film, Package::Background] {
+        assert_eq!(Package::Vfi.files(&cfg)[0].path, film);
+        for package in [Package::Vsr, Package::Vfi, Package::Background] {
             let defaults = package.files(&cfg);
             for (i, file) in defaults.iter().enumerate() {
                 let value = format!("custom/{i}");
@@ -587,17 +671,36 @@ mod tests {
     }
 
     #[test]
+    fn vfi_checks_weights_for_the_selected_flow_source() {
+        use super::film::{FlowFormer, Vfi, FILM_FILE, GIMM_FILE, SINTEL_FILE};
+        let files = Package::Vfi.files(&super::Config::default());
+        assert_eq!(files.len(), 3);
+        let missing = |model, available: &[&str]| {
+            missing_count(&files, (model, FlowFormer::Sintel), |_, f| !available.contains(&f.key.as_str()))
+        };
+        assert_eq!(missing(Vfi::Film, &[FILM_FILE]), 0);
+        assert_eq!(missing(Vfi::Film, &[GIMM_FILE, SINTEL_FILE]), 1);
+        assert_eq!(missing(Vfi::Gimm, &[FILM_FILE]), 2);
+        assert_eq!(missing(Vfi::Gimm, &[FILM_FILE, GIMM_FILE]), 1);
+        assert_eq!(missing(Vfi::Gimm, &[SINTEL_FILE]), 1);
+        assert_eq!(missing(Vfi::Gimm, &[GIMM_FILE, SINTEL_FILE]), 0);
+        let embedded = (Vfi::Gimm, FlowFormer::Embedded);
+        assert_eq!(missing_count(&files, embedded, |_, f| f.key != GIMM_FILE), 0);
+        assert_eq!(missing_count(&files, embedded, |_, f| f.key == GIMM_FILE), 1);
+    }
+
+    #[test]
     fn one_rmbg3_variant_satisfies_the_group() {
         let files = Package::Background.files(&super::Config::default());
-        let variants: Vec<_> = files.iter().filter(|f| f.rmbg3_variant).collect();
+        let variants: Vec<_> = files.iter().filter(|f| f.variant).collect();
         assert_eq!(variants.len(), 3);
-        assert_eq!(missing_count(&files, |_, f| f.rmbg3_variant), 1);
+        assert_eq!(missing_count(&files, Default::default(), |_, f| f.variant), 1);
         for installed in variants {
-            assert_eq!(missing_count(&files, |_, f| {
-                f.rmbg3_variant && f.path != installed.path
+            assert_eq!(missing_count(&files, Default::default(), |_, f| {
+                f.variant && f.path != installed.path
             }), 0);
         }
-        assert_eq!(missing_count(&files, |_, f| !f.rmbg3_variant), 4);
+        assert_eq!(missing_count(&files, Default::default(), |_, f| !f.variant), 4);
     }
 
     #[test]
@@ -630,6 +733,7 @@ mod tests {
             dir.path(),
             &Package::Vsr.files(&super::Config { root: dir.path().into(), ..Default::default() }),
             false,
+            Default::default(),
             &AtomicBool::new(false),
             |_, flags| bad = flags.to_vec(),
         )?;

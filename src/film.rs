@@ -46,6 +46,71 @@ pub fn is_video(path: &Path) -> bool {
 pub const FILM_BYTES: u64 = 137_905_674;
 pub const FILM_SHA256: &str = "10aadc0d25ad586e3af7dd7703f75ec1186fbfe2e11c0d219d30ecfe2db10aa3";
 
+pub const SINTEL_FILE: &str = "etcs/flowformer_sintel_fp32.safetensors";
+pub const SINTEL_BYTES: u64 = 64_932_100;
+pub const SINTEL_SHA256: &str = "09beaae9b20b924881da175993d0e59535e88beec87363c3a1164184bb914310";
+
+pub const GIMM_FILE: &str = "etcs/gimmvfi_f_arb_lpips_fp32.safetensors";
+pub const GIMM_BYTES: u64 = 122_632_368;
+pub const GIMM_SHA256: &str = "d4da52e7eb636987e0b11c7697bcd35ac4d2172d0227df425e23c1db740fce52";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Vfi {
+    #[default]
+    Film,
+    Gimm,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FlowFormer {
+    Embedded,
+    #[default]
+    Sintel,
+}
+
+impl Vfi {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Film => "FILM",
+            Self::Gimm => "GIMM",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Film => FILM_FILE,
+            Self::Gimm => GIMM_FILE,
+        }
+    }
+}
+
+fn verified_checkpoint(path: &Path, name: &str, size: u64, hash: &str) -> Result<Vec<u8>> {
+    use sha2::{Digest, Sha256};
+    ensure!(path.metadata()?.len() == size, "Invalid {name} checkpoint size: {}", path.display());
+    let data = std::fs::read(path)?;
+    let digest: String = Sha256::digest(&data).iter().map(|b| format!("{b:02x}")).collect();
+    ensure!(digest == hash, "Unexpected {name} checkpoint: {}", path.display());
+    Ok(data)
+}
+
+pub fn gimm_worker(weights: &Path, sintel: Option<&Path>, width: i32, height: i32) -> Result<()> {
+    let data = verified_checkpoint(weights, "GIMM-F", GIMM_BYTES, GIMM_SHA256)?;
+    let flow = sintel
+        .map(|path| verified_checkpoint(path, "FlowFormer Sintel", SINTEL_BYTES, SINTEL_SHA256))
+        .transpose()?;
+    let (ptr, len) = flow.as_ref().map_or((std::ptr::null(), 0), |v| (v.as_ptr(), v.len()));
+    let lib = crate::upscale::sr_library()?;
+    type Filter = unsafe extern "C" fn(*const u8, usize, *const u8, usize, i32, i32) -> i32;
+    let filter = unsafe { lib.get::<Filter>(b"gimm_flow_filter")? };
+    let status = unsafe {
+        filter(data.as_ptr(), data.len(), ptr, len, width, height)
+    };
+    ensure!(status == 0, "GIMM failed");
+    Ok(())
+}
+
 pub fn worker(weights: &Path, width: i32, height: i32) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
     if std::env::var("IW_FILM_CUDNN").as_deref() != Ok("0") {
@@ -72,7 +137,6 @@ pub fn worker(weights: &Path, width: i32, height: i32) -> Result<()> {
 // The optional DLL may decline before reading stdin. Once it consumes a
 // frame, errors must abort the job rather than silently dropping frames.
 fn accelerated_worker(weights: &Path, width: i32, height: i32) -> Result<i32> {
-    use sha2::{Digest, Sha256};
     ensure!((1..=8192).contains(&width) && (1..=8192).contains(&height), "Invalid FILM dimensions");
     let pixels = (width as u64).next_multiple_of(64) * (height as u64).next_multiple_of(64);
     let free = crate::sysmon::available_vram().unwrap_or_default();
@@ -80,12 +144,7 @@ fn accelerated_worker(weights: &Path, width: i32, height: i32) -> Result<i32> {
     let lib = crate::upscale::sr_library()?;
     type Filter = unsafe extern "C" fn(*const u8, usize, i32, i32) -> i32;
     let filter = unsafe { lib.get::<Filter>(b"film_filter")? };
-    ensure!(weights.metadata()?.len() == FILM_BYTES, "Invalid FILM size");
-    let data = std::fs::read(weights)?;
-    ensure!(
-        Sha256::digest(&data).iter().map(|b| format!("{b:02x}")).collect::<String>() == FILM_SHA256,
-        "Unexpected FILM checkpoint"
-    );
+    let data = verified_checkpoint(weights, "FILM", FILM_BYTES, FILM_SHA256)?;
     Ok(unsafe { filter(data.as_ptr(), data.len(), width, height) })
 }
 
@@ -178,7 +237,7 @@ fn probe(input: &Path, fps_multiplier: u64, stop: &AtomicBool) -> Result<Video> 
         })
         .context("Invalid video frame rate")?;
     let rate = format!("{}/{d}", u64::from(n) * fps_multiplier);
-    // FILM doubles the output rate but reports input frame counts.
+    // Interpolation doubles the output rate but reports input frame counts.
     let exact = video["nb_frames"].as_str()
         .and_then(|n| n.parse::<u64>().ok())
         .filter(|&n| n > 0)
@@ -302,9 +361,10 @@ pub enum VideoFilter {
 }
 
 impl VideoFilter {
-    pub fn suffix(&self) -> &'static str {
+    pub fn suffix(&self, cfg: &crate::Config) -> &'static str {
         match self {
             Self::Upscale => "vsr2x",
+            Self::Interpolate if cfg.vfi_model == Vfi::Gimm => "gimm2x",
             Self::Interpolate => "film2x",
             Self::Esrgan { .. } => "esrgan",
         }
@@ -356,11 +416,21 @@ pub fn interpolate(
     stop: &AtomicBool,
     progress: impl FnMut(String) -> bool + Send,
 ) -> Result<FilterOutput> {
-    let weights = cfg.package_path(FILM_FILE);
-    ensure!(weights.is_file(), "Missing FILM model: {}", weights.display());
+    let model = cfg.vfi_model;
+    let weights = cfg.package_path(model.key());
+    ensure!(weights.is_file(), "Missing {} model: {}", model.name(), weights.display());
     let mut cmd = crate::cuda::command(exe, &cfg.cuda)?;
-    cmd.arg("film-worker").arg(weights);
-    run_filter(cmd, input, output, "film", stop, progress)
+    let stage = match model {
+        Vfi::Film => "film",
+        Vfi::Gimm => "gimm",
+    };
+    cmd.arg(format!("{stage}-worker")).arg(weights);
+    if model == Vfi::Gimm && cfg.gimm_flowformer == FlowFormer::Sintel {
+        let sintel = cfg.package_path(SINTEL_FILE);
+        ensure!(sintel.is_file(), "Missing GIMM FlowFormer Sintel model: {}", sintel.display());
+        cmd.arg("--sintel").arg(sintel);
+    }
+    run_filter(cmd, input, output, stage, stop, progress)
 }
 
 pub const VSR_MODEL: &str = "Kandinsky-6.0-VSR-2.0-distilled2steps-Q8_0.gguf";
@@ -424,7 +494,7 @@ fn run_filter(
         .and_then(crate::media::video_format)
         .context("Expected .mp4, .webp, .avif or .gif video output")?;
     let scale = if stage == "vsr" { 2 } else { 1 };
-    let multiplier = if stage == "film" { 2 } else { 1 };
+    let multiplier = if matches!(stage, "film" | "gimm") { 2 } else { 1 };
     let mut frames = None;
     let video = if animated(input) {
         let clip = Animation::open(input, u32::MAX)?;
@@ -697,6 +767,29 @@ fn run_filter(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vfi_selection_survives_save_and_job_snapshot() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = crate::Config::default();
+        cfg.root = dir.path().into();
+        let mut legacy = serde_json::to_value(&cfg)?;
+        legacy.as_object_mut().unwrap().remove("vfi_model");
+        legacy.as_object_mut().unwrap().remove("gimm_flowformer");
+        let old: crate::Config = serde_json::from_value(legacy)?;
+        assert_eq!(old.vfi_model, Vfi::Film);
+        assert_eq!(old.gimm_flowformer, FlowFormer::Sintel);
+        assert_eq!(VideoFilter::Interpolate.suffix(&old), "film2x");
+        cfg.vfi_model = Vfi::Gimm;
+        cfg.gimm_flowformer = FlowFormer::Embedded;
+        cfg.save_to(dir.path())?;
+        let job = crate::Config::read_from(dir.path())?.video_config();
+        assert_eq!(job.vfi_model, Vfi::Gimm);
+        assert_eq!(job.gimm_flowformer, FlowFormer::Embedded);
+        assert_eq!(job.package_path(job.vfi_model.key()), dir.path().join(GIMM_FILE));
+        assert_eq!(VideoFilter::Interpolate.suffix(&job), "gimm2x");
+        Ok(())
+    }
 
     #[test]
     fn duration_fallback_uses_input_rate_and_rejects_invalid_durations() {

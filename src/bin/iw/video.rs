@@ -218,7 +218,7 @@ impl VideoArgs {
         } else {
             let format = requested.or_else(|| imageworker::media::video_format(&cfg.video_format)).unwrap_or("mp4");
             self.output_dir.clone().unwrap_or_else(|| cfg.output_dir())
-                .join(format!("iw_{}-{}.{format}", file_stamp(), filter.suffix()))
+                .join(format!("iw_{}-{}.{format}", file_stamp(), filter.suffix(cfg)))
         };
         let output = std::path::absolute(output)?;
         let mut job = VideoJob {
