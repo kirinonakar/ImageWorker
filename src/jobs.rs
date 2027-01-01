@@ -110,6 +110,7 @@ pub struct TextJob {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub region: Option<[f32; 4]>,
     pub llm_path: PathBuf,
+    /// Empty for the tokenizer embedded in a Gemma 4 Unified checkpoint.
     pub tokenizer: PathBuf,
     pub vram: f64,
     pub prompt: String,

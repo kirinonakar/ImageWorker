@@ -350,6 +350,11 @@ impl Studio {
                 !cat.enhance_models.iter().any(|r| r.value.eq_ignore_ascii_case(path)),
                 t("이미 등록된 파일입니다", "File already added")
             );
+            ensure!(
+                !Catalog::ltx_gemma(std::path::Path::new(path)),
+                t("LTX 2.5용 인코더입니다. 확장에는 gemma4_12b_int8_convrot.safetensors를 선택하세요.",
+                  "LTX 2.5 encoder. For Enhance, choose gemma4_12b_int8_convrot.safetensors.")
+            );
             cfg.enhance_files.insert(path.clone(), true);
         }
         if let Some(id) = old {
@@ -561,13 +566,14 @@ impl Studio {
                         }
                     }))),
         ).child(label(t(
-            "파일명을 눌러 호환되는 Qwen3.5 9B 모델로 변경하세요. 제거해도 파일은 유지됩니다.",
-            "Click a filename to choose a compatible Qwen3.5 9B model. Removing it keeps the file.",
+            "파일명을 눌러 호환되는 Qwen3.5 9B 또는 Gemma 4 12B 모델로 변경하세요. 제거해도 파일은 유지됩니다.",
+            "Click a filename to choose a compatible Qwen3.5 9B or Gemma 4 12B model. Removing it keeps the file.",
         )));
         if cat.enhance_models.is_empty() {
             form = form.child(label(t("설치된 모델 없음", "No installed models")));
         }
         let active = cat.enhance_choice(&editor.enhance_model);
+        let embedded = active.is_some_and(|r| Catalog::embedded_tokenizer(std::path::Path::new(&r.value)));
         for (i, file) in cat.enhance_models.iter().enumerate() {
             let id = file.value.clone();
             let selected = active.is_some_and(|r| r.value == id);
@@ -616,8 +622,8 @@ impl Studio {
             )))
             .child(
                 row()
-                    .child(availability(cat.moss_tokenizer.is_some()))
-                    .child(label("tokenizer_qwen3.5.json")),
+                    .child(availability(embedded || cat.moss_tokenizer.is_some()))
+                    .child(label(if embedded { t("Gemma 4 내장 토크나이저", "Built-in Gemma 4 tokenizer") } else { "tokenizer_qwen3.5.json" })),
             );
         form
     }
@@ -747,7 +753,7 @@ impl Studio {
                 list = list.child(item);
             }
         }
-        let aliases = "Prompt Enhance 프롬프트 확장 향상 Qwen3.5";
+        let aliases = "Prompt Enhance 프롬프트 확장 향상 Qwen3.5 Gemma4 Gemma 4 12B";
         let show_entry = sidebar::matches_search([aliases], &terms)
             || cat.enhance_models.iter().any(|r| {
                 sidebar::matches_search([aliases, &r.value, &r.expected], &terms)
@@ -769,8 +775,9 @@ impl Studio {
                 })
             })
             .when(show_entry, |d| {
-                let ready = cat.moss_tokenizer.is_some()
-                    && cat.enhance_choice(&editor.enhance_model).is_some();
+                let ready = cat.enhance_choice(&editor.enhance_model).is_some_and(|r| {
+                    cat.moss_tokenizer.is_some() || Catalog::embedded_tokenizer(std::path::Path::new(&r.value))
+                });
                 d.child(
                     model_list_item(
                         "prompt-enhance",

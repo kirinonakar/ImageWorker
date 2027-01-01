@@ -76,14 +76,16 @@ impl Catalog {
                 }
             }
         }
-        // These encoders share the native Qwen3.5 decoder, vision tower and tokenizer.
+        // Keep Qwen first for existing automatic selections.
         for (prefix, label) in [
             (MOSS_LLM, "MOSS Image · Qwen3.5 9B INT8"),
             ("qwen3.5_9b_flux3_prompt_upsampler_w4a8", "FLUX.3 · W4A8"),
             ("p-h3-image_prompt_upsampler_w4a8", "P-H3 Image · W4A8"),
+            (super::GEMMA_ENHANCE, "Gemma 4 12B · INT8 ConvRot"),
         ] {
             for (name, path) in &parts {
                 if name.starts_with(prefix)
+                    && (prefix != super::GEMMA_ENHANCE || name.ends_with(".safetensors"))
                     && (name.ends_with(".safetensors") || name.ends_with(".gguf"))
                     && (path.starts_with(root.join("text_encoders")) || path.starts_with(root.join("clip")))
                 {
@@ -106,7 +108,7 @@ impl Catalog {
                 continue;
             }
             let path = Path::new(id);
-            let supported = path.extension().and_then(|ext| ext.to_str())
+            let supported = !Catalog::ltx_gemma(path) && path.extension().and_then(|ext| ext.to_str())
                 .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "gguf" | "safetensors"));
             cat.enhance_models.push(crate::ModelFile {
                 key: "llm_path".into(),

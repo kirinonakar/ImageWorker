@@ -1,0 +1,307 @@
+diff --git a/src/conditioning/llm_conditioner.cpp b/src/conditioning/llm_conditioner.cpp
+--- a/src/conditioning/llm_conditioner.cpp
++++ b/src/conditioning/llm_conditioner.cpp
+@@ -112,7 +112,7 @@
+ struct LLMEmbedder : public Conditioner {
+     bool supports_prompt_formatting() const override { return true; }
+ 
+-    bool supports_text_generation() const override { return llm && llm->config.has_lm_head; }
++    bool supports_text_generation() const override { return llm && (llm->config.has_lm_head || llm->config.arch == LLM::LLMArch::GEMMA4_12B); }
+ 
+     std::string generate_text(int n_threads, const TextGenerationParams& params) override {
+         if (!supports_text_generation()) {
+@@ -124,7 +124,50 @@
+         // never parsed as image markup. Each selected picture is encoded once.
+         LLM::PromptTokens prepared;
+         std::string chat;
+-        if (!params.images.empty()) {
++        const bool gemma = arch == LLM::LLMArch::GEMMA4_12B;
++        if (gemma) {
++            auto append = [&](const std::string& text) {
++                std::vector<int> ids;
++                if (!tokenizer->encode(text, ids, nullptr))
++                    throw std::runtime_error("Failed to tokenize Gemma 4 prompt");
++                prepared.tokens.insert(prepared.tokens.end(), ids.begin(), ids.end());
++                prepared.expanded_length += static_cast<int>(ids.size());
++            };
++            append("<bos>");
++            if (!params.system_prompt.empty()) append("<|turn>system\n" + params.system_prompt + "<turn|>\n");
++            append("<|turn>user\n");
++            for (size_t i = 0; i < params.images.size(); ++i) {
++                if (params.check_cancelled) params.check_cancelled();
++                const auto& source = params.images[i];
++                if (!llm->model.unified_vision || source.empty() || source.dim() != 4 ||
++                    source.shape()[2] != 3 || source.shape()[3] != 1)
++                    throw std::runtime_error("Gemma 4 Enhance requires unified vision weights and RGB inputs");
++                append("Picture " + std::to_string(i+1) + ": <|image>");
++                const auto width = source.shape()[0], height = source.shape()[1];
++                const double scale = std::sqrt(256.0 / (double(width) * height));
++                const int cols = std::clamp(int(width * scale), 1, 256);
++                const int rows = std::clamp(int(height * scale), 1, 256);
++                const int w = cols * 48, h = rows * 48;
++                auto rgb = sd::ops::interpolate(source, {w, h, 3, 1}, sd::ops::InterpolateMode::Bicubic, false, true);
++                // Each row contains a flattened 48x48 RGB patch and two factorized position indices.
++                sd::Tensor<float> patches({6914, cols * rows});
++                for (int p = 0; p < cols * rows; ++p) {
++                    const int x = p % cols, y = p / cols;
++                    for (int j = 0; j < 48 * 48; ++j)
++                        for (int c = 0; c < 3; ++c)
++                            patches[p*6914 + 3*j + c] = std::clamp(rgb[c*w*h + (48*y+j/48)*w + 48*x+j%48], 0.f, 1.f);
++                    patches[p*6914+6912] = 2*x;
++                    patches[p*6914+6913] = 2*y+1;
++                }
++                prepared.image_embeds.emplace_back(prepared.expanded_length, std::move(patches));
++                prepared.tokens.push_back(0);
++                prepared.expanded_length += cols * rows;
++                append("<image|>\n");
++            }
++            append(params.prompt + "<turn|>\n<|turn>model\n<|channel>thought\n<channel|>");
++            if (prepared.expanded_length > 8192)
++                throw std::runtime_error("Gemma 4 Enhance input exceeds 8192 tokens");
++        } else if (!params.images.empty()) {
+             if (!llm->supports_prompt_images())
+                 throw std::runtime_error("Image-aware Enhance requires Qwen vision weights; use a Qwen3.5-9B encoder with the vision tower or deselect the images.");
+             sd::PromptInput parts;
+@@ -158,11 +201,12 @@
+             }
+         }
+         std::vector<int> tokens = std::move(prepared.tokens);
+-        if ((params.images.empty() && !tokenizer->encode(chat, tokens, nullptr)) || tokens.empty()) {
++        if ((!gemma && params.images.empty() && !tokenizer->encode(chat, tokens, nullptr)) || tokens.empty()) {
+             throw std::runtime_error("failed to tokenize the prompt for text generation");
+         }
+         std::vector<int> stop_tokens;
+-        for (const char* marker : {"<|im_end|>", "<|endoftext|>"}) {
++        if (gemma) stop_tokens = {1, 106, 50};
++        else for (const char* marker : {"<|im_end|>", "<|endoftext|>"}) {
+             std::vector<int> ids;
+             if (tokenizer->encode(marker, ids, nullptr) && ids.size() == 1) {
+                 stop_tokens.push_back(ids[0]);
+@@ -181,6 +225,9 @@
+             auto logits = decoder.compute(n_threads, tokens, prepared.image_embeds, prepared.deepstack_image_embeds, prepared.image_grids);
+             if (logits.empty()) {
+                 throw std::runtime_error("LLM forward pass failed during text generation");
++            }
++            if (gemma && logits.numel() > 258883) {
++                logits[258882] = logits[258883] = -INFINITY;
+             }
+             int next = sample_text_token(logits.data(),
+                                          logits.numel(),
+@@ -280,7 +327,9 @@
+         } else if (sd_version_is_z_image(version) || sd_version_is_z_image_l2p(version) || version == VERSION_OVIS_IMAGE || version == VERSION_FLUX2_KLEIN) {
+             arch = LLM::LLMArch::QWEN3;
+         } else if (version == VERSION_MOSS_IMAGE) {
+-            arch = LLM::LLMArch::QWEN3_5;
++            arch = tensor_storage_map.count("text_encoders.llm.model.layers.0.layer_scalar")
++                ? LLM::LLMArch::GEMMA4_12B : LLM::LLMArch::QWEN3_5;
++            if (arch == LLM::LLMArch::GEMMA4_12B) enable_vision = false;
+         }
+         if (arch == LLM::LLMArch::QWEN2_5_VL || arch == LLM::LLMArch::QWEN3_VL || arch == LLM::LLMArch::QWEN3_5) {
+             for (const auto& entry : tensor_storage_map) {
+@@ -295,7 +344,7 @@
+                                                tensor_storage_map,
+                                                "text_encoders.llm",
+                                                enable_vision,
+-                                               weight_manager);
++                                               weight_manager, arch == LLM::LLMArch::GEMMA4_12B);
+         if (sd_version_is_minimax_h3(version)) {
+             const bool has_ph3_connector      = tensor_storage_map.count(std::string(PH3ImageTextConnectorRunner::prefix) + ".proj.weight") != 0;
+             const bool has_clipproj_connector = tensor_storage_map.count(std::string(ClipProjConnectorRunner::prefix) + ".mean_in") != 0;
+@@ -327,7 +376,7 @@
+             pad_id = 11;
+         } else if (arch == LLM::LLMArch::GPT_OSS_20B) {
+             pad_id = 199999;
+-        } else if (arch == LLM::LLMArch::GEMMA2_2B) {
++        } else if (arch == LLM::LLMArch::GEMMA2_2B || arch == LLM::LLMArch::GEMMA4_12B) {
+             pad_id = 0;
+         } else if (arch == LLM::LLMArch::QWEN3_5) {
+             pad_id = 248044;
+diff --git a/src/model/te/llm.hpp b/src/model/te/llm.hpp
+--- a/src/model/te/llm.hpp
++++ b/src/model/te/llm.hpp
+@@ -2129,6 +2129,12 @@
+             }
+         }
+ 
++        ggml_tensor* tied_logits(GGMLRunnerContext* ctx, ggml_tensor* x) {
++            auto g = ctx->ggml_ctx;
++            auto logits = std::dynamic_pointer_cast<Embedding>(blocks.at("embed_tokens"))->project(ctx, x);
++            return ggml_scale(g, ggml_tanh(g, ggml_scale(g, logits, 1.f / 30.f)), 30.f);
++        }
++
+         ggml_tensor* embed(GGMLRunnerContext* ctx,
+                            ggml_tensor* input_ids) {
+             auto embed_tokens = std::dynamic_pointer_cast<Embedding>(blocks["embed_tokens"]);
+@@ -2235,6 +2241,46 @@
+         LLMConfig config;
+ 
+     public:
++        bool unified_vision = false;
++
++        void init_params(ggml_context* g, const String2TensorStorage& storage, const std::string prefix) override {
++            if (!unified_vision) return;
++            auto add = [&](std::string key, int x, int y = 1, int z = 1) {
++                auto it = storage.find(prefix + key);
++                if (it == storage.end() || it->second.ne[0] != x || it->second.ne[1] != y || it->second.ne[2] != z)
++                    throw std::runtime_error("Missing or incompatible Gemma 4 weight: " + prefix + key);
++                params[key] = ggml_new_tensor_3d(g, y == 1 ? GGML_TYPE_F32 : GGML_TYPE_F16, x, y, z);
++            };
++            for (std::string suffix : {".weight", ".bias"}) {
++                add("vision_model.patch_ln1" + suffix, 6912);
++                add("vision_model.patch_ln2" + suffix, 3840);
++                add("vision_model.pos_norm" + suffix, 3840);
++            }
++            add("vision_model.patch_dense.weight", 6912, 3840);
++            add("vision_model.patch_dense.bias", 3840);
++            add("vision_model.pos_embedding", 3840, 2, 1120);
++            add("multi_modal_projector.embedding_projection.weight", 3840, 3840);
++        }
++
++        ggml_tensor* project_image(ggml_context* g, ggml_tensor* patches) {
++            auto norm = [&](ggml_tensor* x, std::string key) {
++                key = "vision_model." + key;
++                return ggml_add(g, ggml_mul(g, ggml_norm(g, x, 1e-5f), params.at(key + ".weight")), params.at(key + ".bias"));
++            };
++            auto positions = ggml_reshape_2d(g, params.at("vision_model.pos_embedding"), 3840, 2240);
++            auto axis = [&](int i) {
++                auto ids = ggml_view_2d(g, patches, 1, patches->ne[1], patches->nb[1], (6912+i)*sizeof(float));
++                return ggml_get_rows(g, positions, ggml_cast(g, ggml_cont_1d(g, ids, patches->ne[1]), GGML_TYPE_I32));
++            };
++            auto pixels = ggml_cont(g, ggml_view_2d(g, patches, 6912, patches->ne[1], patches->nb[1], 0));
++            auto x = ggml_mul_mat(g, params.at("vision_model.patch_dense.weight"), norm(pixels, "patch_ln1"));
++            x = norm(ggml_add(g, x, params.at("vision_model.patch_dense.bias")), "patch_ln2");
++            x = norm(ggml_add(g, x, ggml_add(g, axis(0), axis(1))), "pos_norm");
++            x = ggml_mul_mat(g, params.at("multi_modal_projector.embedding_projection.weight"), ggml_rms_norm(g, x, 1e-6f));
++            // TextModel scales the entire spliced sequence, including image slots.
++            return ggml_scale(g, x, 1.f / std::sqrt(3840.f));
++        }
++
+         LLM() = default;
+         LLM(LLMConfig config, bool enable_vision = false, bool llama_cpp_style = false)
+             : enable_vision(enable_vision), config(config) {
+@@ -2260,6 +2306,8 @@
+             // input_ids: [N, n_token]
+             auto model = std::dynamic_pointer_cast<TextModel>(blocks["model"]);
+ 
++            if (unified_vision)
++                for (auto& image : image_embeds) image.second = project_image(ctx->ggml_ctx, image.second);
+             auto x = model->forward(ctx,
+                                     input_ids,
+                                     input_pos,
+@@ -2279,6 +2327,8 @@
+         }
+ 
+         ggml_tensor* forward_logits(GGMLRunnerContext* ctx, ggml_tensor* x) {
++            if (config.arch == LLMArch::GEMMA4_12B)
++                return std::dynamic_pointer_cast<TextModel>(blocks.at("model"))->tied_logits(ctx, x);
+             auto lm_head = std::dynamic_pointer_cast<Linear>(blocks["lm_head"]);
+             GGML_ASSERT(lm_head != nullptr);
+             return lm_head->forward(ctx, x);
+@@ -2553,7 +2603,8 @@
+                   const String2TensorStorage& tensor_storage_map,
+                   const std::string prefix,
+                   bool enable_vision_                                 = false,
+-                  std::shared_ptr<RunnerWeightManager> weight_manager = nullptr)
++                  std::shared_ptr<RunnerWeightManager> weight_manager = nullptr,
++                  bool unified_prompt_vision                         = false)
+             : GGMLRunner(backend, weight_manager),
+               config(LLMConfig::detect_from_weights(tensor_storage_map, prefix, arch, enable_vision_)),
+               enable_vision(enable_vision_) {
+@@ -2564,6 +2615,7 @@
+                 }
+             }
+             model = LLM(config, enable_vision, config.llama_cpp_style);
++            model.unified_vision = unified_prompt_vision && arch == LLMArch::GEMMA4_12B && tensor_storage_map.count(prefix + ".vision_model.patch_dense.weight");
+             model.init(params_ctx, tensor_storage_map, prefix);
+         }
+ 
+@@ -2743,22 +2795,40 @@
+                 for (int window : config.sliding_attention) {
+                     sliding_window = std::max(sliding_window, window);
+                 }
+-                sliding_attention_mask_vec.resize(n_tokens * n_tokens);
+-                if (!attention_mask_tensor.empty()) {
+-                    GGML_ASSERT(attention_mask_tensor.numel() == n_tokens * n_tokens);
+-                    sliding_attention_mask_vec = attention_mask_tensor.values();
++                if (decode && decode->incremental) {
++                    const int length = decode->position + 1;
++                    if (length > sliding_window) {
++                        sliding_attention_mask_vec.assign(length, 0.f);
++                        std::fill_n(sliding_attention_mask_vec.begin(), length - sliding_window, -INFINITY);
++                        sliding_attention_mask = ggml_new_tensor_2d(compute_ctx, GGML_TYPE_F32, length, 1);
++                        set_backend_tensor_data(sliding_attention_mask, sliding_attention_mask_vec.data());
++                    }
+                 } else {
+-                    sliding_attention_mask_vec = attention_mask_vec;
+-                }
+-                for (int i0 = 0; i0 < n_tokens; i0++) {
+-                    for (int i1 = 0; i1 < n_tokens; i1++) {
+-                        if (sliding_window > 0 && i0 + sliding_window <= i1) {
+-                            sliding_attention_mask_vec[i1 * n_tokens + i0] = -INFINITY;
++                    sliding_attention_mask_vec.resize(n_tokens * n_tokens);
++                    if (!attention_mask_tensor.empty()) {
++                        GGML_ASSERT(attention_mask_tensor.numel() == n_tokens * n_tokens);
++                        sliding_attention_mask_vec = attention_mask_tensor.values();
++                    } else {
++                        sliding_attention_mask_vec = attention_mask_vec;
++                    }
++                    for (int i0 = 0; i0 < n_tokens; i0++) {
++                        for (int i1 = 0; i1 < n_tokens; i1++) {
++                            if (sliding_window > 0 && i0 + sliding_window <= i1) {
++                                sliding_attention_mask_vec[i1 * n_tokens + i0] = -INFINITY;
++                            }
+                         }
+                     }
+-                }
+-                sliding_attention_mask = ggml_new_tensor_2d(compute_ctx, GGML_TYPE_F32, n_tokens, n_tokens);
+-                set_backend_tensor_data(sliding_attention_mask, sliding_attention_mask_vec.data());
++                    // Gemma Unified allows bidirectional attention inside each image on local layers.
++                    if (config.arch == LLMArch::GEMMA4_12B) {
++                        for (const auto& [start, image] : image_embeds) {
++                            const auto end = start + image->ne[1];
++                            for (int row = start; row < end; ++row)
++                                std::fill_n(sliding_attention_mask_vec.begin() + row * n_tokens + start, end - start, 0.f);
++                        }
++                    }
++                    sliding_attention_mask = ggml_new_tensor_2d(compute_ctx, GGML_TYPE_F32, n_tokens, n_tokens);
++                    set_backend_tensor_data(sliding_attention_mask, sliding_attention_mask_vec.data());
++                }
+             }
+ 
+             auto runner_ctx = get_context(decode ? gf : nullptr);
+@@ -2835,7 +2905,7 @@
+             bool mrope = false;
+ 
+         public:
+-            explicit DecodeSession(LLMRunner& r) : runner(r), cached(r.config.arch == LLMArch::QWEN3_5) {
++            explicit DecodeSession(LLMRunner& r) : runner(r), cached(r.config.arch == LLMArch::QWEN3_5 || r.config.arch == LLMArch::GEMMA4_12B) {
+                 const char* disable = std::getenv("IW_ENHANCE_NO_DECODE_CACHE");
+                 cached = cached && !(disable && *disable && std::string(disable) != "0");
+             }
+@@ -2883,7 +2953,7 @@
+                     }
+                     // Allocation pressure or an unsupported cache operation must not drop the
+                     // image, truncate generation, or retry with partially committed state.
+-                    LOG_WARN("Qwen3.5 decode cache unavailable; using full-prefix text generation");
++                    LOG_WARN("LLM decode cache unavailable; using full-prefix text generation");
+                 }
+                 return runner.compute_logits(n_threads, sd::Tensor<int32_t>::from_vector(tokens), images, deepstack, grids);
+             }
+diff --git a/src/model/common/ggml_block.hpp b/src/model/common/ggml_block.hpp
+--- a/src/model/common/ggml_block.hpp
++++ b/src/model/common/ggml_block.hpp
+@@ -323,6 +323,14 @@
+     Embedding(int64_t num_embeddings, int64_t embedding_dim)
+         : embedding_dim(embedding_dim),
+           num_embeddings(num_embeddings) {
++    }
++
++    // Reuse the input embedding for a tied vocabulary projection.
++    ggml_tensor* project(GGMLRunnerContext* ctx, ggml_tensor* x) {
++        if (is_int8_tensorwise)
++            return ggml_ext_linear_i8_tensorwise(ctx, ggml_ext_prepare_i8_input(ctx, x), params.at("weight"),
++                                                params.at("weight_scale"), nullptr, int8_convrot_group_size);
++        return ggml_mul_mat(ctx->ggml_ctx, params.at("weight"), x);
+     }
+ 
+     ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* input_ids) override {

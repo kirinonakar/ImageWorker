@@ -516,6 +516,7 @@ pub struct Engine {
     resident_ltx: bool,
     large_wan_tiles: bool,
     // Standalone Enhance before the first generation. Drop both contexts before Api.
+    embedded_tokenizer: Option<(PathBuf, tempfile::NamedTempFile)>,
     text_ctx: Option<((PathBuf, PathBuf, u64), Owned)>,
     key: String,
     api: Api,
@@ -536,6 +537,7 @@ impl Engine {
             ctx: None,
             resident_ltx: false,
             large_wan_tiles: false,
+            embedded_tokenizer: None,
             text_ctx: None,
             key: String::new(),
             api,
@@ -1153,6 +1155,12 @@ impl Engine {
 
     pub fn generate_text(&mut self, j: &TextJob) -> Result<String> {
         let pictures = media::enhance_pixels(j)?;
+        if j.tokenizer.as_os_str().is_empty()
+            && self.embedded_tokenizer.as_ref().is_none_or(|(path, _)| path != &j.llm_path)
+        {
+            let file = gemma_tokenizer(&j.llm_path).context("Cannot load embedded Gemma 4 tokenizer")?;
+            self.embedded_tokenizer = Some((j.llm_path.clone(), file));
+        }
         let dgl = self.enhance_context(j)?;
         let a = &self.api;
         let names = (0..pictures.len()).map(|i| CString::new(format!("image{i}")))
@@ -1168,7 +1176,12 @@ impl Engine {
         let inputs: Vec<DglInput> = names.iter().zip(&tensors).map(|(name,tensor)| DglInput {
             name: name.as_ptr(), kind: 0, value: [tensor.0 as usize, 0],
         }).collect();
-        let source = CString::new(text_gen_script(j))?;
+        let tokenizer = if j.tokenizer.as_os_str().is_empty() {
+            self.embedded_tokenizer.as_ref().unwrap().1.path()
+        } else {
+            &j.tokenizer
+        };
+        let source = CString::new(text_gen_script(j, tokenizer))?;
         let mut result = null_mut();
         *self.cancel.dgl.lock().unwrap_or_else(|e| e.into_inner()) = Some(dgl as usize);
         let status = unsafe { (a.sd_dgl_run)(dgl, source.as_ptr(),
@@ -1232,11 +1245,32 @@ fn dgl_path(path: &std::path::Path) -> String {
     dgl_string(&path.to_string_lossy().replace('\\', "/"))
 }
 
-fn text_gen_script(j: &TextJob) -> String {
+fn gemma_tokenizer(path: &Path) -> Result<tempfile::NamedTempFile> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut model = fs::File::open(path)?;
+    let mut size = [0; 8];
+    model.read_exact(&mut size)?;
+    let len = u64::from_le_bytes(size);
+    ensure!(len <= 16 << 20, "Invalid safetensors header length");
+    let mut header = vec![0; len as usize];
+    model.read_exact(&mut header)?;
+    let json: serde_json::Value = serde_json::from_slice(&header)?;
+    let tensor = &json["tokenizer_json"];
+    let [start, end]: [u64; 2] = serde_json::from_value(tensor["data_offsets"].clone())?;
+    ensure!(tensor["dtype"] == "U8" && start < end && end - start <= 64 << 20
+        && end <= model.metadata()?.len() - len - 8, "Invalid embedded tokenizer");
+    model.seek(SeekFrom::Start(8 + len + start))?;
+    let mut file = tempfile::Builder::new().suffix(".json").tempfile()?;
+    ensure!(std::io::copy(&mut model.take(end - start), &mut file)? == end - start,
+        "Truncated embedded tokenizer");
+    Ok(file)
+}
+
+fn text_gen_script(j: &TextJob, tokenizer: &Path) -> String {
     let loader = format!(
         "path = {}, family = \"moss_image\", tokenizer = {}, backend = \"cuda0\"",
         dgl_path(&j.llm_path),
-        dgl_path(&j.tokenizer)
+        dgl_path(tokenizer)
     );
     let seed = if j.seed < 0 {
         SystemTime::now()

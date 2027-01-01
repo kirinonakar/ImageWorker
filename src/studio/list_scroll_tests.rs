@@ -188,7 +188,7 @@ fn list_scrollbars() -> Result<()> {
 #[core::prelude::v1::test]
 fn prompt_enhance_selection_stays_in_editor_until_save() -> Result<()> {
     let tmp = tempfile::tempdir()?;
-    let id = "text_encoders/p-h3-image_prompt_upsampler_w4a8.safetensors";
+    let id = "text_encoders/gemma4_12b_int8_convrot.safetensors";
     std::fs::create_dir(tmp.path().join("text_encoders"))?;
     std::fs::write(tmp.path().join("text_encoders/qwen3.5_9b_int8_convrot.safetensors"), [])?;
     std::fs::write(tmp.path().join(id), [])?;
@@ -209,7 +209,7 @@ fn prompt_enhance_selection_stays_in_editor_until_save() -> Result<()> {
     app.update_window(handle.into(), |_, w, cx| {
         w.draw(cx).clear(cx);
         let scale = w.scale_factor();
-        // MOSS is selected by default. Only P-H3 should be inactive in the form.
+        // MOSS is selected by default. Only Gemma should be inactive in the form.
         let center = w.painted_quads().iter()
             .filter(|q| q.background == solid_background(rgb(0x293240))
                 && (q.bounds.size.height.0 / scale - 34.).abs() < 1.)

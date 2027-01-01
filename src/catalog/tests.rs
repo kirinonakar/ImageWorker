@@ -80,6 +80,29 @@ fn video_generation_inputs() -> Result<()> {
 }
 
 #[test]
+fn gemma_enhance_uses_embedded_tokenizer_and_respects_disabled_files() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let gemma = format!("text_encoders/{}.safetensors", super::GEMMA_ENHANCE);
+    let moss = "text_encoders/qwen3.5_9b_int8_convrot.safetensors";
+    fs::create_dir_all(dir.path().join("text_encoders"))?;
+    for file in [&gemma[..], moss] {
+        fs::write(dir.path().join(file), [])?;
+    }
+    let mut cfg = Config { root: dir.path().into(), ..Default::default() };
+    assert_eq!(cfg.catalog()?.enhance_choice("").unwrap().value, moss);
+    cfg.enhance_model = gemma.clone();
+    let saved: Config = serde_json::from_str(&serde_json::to_string(&cfg)?)?;
+    let mut cat = saved.catalog()?;
+    cat.moss_tokenizer = None;
+    let job = cat.enhance_job("sky", 0., EnhanceMode::Generate)?;
+    assert_eq!(job.llm_path, dir.path().join(&gemma));
+    assert!(job.tokenizer.as_os_str().is_empty());
+    cfg.enhance_files.insert(gemma, false);
+    assert!(cfg.catalog()?.enhance_job("sky", 0., EnhanceMode::Generate).is_err());
+    Ok(())
+}
+
+#[test]
 fn enhance_selection_is_persistent_and_independent() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();

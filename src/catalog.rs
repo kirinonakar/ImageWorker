@@ -10,6 +10,7 @@ mod scan;
 #[cfg(test)]
 mod tests;
 
+const GEMMA_ENHANCE: &str = "gemma4_12b_int8_convrot";
 const MOSS_LLM: &str = "qwen3.5_9b_int8";
 const MOSS_TOKENIZER: &str = "tokenizer_qwen3.5.json";
 
@@ -41,6 +42,19 @@ impl Catalog {
         })
     }
 
+    pub fn ltx_gemma(path: &Path) -> bool {
+        path.file_name().and_then(|s| s.to_str()).is_some_and(|s| {
+            s.to_ascii_lowercase().starts_with("gemma4-12b-with-proj-ltx-2.5-")
+        })
+    }
+
+    pub fn embedded_tokenizer(path: &Path) -> bool {
+        path.file_name().and_then(|s| s.to_str()).is_some_and(|s| {
+            let name = s.to_ascii_lowercase();
+            name.starts_with(GEMMA_ENHANCE) && name.ends_with(".safetensors")
+        })
+    }
+
     pub fn enhance_job(&self, prompt: &str, vram: f64, mode: EnhanceMode) -> Result<TextJob> {
         Ok(TextJob {
             llm_path: self.enhance_llm.clone().with_context(|| {
@@ -50,13 +64,17 @@ impl Catalog {
                     MOSS_LLM
                 )
             })?,
-            tokenizer: self.moss_tokenizer.clone().with_context(|| {
-                tr!(
-                    "Prompt Enhance 토크나이저 누락: {}",
-                    "Prompt Enhance tokenizer missing: {}",
-                    MOSS_TOKENIZER
-                )
-            })?,
+            tokenizer: if self.enhance_llm.as_deref().is_some_and(Self::embedded_tokenizer) {
+                PathBuf::new()
+            } else {
+                self.moss_tokenizer.clone().with_context(|| {
+                    tr!(
+                        "Prompt Enhance 토크나이저 누락: {}",
+                        "Prompt Enhance tokenizer missing: {}",
+                        MOSS_TOKENIZER
+                    )
+                })?
+            },
             vram,
             prompt: prompt.trim().to_owned(),
             images: Vec::new(),
