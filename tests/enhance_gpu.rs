@@ -26,6 +26,16 @@ fn switch_encoders_and_read_ordered_images() -> Result<()> {
         .save(&path)?;
         images.push(path);
     }
+    // The Gemma patch projection can exceed FP16 range on saturated blue.
+    let blue = dir.path().join("2.png");
+    RgbImage::from_fn(448, 448, |x, y| {
+        Rgb(if (90..=358).contains(&x) && (90..=358).contains(&y) {
+            [0, 0, 255]
+        } else {
+            [255; 3]
+        })
+    })
+    .save(&blue)?;
     let mut input = Vec::new();
     for name in ["gemma4_12b_int8_convrot", "qwen3.5_9b_int8_convrot"] {
         let cfg = Config {
@@ -52,6 +62,10 @@ fn switch_encoders_and_read_ordered_images() -> Result<()> {
             }
             writeln!(input, "{}", json!({"text_generation": job}))?;
         }
+        job.images = vec![blue.clone()];
+        job.system = "Answer concisely in English. Output only the requested description.".into();
+        job.prompt = "Describe the color and shape in each picture in order.".into();
+        writeln!(input, "{}", json!({"text_generation": job}))?;
     }
     let mut child = Command::new(exe)
         .arg("worker")
@@ -70,7 +84,7 @@ fn switch_encoders_and_read_ordered_images() -> Result<()> {
         .lines()
         .filter_map(|s| s.strip_prefix("@text "))
         .collect();
-    assert_eq!(replies.len(), 6);
+    assert_eq!(replies.len(), 8);
     for (i, reply) in replies.iter().enumerate() {
         println!("{reply}");
         let value: Value = serde_json::from_str(reply)?;
@@ -78,12 +92,14 @@ fn switch_encoders_and_read_ordered_images() -> Result<()> {
             .as_str()
             .context("Missing worker output")?
             .to_lowercase();
-        if i % 3 == 0 {
+        if i % 4 == 0 {
             assert!(text.contains("seoul") && text.contains("rain"));
+        } else if i % 4 == 3 {
+            assert!(text.contains("blue") && text.contains("square"));
         } else {
             let red = text.find("red").context("Missing red")?;
             let green = text.find("green").context("Missing green")?;
-            assert_eq!(red < green, i % 3 == 1);
+            assert_eq!(red < green, i % 4 == 1);
         }
     }
     Ok(())

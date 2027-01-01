@@ -753,12 +753,34 @@ fn ffmpeg_frame(path: &Path) -> Result<image::DynamicImage> {
     );
     Ok(image::load_from_memory(&decoded.stdout)?)
 }
+/// Gemma Unified uses one token per 48x48 RGB patch. Choose the smallest
+/// supported budget that preserves source detail, bounding the total for
+/// multiple references (including the optional region close-up).
+fn gemma_vision_size(w: u32, h: u32, count: usize) -> (u32, u32) {
+    const PATCH: u32 = 48;
+    let area = f64::from(w) * f64::from(h);
+    let budget = if count <= 2 && area > f64::from(560 * PATCH * PATCH) {
+        1120
+    } else if count <= 4 && area > f64::from(280 * PATCH * PATCH) {
+        560
+    } else {
+        280
+    };
+    let scale = (f64::from(budget) / area).sqrt();
+    // U8 inputs to the native image decoder have a 16384 pixel side limit.
+    let side = |n| ((f64::from(n) * scale) as u32).clamp(1, budget.min(16384 / PATCH)) * PATCH;
+    (side(w), side(h))
+}
+
 /// Bound the vision token count independently of the generation canvas. Decode
 /// each source only once; the optional crop is taken from the original pixels.
 pub(crate) fn enhance_pixels(job: &TextJob) -> Result<Vec<RgbImage>> {
     job.validate_images()?;
     let thumbnail = |img: &image::DynamicImage| {
-        if img.width().max(img.height()) > 448 {
+        if job.tokenizer.as_os_str().is_empty() {
+            let (w, h) = gemma_vision_size(img.width(), img.height(), job.image_count());
+            img.resize_exact(w, h, FilterType::CatmullRom).into_rgb8()
+        } else if img.width().max(img.height()) > 448 {
             img.resize(448, 448, FilterType::Triangle).into_rgb8()
         } else {
             img.to_rgb8()

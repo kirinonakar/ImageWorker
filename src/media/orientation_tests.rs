@@ -4,6 +4,21 @@ use super::*;
 use crate::Config;
 
 #[test]
+fn gemma_grids_preserve_detail_and_bound_multi_image_inputs() {
+    assert_eq!(gemma_vision_size(448, 448, 1), (768, 768));
+    assert_eq!(gemma_vision_size(1440, 900, 1), (2016, 1248));
+    for count in 1..=16 {
+        for (w, h) in [(1, 50000), (3840, 2160), (1024, 1024), (10, 30), (900, 1440)] {
+            let (x, y) = gemma_vision_size(w, h, count);
+            assert_eq!((y, x), gemma_vision_size(h, w, count));
+            assert!(x.max(y) <= 16384 && x.min(y) >= 48);
+            assert_eq!((x % 48, y % 48), (0, 0));
+            assert!(x / 48 * (y / 48) * count as u32 <= 4480);
+        }
+    }
+}
+
+#[test]
 fn exif_orientation_survives_loading_saving_and_reference_processing() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let quadrants = fixture::quadrants();
