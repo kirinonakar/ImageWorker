@@ -278,7 +278,7 @@ impl Studio {
                                     .h(px(24.))
                                     .text_size(px(12.))
                                     .on_click(cx.listener(|s, _, _, cx| {
-                                        if let Err(e) = s.enhance_now(cx, false) {
+                                        if let Err(e) = s.enhance_now(cx) {
                                             s.fail(e)
                                         }
                                         cx.notify()
@@ -302,7 +302,7 @@ impl Studio {
                                         .h(px(24.))
                                         .text_size(px(12.))
                                         .on_click(cx.listener(|s, _, _, cx| {
-                                            if let Some(text) = s.prompt_undo.take() {
+                                            if let Some((text, _)) = s.prompt_undo.take() {
                                                 s.prompt.update(cx, |field, cx| {
                                                     field.set_text(text, cx)
                                                 });

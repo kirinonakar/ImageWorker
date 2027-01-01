@@ -56,12 +56,15 @@ fn gimm_translates_texture_and_preserves_originals() -> Result<()> {
     use std::io::Write;
     use std::process::Stdio;
     let weights = std::env::var("IW_GIMM_WEIGHTS")?;
-    for external in [false, true] {
+    for (external, fixed_60) in [(false, false), (true, false), (true, true), (false, true)] {
         let mut command = imageworker::cuda::command(
             env!("CARGO_BIN_EXE_iw").as_ref(),
             std::path::Path::new(""),
         )?;
         command.arg("gimm-worker").arg(&weights);
+        if fixed_60 {
+            command.args(["--interval", "60", "--step", "24"]);
+        }
         if external {
             command.arg("--sintel").arg(
                 std::path::Path::new(&weights).with_file_name("flowformer_sintel_fp32.safetensors"),
@@ -82,13 +85,32 @@ fn gimm_translates_texture_and_preserves_originals() -> Result<()> {
                 .collect()
         };
         let (start, mid, end) = (frame(0), frame(8), frame(16));
+        let third = frame(32);
         let mut stdin = child.stdin.take().unwrap();
-        let input = [start.as_slice(), end.as_slice()].concat();
+        let mut input = [start.as_slice(), end.as_slice()].concat();
+        if fixed_60 && external {
+            input.extend_from_slice(&third);
+        }
         let writer = std::thread::spawn(move || stdin.write_all(&input));
         let result = child.wait_with_output()?;
         writer.join().unwrap()?;
         assert!(result.status.success());
         let frames: Vec<_> = result.stdout.chunks(start.len()).collect();
+        if fixed_60 {
+            assert_eq!(frames.len(), if external { 8 } else { 5 });
+            assert_eq!(frames[0], start);
+            assert_ne!(frames[1], frames[2]);
+            if external {
+                assert_ne!(frames[3], frames[4]);
+                assert_eq!(frames[5], third);
+                assert_eq!(frames[6], third);
+                assert_eq!(frames[7], third);
+            } else {
+                assert_eq!(frames[3], end);
+                assert_eq!(frames[4], end);
+            }
+            continue;
+        }
         assert_eq!(frames.len(), 4);
         assert_eq!(frames[0], start);
         assert_eq!(frames[2], end);

@@ -1,4 +1,4 @@
-// Native GIMM-VFI-F midpoint inference with embedded or external FlowFormer weights.
+// Native GIMM-VFI-F arbitrary-time inference with embedded or external FlowFormer weights.
 // Architecture reference: https://github.com/kijai/ComfyUI-GIMM-VFI
 // Rust verifies the selected checkpoint digests before calling this worker.
 #include "gimm_tensor.cuh"
@@ -353,7 +353,7 @@ T encode(T x, S p, int blocks) {
 }
 
 // Scatter each pixel to four neighbours, carrying the normalization weight.
-T splat(T features, T flow, T metric) {
+T splat(T features, T flow, T metric, float time) {
     int h = flow.size(2), w = flow.size(3), n = h * w, c = features.size(1);
     T accum({2, c + 1, h, w}), out(features.shape);
     auto a = features.data(), f = flow.data(), m = metric.data(), b = accum.data(), z = out.data();
@@ -361,7 +361,8 @@ T splat(T features, T flow, T metric) {
     each(
         accum.numel(), DEVICE {
             int batch = i / ((c + 1) * n), channel = i / n % (c + 1), j = i % n, k = batch * 2 * n + j;
-            float x = j % w + f[k] * .5f, y = j / w + f[k + n] * .5f;
+            float distance = batch == 0 ? time : 1.f - time;
+            float x = j % w + f[k] * distance, y = j / w + f[k + n] * distance;
             int u = __float2int_rd(x), v = __float2int_rd(y);
             float val = m[batch * n + j] * (channel == c ? 1 : a[(batch * c + channel) * n + j]);
             for (int r = v; r <= v + 1; r++)
@@ -379,7 +380,7 @@ T splat(T features, T flow, T metric) {
 }
 // Confidence combines local flow variance with forward/backward consistency.
 // The implicit network consumes splatted features and (time, y, x).
-T midpoint_flow(T flow) {
+T interpolated_flow(T flow, float time) {
     int h = flow.size(2), w = flow.size(3);
     auto first = flow.slice(0, 0, 1), second = flow.slice(0, 1);
     T scale({1});
@@ -396,11 +397,11 @@ T midpoint_flow(T flow) {
     auto metric = (1 + error * weight("alpha_fe")).reciprocal() + (1 + dev * weight("alpha_v")).reciprocal();
     auto norm = cat({first, -second}, 0) / scale;
     auto feat = encode((norm + 1) * .5, "cnn_encoder.", 3);
-    auto warped = splat(feat, flow, metric).reshape({1, 32, h, w});
+    auto warped = splat(feat, flow, metric, time).reshape({1, 32, h, w});
     auto z = warped + encode(cat({feat.reshape({1, 32, h, w}), warped}, 1), "res_conv.", 1);
     auto grid = coords(h, w);
     auto x = (grid.slice(2, 0, 1) + .5) * (2. / w) - 1, y = (grid.slice(2, 1) + .5) * (2. / h) - 1;
-    auto hidden = cat({seq(z), x * 0 + .5, y, x}, 2);
+    auto hidden = cat({seq(z), x * 0 + time, y, x}, 2);
     for (int i = 0; i < 5; i++) {
         auto wb = weight("hyponet.params_dict.linear_wb" + std::to_string(i));
         auto mat = wb.slice(0, 0, -1);
@@ -442,9 +443,9 @@ T up_features(T x, S p, int steps) {
     auto bn = [&](S key) { return weight(p + std::to_string(steps + 6) + "." + key).reshape({1, -1, 1, 1}); };
     return relu((x - bn("running_mean")) / (bn("running_var") + 1e-5).sqrt() * bn("weight") + bn("bias"));
 }
-T pyramid(T cost, T flow) {
+T pyramid(T cost, T flow, float distance) {
     int h = flow.size(2), w = flow.size(3);
-    auto points = coords(h, w) + seq(flow) * 2;
+    auto points = coords(h, w) + seq(flow) / distance;
     auto maps = cost.reshape({h * w, 1, h, w}) / 16;
     std::vector<T> levels;
     for (int i = 0; i < 4; i++) {
@@ -471,10 +472,10 @@ T channels(T x) {
 }
 // AMT decodes the initial field at quarter resolution, refines both
 // directions and combines three full-resolution warp candidates.
-T synthesize(T full, T image, const std::vector<T> &ctx, T cost, T middle, int scale) {
+T synthesize(T full, T image, const std::vector<T> &ctx, T cost, T middle, int scale, float time) {
     S init = "amt_init_decoder.", last = "amt_final_decoder.";
     int h = image.size(2), w = image.size(3);
-    auto flow = resize2(cat({-middle, middle}, 0), .25) * .125;
+    auto flow = resize2(cat({middle * (-time), middle * (1.f - time)}, 0), .25) * .25;
     auto features = up_features(ctx[1], init + "upsample.", 1);
     auto small = resize2(image, .25);
     auto x = decode(
@@ -484,7 +485,7 @@ T synthesize(T full, T image, const std::vector<T> &ctx, T cost, T middle, int s
     flow = channels(flow) + x.slice(1, 0, 4);
     auto mask = x.slice(1, 4, 5), net = x.slice(1, 5);
     auto lr = (resize2(flow, .5) * .5).chunk(2, 1);
-    auto corr = cat({pyramid(cost, lr[1]), pyramid(cost.transpose(1, 2), lr[0])}, 1);
+    auto corr = cat({pyramid(cost, lr[1], 1.f - time), pyramid(cost.transpose(1, 2), lr[0], time)}, 1);
     refine(net, flow, corr, true);
     refine(net, flow, resize2(corr, 2), false);
     flow = resize2(flow, 4).reshape({2, 2, h, w}) * 4;
@@ -507,7 +508,13 @@ T synthesize(T full, T image, const std::vector<T> &ctx, T cost, T middle, int s
     auto delta = conv(activated(channels(candidates), "amt_comb_block"), "amt_comb_block.2");
     return (candidates.mean(0, true) + delta + 1) * .5;
 }
-T midpoint(T full, int scale) {
+// phase is the time of the next output sample relative to the current
+// input interval. Integer ticks avoid drift at fractional source rates.
+struct Clock {
+    uint64_t interval, step, phase = 0;
+};
+template <class Emit>
+void interpolate(T full, int scale, Clock &clock, Emit emit) {
     auto image = resize2(full, 1.f / scale);
     auto ctx = twins(image, "flow_estimator.context_encoder");
     auto feats = seq(conv(twins(image, "flow_estimator.memory_encoder.feat_encoder")[1],
@@ -516,11 +523,17 @@ T midpoint(T full, int scale) {
     auto cost = mm(feats[0], feats[1], true);
     auto forward = optical_flow(cost, ctx[1].slice(0, 0, 1));
     auto backward = optical_flow(cost.transpose(1, 2), ctx[1].slice(0, 1));
-    auto mid = midpoint_flow(cat({forward, backward}, 0));
-    return synthesize(full, image, ctx, cost, mid, scale);
+    auto flow = cat({forward, backward}, 0);
+    // Reuse both FlowFormer passes for every sample inside this interval.
+    for (; clock.phase < clock.interval; clock.phase += clock.step) {
+        float time = float(double(clock.phase) / clock.interval);
+        time = std::min(time, 0.99999994f);
+        auto field = interpolated_flow(flow, time);
+        emit(synthesize(full, image, ctx, cost, field, scale, time));
+    }
 }
 using Byte = unsigned char;
-void filter(int width, int height) {
+void filter(int width, int height, Clock clock) {
     require(width > 0 && height > 0 && width <= 8192 && height <= 8192, "Invalid GIMM dimensions");
     int scale = 1;
     // Limit all-pairs attention and the full-resolution AMT decoder workspace.
@@ -557,8 +570,7 @@ void filter(int width, int height) {
                 int x = min(width - 1, max(0, i % w - left)), y = min(height - 1, max(0, i / w % h - top));
                 dst[i] = pixels[3 * (y * width + x) + i / (w * h)] * (2.f / 255) - 1;
             });
-        if (frames) {
-            auto mid = midpoint(cat({previous, current}, 0), scale);
+        auto emit = [&](T mid) {
             auto src = mid.data();
             each(
                 width * height * 3, DEVICE {
@@ -568,19 +580,32 @@ void filter(int width, int height) {
                 });
             GPU(cudaMemcpy(middle.data(), pixels, n, cudaMemcpyDeviceToHost));
             write(middle);
+        };
+        if (frames) {
+            if (clock.phase < clock.interval)
+                interpolate(cat({previous, current}, 0), scale, clock, emit);
+            clock.phase -= clock.interval;
         }
-        write(raw);
+        if (clock.phase == 0) {
+            write(raw);
+            clock.phase += clock.step;
+        }
         previous = current;
         fprintf(stderr, "frame %d\n", ++frames);
     }
     require(frames >= 2, "GIMM requires at least two frames");
-    write(raw);
+    // The last input frame covers one more interval. Round the total
+    // frame count to the nearest output frame without extrapolating motion.
+    while (2 * clock.phase + clock.step <= 2 * clock.interval) {
+        write(raw);
+        clock.phase += clock.step;
+    }
     require(fflush(stdout) == 0, "Video encoder closed");
 }
 } // namespace gimm
-extern "C" __declspec(dllexport) int gimm_flow_filter(const unsigned char *data, size_t bytes,
+extern "C" __declspec(dllexport) int gimm_timed_filter(const unsigned char *data, size_t bytes,
                                                    const unsigned char *sintel, size_t sintel_bytes,
-                                                   int w, int h) {
+                                                   int w, int h, uint64_t interval, uint64_t step) {
     using namespace gimm;
     int status = 0;
     blas = nullptr;
@@ -596,7 +621,9 @@ extern "C" __declspec(dllexport) int gimm_flow_filter(const unsigned char *data,
         load(data, bytes, sintel ? Source::GimmOnly : Source::Combined);
         if (sintel)
             load(sintel, sintel_bytes, Source::Sintel);
-        filter(w, h);
+        require(interval && step && interval <= UINT64_MAX / 8 && step <= UINT64_MAX / 8,
+                "Invalid GIMM timing");
+        filter(w, h, {interval, step});
     } catch (const std::exception &e) {
         fprintf(stderr, "GIMM: %s\n", e.what());
         status = 1;

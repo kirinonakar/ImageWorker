@@ -165,7 +165,7 @@ enum Cmd {
     VideoUpscalers,
     /// Upscale a video with Kandinsky VSR or an ESRGAN/SRVGG/MoSR/DAT/HAT model (MP4, WebP, AVIF or GIF)
     VideoUpscale(VideoArgs),
-    /// Double the frame rate of an existing video using the saved VFI model (FILM or GIMM)
+    /// Interpolate video using the saved VFI settings (FILM 2× or GIMM 2×/60 fps)
     VideoInterpolate(VideoArgs),
     /// Read one JSON request per line, keeping the worker warm
     Batch,
@@ -180,6 +180,10 @@ enum Cmd {
         weights: PathBuf,
         #[arg(long)]
         sintel: Option<PathBuf>,
+        #[arg(long, default_value_t = 2)]
+        interval: u64,
+        #[arg(long, default_value_t = 1)]
+        step: u64,
         width: i32,
         height: i32,
     },
@@ -194,8 +198,8 @@ fn main() -> Result<()> {
         return background::worker();
     }
     let cli = Cli::parse();
-    if let Cmd::GimmWorker { weights, sintel, width, height } = cli.cmd {
-        return film::gimm_worker(&weights, sintel.as_deref(), width, height);
+    if let Cmd::GimmWorker { weights, sintel, width, height, interval, step } = cli.cmd {
+        return film::gimm_worker(&weights, sintel.as_deref(), width, height, interval, step);
     }
     if let Cmd::FilmWorker { weights, width, height } = cli.cmd {
         return film::worker(&weights, width, height);
@@ -1160,7 +1164,7 @@ fn tools() -> Value {
             "type":"object","required":["input","start","end"],"additionalProperties":false,"properties":{
                 "input":{"type":"string","minLength":1},"start":{"type":"number","minimum":0},"end":{"type":"number","exclusiveMinimum":0},
                 "output":{"type":"string"},"output_dir":output_dir,"background":background}}},
-        {"name":"video_interpolate","description":"Double video frame rate with the selected VFI model (FILM or GIMM). Returns MP4 with optional audio, animated WebP, AVIF or GIF.","inputSchema":video_schema},
+        {"name":"video_interpolate","description":"Interpolate using saved VFI settings (FILM 2× or GIMM 2×/60 fps). Returns MP4 with optional audio, animated WebP, AVIF or GIF.","inputSchema":video_schema},
         {"name":"models","description":"Choose an ID with missing: [] and matching output and inputs. Use model_details for settings.","inputSchema":empty},
         {"name":"model_details","description":"Get defaults and current settings for one model.","inputSchema":{
             "type":"object","required":["model"],"additionalProperties":false,"properties":{"model":{"type":"string","minLength":1,"description":"ID from models."}}

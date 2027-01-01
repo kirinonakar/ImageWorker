@@ -118,7 +118,7 @@ fn source_brush_click_drag_and_job_pixels() -> Result<()> {
         let job = s.jobs(cx)?.remove(0);
         assert_eq!(job.input.as_ref(), Some(&first));
         assert_eq!(job.refs, vec![other.clone()]);
-        s.enhance_now(cx, false)?;
+        s.enhance_now(cx)?;
         let Command::Enhance(_, text) = rx.try_recv()? else { panic!("expected Enhance"); };
         assert_eq!(text.images, vec![first.clone(), other.clone()]);
         s.busy = false;

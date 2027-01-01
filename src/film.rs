@@ -70,6 +70,24 @@ pub enum FlowFormer {
     Sintel,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum GimmRate {
+    #[default]
+    #[serde(rename = "2x")]
+    Double,
+    #[serde(rename = "60fps")]
+    Fps60,
+}
+
+impl GimmRate {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Double => "2×",
+            Self::Fps60 => "60 fps",
+        }
+    }
+}
+
 impl Vfi {
     pub fn name(self) -> &'static str {
         match self {
@@ -95,17 +113,17 @@ fn verified_checkpoint(path: &Path, name: &str, size: u64, hash: &str) -> Result
     Ok(data)
 }
 
-pub fn gimm_worker(weights: &Path, sintel: Option<&Path>, width: i32, height: i32) -> Result<()> {
+pub fn gimm_worker(weights: &Path, sintel: Option<&Path>, width: i32, height: i32, interval: u64, step: u64) -> Result<()> {
     let data = verified_checkpoint(weights, "GIMM-F", GIMM_BYTES, GIMM_SHA256)?;
     let flow = sintel
         .map(|path| verified_checkpoint(path, "FlowFormer Sintel", SINTEL_BYTES, SINTEL_SHA256))
         .transpose()?;
     let (ptr, len) = flow.as_ref().map_or((std::ptr::null(), 0), |v| (v.as_ptr(), v.len()));
     let lib = crate::upscale::sr_library()?;
-    type Filter = unsafe extern "C" fn(*const u8, usize, *const u8, usize, i32, i32) -> i32;
-    let filter = unsafe { lib.get::<Filter>(b"gimm_flow_filter")? };
+    type Filter = unsafe extern "C" fn(*const u8, usize, *const u8, usize, i32, i32, u64, u64) -> i32;
+    let filter = unsafe { lib.get::<Filter>(b"gimm_timed_filter")? };
     let status = unsafe {
-        filter(data.as_ptr(), data.len(), ptr, len, width, height)
+        filter(data.as_ptr(), data.len(), ptr, len, width, height, interval, step)
     };
     ensure!(status == 0, "GIMM failed");
     Ok(())
@@ -151,7 +169,7 @@ fn accelerated_worker(weights: &Path, width: i32, height: i32) -> Result<i32> {
 struct Video {
     width: u32,
     height: u32,
-    rate: String,
+    timing: (String, u64, u64),
     total: u64,
     estimated: bool,
     color: crate::media::video_color::SdrColor,
@@ -193,7 +211,17 @@ fn estimate_frames(json: &serde_json::Value, fps: f64) -> u64 {
         .unwrap_or_default() as u64
 }
 
-fn probe(input: &Path, fps_multiplier: u64, stop: &AtomicBool) -> Result<Video> {
+// The GIMM worker advances by "step" ticks per output frame. One source
+// interval is "interval" ticks, so fractional rates never accumulate drift.
+fn timing(n: u64, d: u64, mode: Option<GimmRate>) -> (String, u64, u64) {
+    match mode {
+        None => (format!("{n}/{d}"), 1, 1),
+        Some(GimmRate::Double) => (format!("{}/{d}", 2 * n), 2, 1),
+        Some(GimmRate::Fps60) => ("60/1".into(), 60 * d, n),
+    }
+}
+
+fn probe(input: &Path, mode: Option<GimmRate>, stop: &AtomicBool) -> Result<Video> {
     let info = Command::new("ffprobe")
         .creation_flags(0x08000000)
         .args([
@@ -236,8 +264,7 @@ fn probe(input: &Path, fps_multiplier: u64, stop: &AtomicBool) -> Result<Video> 
             (n > 0 && d > 0).then_some((n, d))
         })
         .context("Invalid video frame rate")?;
-    let rate = format!("{}/{d}", u64::from(n) * fps_multiplier);
-    // Interpolation doubles the output rate but reports input frame counts.
+    // Progress counts input frames regardless of the output rate.
     let exact = video["nb_frames"].as_str()
         .and_then(|n| n.parse::<u64>().ok())
         .filter(|&n| n > 0)
@@ -247,7 +274,7 @@ fn probe(input: &Path, fps_multiplier: u64, stop: &AtomicBool) -> Result<Video> 
     Ok(Video {
         width: width as u32,
         height: height as u32,
-        rate,
+        timing: timing(n.into(), d.into(), mode),
         color: crate::media::video_color::SdrColor::from_stream(video)?,
         total,
         estimated: exact.is_none() && total > 0,
@@ -364,6 +391,7 @@ impl VideoFilter {
     pub fn suffix(&self, cfg: &crate::Config) -> &'static str {
         match self {
             Self::Upscale => "vsr2x",
+            Self::Interpolate if cfg.interpolation_rate() == GimmRate::Fps60 => "gimm60fps",
             Self::Interpolate if cfg.vfi_model == Vfi::Gimm => "gimm2x",
             Self::Interpolate => "film2x",
             Self::Esrgan { .. } => "esrgan",
@@ -394,7 +422,7 @@ impl VideoFilter {
                 ensure!(path.is_file(), "Upscale model not found: {}", path.display());
                 let mut cmd = crate::cuda::command(&exe.with_file_name("iw.exe"), &cfg.cuda)?;
                 cmd.arg("esrgan-worker").arg(path).arg(scale.to_string());
-                run_filter(cmd, input, output, "esrgan", stop, progress)
+                run_filter(cmd, input, output, "esrgan", None, stop, progress)
             }
             Self::Interpolate => interpolate(
                 &exe.with_file_name("iw.exe"),
@@ -430,7 +458,7 @@ pub fn interpolate(
         ensure!(sintel.is_file(), "Missing GIMM FlowFormer Sintel model: {}", sintel.display());
         cmd.arg("--sintel").arg(sintel);
     }
-    run_filter(cmd, input, output, stage, stop, progress)
+    run_filter(cmd, input, output, stage, Some(cfg.interpolation_rate()), stop, progress)
 }
 
 pub const VSR_MODEL: &str = "Kandinsky-6.0-VSR-2.0-distilled2steps-Q8_0.gguf";
@@ -479,7 +507,7 @@ pub fn upscale(
         );
         cmd.arg(path);
     }
-    run_filter(cmd, input, output, "vsr", stop, progress)
+    run_filter(cmd, input, output, "vsr", None, stop, progress)
 }
 
 fn run_filter(
@@ -487,6 +515,7 @@ fn run_filter(
     input: &Path,
     output: &Path,
     stage: &'static str,
+    mode: Option<GimmRate>,
     stop: &AtomicBool,
     mut progress: impl FnMut(String) -> bool + Send,
 ) -> Result<FilterOutput> {
@@ -494,7 +523,7 @@ fn run_filter(
         .and_then(crate::media::video_format)
         .context("Expected .mp4, .webp, .avif or .gif video output")?;
     let scale = if stage == "vsr" { 2 } else { 1 };
-    let multiplier = if matches!(stage, "film" | "gimm") { 2 } else { 1 };
+
     let mut frames = None;
     let video = if animated(input) {
         let clip = Animation::open(input, u32::MAX)?;
@@ -505,22 +534,30 @@ fn run_filter(
         Video {
             width: info.width,
             height: info.height,
-            rate: format!("{:.8}", info.fps * multiplier as f32),
+            timing: match mode {
+                Some(GimmRate::Fps60) => timing(clip.count as u64 * 1_000_000,
+                    (f64::from(info.duration) * 1_000_000.).round().max(1.) as u64, mode),
+                Some(GimmRate::Double) => (format!("{:.8}", info.fps * 2.), 2, 1),
+                None => (format!("{:.8}", info.fps), 1, 1),
+            },
             total: clip.count as u64,
             estimated: false,
             color: clip.color?,
         }
     } else {
-        probe(input, multiplier, stop)?
+        probe(input, mode, stop)?
     };
     let Video {
         width,
         height,
-        rate,
+        timing: (rate, interval, step),
         total,
         estimated,
         color,
     } = video;
+    if stage == "gimm" {
+        cmd.arg("--interval").arg(interval.to_string()).arg("--step").arg(step.to_string());
+    }
     let (out_w, out_h) = (width * scale, height * scale);
     if stage == "vsr" {
         let w = width.next_multiple_of(16).max(256);
@@ -776,10 +813,14 @@ mod tests {
         let mut legacy = serde_json::to_value(&cfg)?;
         legacy.as_object_mut().unwrap().remove("vfi_model");
         legacy.as_object_mut().unwrap().remove("gimm_flowformer");
+        legacy.as_object_mut().unwrap().remove("gimm_rate");
         let old: crate::Config = serde_json::from_value(legacy)?;
         assert_eq!(old.vfi_model, Vfi::Film);
         assert_eq!(old.gimm_flowformer, FlowFormer::Sintel);
+        assert_eq!(old.gimm_rate, GimmRate::Double);
         assert_eq!(VideoFilter::Interpolate.suffix(&old), "film2x");
+        cfg.gimm_rate = GimmRate::Fps60;
+        assert_eq!(cfg.interpolation_rate(), GimmRate::Double);
         cfg.vfi_model = Vfi::Gimm;
         cfg.gimm_flowformer = FlowFormer::Embedded;
         cfg.save_to(dir.path())?;
@@ -787,8 +828,18 @@ mod tests {
         assert_eq!(job.vfi_model, Vfi::Gimm);
         assert_eq!(job.gimm_flowformer, FlowFormer::Embedded);
         assert_eq!(job.package_path(job.vfi_model.key()), dir.path().join(GIMM_FILE));
-        assert_eq!(VideoFilter::Interpolate.suffix(&job), "gimm2x");
+        assert_eq!(job.interpolation_rate(), GimmRate::Fps60);
+        assert_eq!(VideoFilter::Interpolate.suffix(&job), "gimm60fps");
         Ok(())
+    }
+
+    #[test]
+    fn exact_gimm_rates() {
+        let fixed = Some(GimmRate::Fps60);
+        assert_eq!(timing(24, 1, fixed), ("60/1".into(), 60, 24));
+        assert_eq!(timing(24000, 1001, fixed), ("60/1".into(), 60060, 24000));
+        assert_eq!(timing(30, 1, fixed), ("60/1".into(), 60, 30));
+        assert_eq!(timing(24, 1, Some(GimmRate::Double)), ("48/1".into(), 2, 1));
     }
 
     #[test]

@@ -279,6 +279,11 @@ impl Studio {
                         if let Err(e) = s.cut_video() { s.fail(e); }
                         cx.notify();
                     })));
+                let rate = self.cfg.interpolation_rate();
+                let interpolate = match rate {
+                    film::GimmRate::Double => t("보간 2×", "Interpolate 2×"),
+                    film::GimmRate::Fps60 => t("보간 60 fps", "Interpolate 60 fps"),
+                };
                 let model_id = &self.cfg.video_upscale;
                 let vsr = model_id.is_empty();
                 let name = if vsr {
@@ -343,9 +348,9 @@ impl Studio {
                 )
                 .item(upscale_width, upscale)
                 .item(
-                    button_width(t("보간 2×", "Interpolate 2×")),
-                    button("vfi-2x", t("보간 2×", "Interpolate 2×"), false)
-                        .tooltip(tip(tr!("{} 프레임 보간 2×", "{} frame interpolation 2×", self.cfg.vfi_model.name())))
+                    button_width(interpolate),
+                    button("vfi-interpolate", interpolate, false)
+                        .tooltip(tip(tr!("{} 프레임 보간 {}", "{} frame interpolation {}", self.cfg.vfi_model.name(), rate.label())))
                         .on_click(cx.listener(|s, _, _, cx| {
                             s.open_choice = None;
                             if let Err(e) = s.filter_video(false, cx) {

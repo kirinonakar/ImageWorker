@@ -99,6 +99,8 @@ pub struct Config {
     pub vfi_model: crate::film::Vfi,
     #[serde(default)]
     pub gimm_flowformer: crate::film::FlowFormer,
+    #[serde(default)]
+    pub gimm_rate: crate::film::GimmRate,
     /// Background model file name under RMBG. Empty selects the first installed model.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub background_model: String,
@@ -140,16 +142,25 @@ impl Default for Config {
             background_model: String::new(),
             vfi_model: Default::default(),
             gimm_flowformer: Default::default(),
+            gimm_rate: Default::default(),
         }
     }
 }
 impl Config {
+    pub fn interpolation_rate(&self) -> crate::film::GimmRate {
+        match self.vfi_model {
+            crate::film::Vfi::Film => crate::film::GimmRate::Double,
+            crate::film::Vfi::Gimm => self.gimm_rate,
+        }
+    }
+
     pub fn video_config(&self) -> Box<Self> {
         Box::new(Self {
             root: self.root.clone(),
             cuda: self.cuda.clone(),
             vfi_model: self.vfi_model,
             gimm_flowformer: self.gimm_flowformer,
+            gimm_rate: self.gimm_rate,
             package_files: self.package_files.clone(),
             ..Default::default()
         })

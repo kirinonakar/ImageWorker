@@ -222,8 +222,8 @@ pub(super) struct Studio {
     enhance: bool,
     enhancing: Option<Enhancing>,
     enhance_seq: u64,
-    /// 확장으로 덮어쓰기 전 프롬프트. 되돌리기에 사용한다.
-    prompt_undo: Option<String>,
+    /// (원문, 확장 결과). 입력창이 결과와 같을 때만 자동 확장에 원문을 재사용한다.
+    prompt_undo: Option<(String, String)>,
     started: Option<Instant>,
     video_baseline: Option<(u32, Instant)>,
     generation: Option<progress::Generation>,

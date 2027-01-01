@@ -64,7 +64,7 @@ impl Package {
     pub(super) fn name(self) -> &'static str {
         match self {
             Self::Vsr => "Kandinsky VSR 2×",
-            Self::Vfi => "VFI 2×",
+            Self::Vfi => "VFI",
             Self::Background => "Background Removal",
             Self::Upscalers => t("업스케일 모델", "Upscale models"),
         }
@@ -504,6 +504,19 @@ impl Studio {
                     };
                 }
                 panel = panel.child(label("FlowFormer")).child(sources);
+                let mut rates = row().flex_none();
+                for rate in [film::GimmRate::Double, film::GimmRate::Fps60] {
+                    rates = rates.child(
+                        button(rate.label(), rate.label(), self.cfg.gimm_rate == rate)
+                            .w(px(150.))
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                s.cfg.gimm_rate = rate;
+                                s.schedule_save(cx);
+                                cx.notify();
+                            })),
+                    );
+                }
+                panel = panel.child(label(t("출력 프레임 레이트", "Output frame rate"))).child(rates);
             }
         }
         if package == Package::Background {

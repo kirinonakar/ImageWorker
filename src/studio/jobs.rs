@@ -1,4 +1,5 @@
 use super::*;
+use imageworker::TextJob;
 
 pub(super) fn parse_video_scale(text: &str) -> Option<f32> {
     text.trim().parse::<f32>().ok().filter(|v| (0.0..=8.0).contains(v))
@@ -21,14 +22,18 @@ pub(super) struct ResizeJob {
 pub(super) struct Enhancing {
     id: u64,
     original: String,
-    // On retry the editor still shows the previous enhancement.
-    editor_at_start: String,
-    /// Generate with automatic Enhance reserves its own batch first, ahead of later clicks.
-    first: Vec<Job>,
+    // Manual retries keep the previous preview visible until completion.
+    editor_at_start: Option<String>,
+    render: Option<Job>,
 }
 
 /// 예약 큐에 넣는 작업. 생성과 업스케일을 같은 줄에 세운다.
 pub(super) enum Queued {
+    AutoEnhance {
+        id: u64,
+        job: Job,
+        rewrite: Box<TextJob>,
+    },
     Render {
         job: Job,
         after_enhance: Option<u64>,
@@ -44,7 +49,7 @@ pub(super) enum Queued {
 impl Queued {
     pub(super) fn output(&self) -> &PathBuf {
         match self {
-            Self::Render { job, .. } => &job.output,
+            Self::AutoEnhance { job, .. } | Self::Render { job, .. } => &job.output,
             Self::Upscale { job, .. } => &job.output,
         }
     }
@@ -60,25 +65,72 @@ impl Studio {
 
     pub(super) fn run(&mut self, cx: &mut Context<Self>) -> Result<()> {
         ensure!(!self.busy, t("이미 생성 중입니다", "Already generating"));
-        if self.enhance && !self.prompt.read(cx).text().trim().is_empty() {
-            return self.enhance_now(cx, true);
+        if let Some(batch) = self.auto_batch(cx)? {
+            self.queue.extend(batch);
+            return self.advance();
         }
         self.start(cx)
     }
-    /// 프롬프트를 확장한다. `generate`가 참이면 확장 후 바로 생성을 시작한다.
-    pub(super) fn enhance_now(&mut self, cx: &mut Context<Self>, generate: bool) -> Result<()> {
-        self.start_enhance(self.prompt.read(cx).text(), generate, cx)
+
+    fn auto_source(&self, cx: &App) -> String {
+        let editor = self.prompt.read(cx).text();
+        match &self.prompt_undo {
+            Some((original, preview)) if editor == *preview => original.clone(),
+            _ => editor,
+        }
+    }
+
+    fn auto_batch(&mut self, cx: &mut Context<Self>) -> Result<Option<Vec<Queued>>> {
+        if !self.enhance || self.prompt.read(cx).text().trim().is_empty() {
+            return Ok(None);
+        }
+        let original = self.auto_source(cx);
+        let rewrite = self.prepare_enhance(&original, cx)?;
+        let jobs = self.jobs(cx)?;
+        self.remember_prompt(&original, cx);
+        // One rewrite per click. The rest of this batch waits for the same result.
+        let id = self.next_enhance_id();
+        let mut jobs = jobs.into_iter();
+        let mut first = jobs.next().context(t("실행할 작업이 없습니다", "No job to run"))?;
+        first.prompt = original;
+        let mut batch = vec![Queued::AutoEnhance {
+            id,
+            job: first,
+            rewrite: Box::new(rewrite),
+        }];
+        batch.extend(jobs.map(|job| Queued::Render {
+            job,
+            after_enhance: Some(id),
+        }));
+        Ok(Some(batch))
+    }
+
+    fn next_enhance_id(&mut self) -> u64 {
+        self.enhance_seq = self.enhance_seq.wrapping_add(1);
+        self.enhance_seq
+    }
+
+    pub(super) fn enhance_now(&mut self, cx: &mut Context<Self>) -> Result<()> {
+        self.start_enhance(self.prompt.read(cx).text(), cx)
     }
 
     pub(super) fn retry_enhance(&mut self, cx: &mut Context<Self>) -> Result<()> {
-        let Some(original) = self.prompt_undo.clone() else {
+        let Some((original, _)) = &self.prompt_undo else {
             return Ok(());
         };
-        self.start_enhance(original, false, cx)
+        self.start_enhance(original.clone(), cx)
     }
 
-    fn start_enhance(&mut self, prompt: String, generate: bool, cx: &mut Context<Self>) -> Result<()> {
+    fn start_enhance(&mut self, prompt: String, cx: &mut Context<Self>) -> Result<()> {
         ensure!(!self.busy, t("이미 생성 중입니다", "Already generating"));
+        let job = self.prepare_enhance(&prompt, cx)?;
+        let id = self.next_enhance_id();
+        self.dispatch_enhance(id, job, prompt.clone(), Some(self.prompt.read(cx).text()), None)?;
+        self.remember_prompt(&prompt, cx);
+        Ok(())
+    }
+
+    fn prepare_enhance(&mut self, prompt: &str, cx: &mut Context<Self>) -> Result<TextJob> {
         ensure!(
             !prompt.trim().is_empty(),
             t("프롬프트를 입력하세요", "Enter a prompt")
@@ -90,15 +142,24 @@ impl Studio {
             .models
             .get(self.current)
             .context(t("모델을 선택하세요", "Select a model"))?;
-        let job = self.cat.enhance_with_input(
-            &prompt,
+        self.cat.enhance_with_input(
+            prompt,
             s.vram,
             model,
             input.as_deref(),
             &self.refs,
             self.region.filter(|_| self.mask.is_none()),
-        )?;
-        let first = if generate { self.jobs(cx)? } else { Vec::new() };
+        )
+    }
+
+    fn dispatch_enhance(
+        &mut self,
+        id: u64,
+        job: TextJob,
+        prompt: String,
+        editor_at_start: Option<String>,
+        render: Option<Job>,
+    ) -> Result<()> {
         self.loading = job
             .llm_path
             .file_name()
@@ -109,15 +170,12 @@ impl Studio {
             })
             .unwrap_or_else(|| "MOSS".into());
         self.cancel.store(false, Ordering::Relaxed);
-        let id = self.enhance_seq.wrapping_add(1);
         self.commands.send(Command::Enhance(id, job))?;
-        self.remember_prompt(&prompt, cx);
-        self.enhance_seq = id;
         self.enhancing = Some(Enhancing {
             id,
             original: prompt,
-            editor_at_start: self.prompt.read(cx).text(),
-            first,
+            editor_at_start,
+            render,
         });
         self.busy = true;
         self.error = false;
@@ -200,8 +258,14 @@ impl Studio {
             return if self.error || self.cancel.load(Ordering::Relaxed) {
                 Ok(())
             } else {
-                self.start(cx)
+                self.run(cx)
             };
+        }
+        if let Some(batch) = self.auto_batch(cx)? {
+            let queued = batch.len();
+            self.queue.extend(batch);
+            self.set_status(tr!("확장 후 생성 예약 {}개", "{} queued with enhancement", queued));
+            return Ok(());
         }
         let jobs = self.jobs(cx)?;
         let queued = jobs.len();
@@ -211,8 +275,9 @@ impl Studio {
             .enhancing
             .as_ref()
             .filter(|e| {
-                jobs.first()
-                    .is_some_and(|j| j.prompt.trim() == e.editor_at_start.trim())
+                e.editor_at_start.as_ref().is_some_and(|editor| {
+                    jobs.first().is_some_and(|j| j.prompt.trim() == editor.trim())
+                })
             })
             .map(|e| e.id);
         if let Some(job) = jobs.first() {
@@ -240,7 +305,7 @@ impl Studio {
         result: Result<String>,
         cx: &mut Context<Self>,
     ) {
-        let Some(mut run) = self.enhancing.take_if(|e| e.id == id) else {
+        let Some(run) = self.enhancing.take_if(|e| e.id == id) else {
             return;
         };
         self.busy = false;
@@ -255,9 +320,13 @@ impl Studio {
             }
             Ok(text) if !text.trim().is_empty() => {
                 let text = text.trim().to_owned();
-                if self.prompt.read(cx).text() == run.editor_at_start {
+                let unchanged = match &run.editor_at_start {
+                    Some(editor) => self.prompt.read(cx).text() == *editor,
+                    None => self.auto_source(cx) == run.original,
+                };
+                if unchanged {
                     self.prompt.update(cx, |p, cx| p.set_text(text.clone(), cx));
-                    self.prompt_undo = Some(run.original);
+                    self.prompt_undo = Some((run.original, text.clone()));
                 }
                 self.status = t("프롬프트를 확장했습니다", "Prompt enhanced").into();
                 Some(text)
@@ -291,12 +360,10 @@ impl Studio {
         if let Some(text) = &expanded {
             self.remember_prompt(text, cx);
         }
-        let next = match expanded {
-            Some(text) if !run.first.is_empty() => {
-                for job in &mut run.first {
-                    job.prompt.clone_from(&text);
-                }
-                self.dispatch(run.first)
+        let next = match (expanded, run.render) {
+            (Some(text), Some(mut job)) => {
+                job.prompt = text;
+                self.dispatch(vec![job])
             }
             _ => self.advance(),
         };
@@ -422,6 +489,9 @@ impl Studio {
             return Ok(());
         }
         match self.queue.pop_front() {
+            Some(Queued::AutoEnhance { id, job, rewrite }) => {
+                self.dispatch_enhance(id, *rewrite, job.prompt.clone(), None, Some(job))
+            }
             Some(Queued::Render { job, .. }) => self.dispatch(vec![job]),
             Some(Queued::Upscale {
                 job,

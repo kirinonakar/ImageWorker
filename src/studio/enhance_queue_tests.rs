@@ -230,7 +230,7 @@ fn manual_enhance_then_queue_uses_expanded_prompt_and_frozen_batches() -> Result
         s.region = Some([0.25, 0.25, 0.5, 0.5]);
         s.fields["seed"].update(cx, |f, cx| f.set_text("700", cx));
         s.count = 2;
-        s.enhance = true;
+        s.enhance = false;
         cx.notify();
     })?;
     g.click("queue")?;
@@ -266,7 +266,7 @@ fn manual_enhance_then_queue_uses_expanded_prompt_and_frozen_batches() -> Result
     }
     g.win.update(&mut g.app, |s, _, cx| {
         assert_eq!(s.prompt.read(cx).text(), "expanded prompt");
-        assert_eq!(s.prompt_undo.as_deref(), Some("short prompt"));
+        assert_eq!(s.prompt_undo.as_ref().map(|(original, _)| original.as_str()), Some("short prompt"));
         assert!(!s.busy && s.queue.is_empty());
     })?;
     assert!(g.rx.try_recv().is_err());
@@ -309,5 +309,55 @@ fn cancelled_failed_or_empty_rewrite_never_generates_the_raw_prompt() -> Result<
     // still get mouse-up. It must start with the finished text, not strand a job.
     g.win.update(&mut g.app, |s, _, cx| s.enqueue(cx))??;
     assert_eq!(g.render()?.prompt, "preview only");
+    Ok(())
+}
+
+#[core::prelude::v1::test]
+fn auto_enhance_once_per_click_from_original_across_batches() -> Result<()> {
+    let mut g = Gui::new()?;
+    g.win.update(&mut g.app, |s, _, cx| {
+        s.enhance = true;
+        s.count = 2;
+        s.fields["seed"].update(cx, |f, cx| f.set_text("700", cx));
+        cx.notify();
+    })?;
+    g.click("generate")?;
+    let first = g.enhance_id()?;
+    g.click("queue")?;
+    g.event(Event::Enhanced(first, Ok("version one".into())))?;
+    g.click("queue")?;
+    for version in ["version one", "version two", "version three"] {
+        if version != "version one" {
+            let id = g.enhance_id()?;
+            g.event(Event::Enhanced(id, Ok(version.into())))?;
+        }
+        for seed in [700, 701] {
+            let job = g.render()?;
+            assert_eq!(job.prompt, version);
+            assert_eq!(job.settings.seed, seed);
+        }
+    }
+    g.click("generate")?;
+    let id = g.enhance_id()?;
+    g.win.update(&mut g.app, |s, _, cx| {
+        assert_eq!(s.prompt.read(cx).text(), "version three");
+        s.prompt.update(cx, |f, cx| f.set_text("edited draft", cx));
+        cx.notify();
+    })?;
+    g.click("queue")?;
+    g.event(Event::Enhanced(id, Err(anyhow::anyhow!("failed batch"))))?;
+    let Command::Enhance(id, text) = g.rx.try_recv()? else {
+        anyhow::bail!("expected next independent batch")
+    };
+    assert_eq!(text.prompt, "edited draft");
+    g.event(Event::Enhanced(id, Ok("new version".into())))?;
+    for _ in 0..2 {
+        assert_eq!(g.render()?.prompt, "new version");
+    }
+    g.click("enhance-undo")?;
+    g.win.update(&mut g.app, |s, _, cx| {
+        assert_eq!(s.prompt.read(cx).text(), "edited draft");
+    })?;
+    assert!(g.rx.try_recv().is_err());
     Ok(())
 }
