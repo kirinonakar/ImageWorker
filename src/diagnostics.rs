@@ -54,6 +54,11 @@ pub fn report_with_config(cfg: &Config, error: Option<&anyhow::Error>) -> String
             check(path.is_file(), path.display().to_string());
         }
     }
+    let output = cfg.output_dir();
+    check(
+        output.is_dir(),
+        format!("{} · {}", t("출력 폴더", "Output folder"), output.display()),
+    );
     let dirs = crate::cuda::runtime_dirs(&cfg.cuda);
     let cuda = &dirs[0];
     match crate::sysmon::available_vram() {
