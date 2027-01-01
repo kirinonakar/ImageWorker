@@ -21,6 +21,8 @@ pub(super) struct ResizeJob {
 pub(super) struct Enhancing {
     id: u64,
     original: String,
+    // On retry the editor still shows the previous enhancement.
+    editor_at_start: String,
     /// Generate with automatic Enhance reserves its own batch first, ahead of later clicks.
     first: Vec<Job>,
 }
@@ -65,8 +67,18 @@ impl Studio {
     }
     /// 프롬프트를 확장한다. `generate`가 참이면 확장 후 바로 생성을 시작한다.
     pub(super) fn enhance_now(&mut self, cx: &mut Context<Self>, generate: bool) -> Result<()> {
+        self.start_enhance(self.prompt.read(cx).text(), generate, cx)
+    }
+
+    pub(super) fn retry_enhance(&mut self, cx: &mut Context<Self>) -> Result<()> {
+        let Some(original) = self.prompt_undo.clone() else {
+            return Ok(());
+        };
+        self.start_enhance(original, false, cx)
+    }
+
+    fn start_enhance(&mut self, prompt: String, generate: bool, cx: &mut Context<Self>) -> Result<()> {
         ensure!(!self.busy, t("이미 생성 중입니다", "Already generating"));
-        let prompt = self.prompt.read(cx).text();
         ensure!(
             !prompt.trim().is_empty(),
             t("프롬프트를 입력하세요", "Enter a prompt")
@@ -104,6 +116,7 @@ impl Studio {
         self.enhancing = Some(Enhancing {
             id,
             original: prompt,
+            editor_at_start: self.prompt.read(cx).text(),
             first,
         });
         self.busy = true;
@@ -199,7 +212,7 @@ impl Studio {
             .as_ref()
             .filter(|e| {
                 jobs.first()
-                    .is_some_and(|j| j.prompt.trim() == e.original.trim())
+                    .is_some_and(|j| j.prompt.trim() == e.editor_at_start.trim())
             })
             .map(|e| e.id);
         if let Some(job) = jobs.first() {
@@ -234,7 +247,6 @@ impl Studio {
         self.progress = None;
         self.started = None;
         self.error = false;
-        self.prompt_undo = None;
         let expanded = match result {
             // Stop can race the worker's successful final token.
             _ if self.cancel.load(Ordering::Relaxed) => {
@@ -243,7 +255,7 @@ impl Studio {
             }
             Ok(text) if !text.trim().is_empty() => {
                 let text = text.trim().to_owned();
-                if self.prompt.read(cx).text() == run.original {
+                if self.prompt.read(cx).text() == run.editor_at_start {
                     self.prompt.update(cx, |p, cx| p.set_text(text.clone(), cx));
                     self.prompt_undo = Some(run.original);
                 }

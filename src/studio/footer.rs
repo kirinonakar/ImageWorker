@@ -284,8 +284,20 @@ impl Studio {
                                         cx.notify()
                                     })),
                             )
-                            .when_some(self.prompt_undo.clone().filter(|_| !self.busy), |r, _| {
-                                r.child(
+                            .when(self.prompt_undo.is_some() && !self.busy, |r| {
+                                r.child(icon_button(
+                                    "enhance-retry",
+                                    "\u{E72C}",
+                                    t("원문으로 다시 확장", "Enhance again from the original prompt"),
+                                )
+                                .w(px(26.)).h(px(24.)).text_size(px(14.))
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    if let Err(e) = s.retry_enhance(cx) {
+                                        s.fail(e)
+                                    }
+                                    cx.notify()
+                                })))
+                                .child(
                                     button("enhance-undo", t("되돌리기", "Undo"), false)
                                         .h(px(24.))
                                         .text_size(px(12.))

@@ -84,20 +84,31 @@ impl Gui {
                 })
                 .collect();
             let b = match which {
-                "enhance-now" => {
+                "enhance-now" | "enhance-retry" | "enhance-undo" => {
                     let toggle = boxes
                         .iter()
                         .filter(|b| (b.2 - 96.).abs() < 1. && (b.3 - 24.).abs() < 1.)
                         .max_by(|a, b| a.1.total_cmp(&b.1))
                         .expect("Enhance checkbox");
-                    boxes
+                    let mut controls: Vec<_> = boxes
                         .iter()
                         .filter(|b| {
                             b.0 > toggle.0 + toggle.2
                                 && (b.1 - toggle.1).abs() < 1.
                                 && (b.3 - 24.).abs() < 1.
                         })
-                        .min_by(|a, b| a.0.total_cmp(&b.0))
+                        .collect();
+                    controls.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    // A rounded button can contribute multiple painted quads.
+                    controls.dedup_by_key(|b| b.0.to_bits());
+                    if which == "enhance-retry" {
+                        assert_eq!(controls[1].2, 26.);
+                    }
+                    controls.get(match which {
+                        "enhance-now" => 0,
+                        "enhance-retry" => 1,
+                        _ => 2,
+                    }).copied()
                 }
                 "generate" => boxes
                     .iter()
@@ -168,6 +179,37 @@ impl Gui {
         ))?;
         Ok(j)
     }
+}
+
+#[core::prelude::v1::test]
+fn retry_reuses_original_and_keeps_preview_until_success() -> Result<()> {
+    let mut g = Gui::new()?;
+    g.click("enhance-now")?;
+    let id = g.enhance_id()?;
+    g.event(Event::Enhanced(id, Ok("first version".into())))?;
+    g.click("enhance-retry")?;
+    let id = g.enhance_id()?;
+    g.event(Event::Enhanced(id, Err(anyhow::anyhow!("failed"))))?;
+    g.click("enhance-retry")?;
+    let id = g.enhance_id()?;
+    g.win.update(&mut g.app, |s, _, cx| {
+        assert_eq!(s.prompt.read(cx).text(), "first version");
+    })?;
+    g.click("queue")?;
+    g.event(Event::Enhanced(id, Ok("second version".into())))?;
+    assert_eq!(g.render()?.prompt, "second version");
+    g.click("enhance-retry")?;
+    let id = g.enhance_id()?;
+    g.event(Event::Enhanced(id, Ok("third version".into())))?;
+    g.win.update(&mut g.app, |s, _, cx| {
+        assert_eq!(s.prompt.read(cx).text(), "third version");
+    })?;
+    g.click("enhance-undo")?;
+    g.win.update(&mut g.app, |s, _, cx| {
+        assert_eq!(s.prompt.read(cx).text(), "short prompt");
+    })?;
+    assert!(g.rx.try_recv().is_err());
+    Ok(())
 }
 
 #[core::prelude::v1::test]
