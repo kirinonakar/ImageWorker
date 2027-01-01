@@ -35,6 +35,8 @@ impl Catalog {
         );
         let root = std::path::absolute(root)?;
         let mut cat = Self::default();
+        cat.enhance_system_prompt = cfg.enhance_system_prompt.trim().to_owned();
+        cat.enhance_replace_system = cfg.enhance_replace_system && !cat.enhance_system_prompt.is_empty();
         let mut parts = Vec::new();
         let mut weights = vec![];
         let mut upscale_files = Vec::new();

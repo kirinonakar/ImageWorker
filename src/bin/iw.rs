@@ -423,6 +423,9 @@ fn main() -> Result<()> {
         }
         Cmd::Batch | Cmd::Mcp => {
             let mcp = matches!(cli.cmd, Cmd::Mcp);
+            if mcp {
+                process_job::install().context("MCP worker process cleanup")?;
+            }
             let mut cat = cat.map_err(|e| format!("{e:#}\n{CATALOG_FIX}"));
             let shared = Arc::new(Shared::new());
             let (tx, rx) = mpsc::channel::<String>();
@@ -437,9 +440,7 @@ fn main() -> Result<()> {
                         Ok(req) => req,
                         Err(_) => {
                             let error = json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}});
-                            if !shared.send(&error) {
-                                break;
-                            }
+                            shared.send(&error);
                             continue;
                         }
                     };
@@ -470,9 +471,7 @@ fn main() -> Result<()> {
                     }
                     if let Some(reply) = rpc(&req, &cat, &cfg, &shared, &gpu_tx, &cancel) {
                         shared.unregister(id);
-                        if !shared.send(&reply) {
-                            break;
-                        }
+                        shared.send(&reply);
                     }
                 }
                 drop(gpu_tx);
@@ -499,7 +498,7 @@ fn main() -> Result<()> {
                         Ok(result)
                     })()
                     .unwrap_or_else(|e| json!({"error":format!("{e:#}")}));
-                    if !shared.send(&result) {
+                    if !shared.try_send(&result) {
                         break;
                     }
                 }
@@ -608,7 +607,14 @@ impl Shared {
             jobs: Mutex::default(),
         }
     }
-    fn send(&self, value: &Value) -> bool {
+    fn send(&self, value: &Value) {
+        // A closed MCP response pipe also ends the session, even if the
+        // client still holds a copy of the stdin writer.
+        if !self.try_send(value) {
+            std::process::exit(0);
+        }
+    }
+    fn try_send(&self, value: &Value) -> bool {
         let mut out = self.out.lock().unwrap_or_else(|e| e.into_inner());
         writeln!(out, "{value}").is_ok() && out.flush().is_ok()
     }
@@ -1048,6 +1054,13 @@ fn input(mcp: bool, shared: Arc<Shared>, tx: mpsc::Sender<String>) {
         if tx.send(line).is_err() {
             break;
         }
+    }
+    drop(tx);
+    if mcp {
+        // Allow short piped requests to flush, but bound shutdown even if the
+        // dispatcher is still busy or a GPU worker stops responding.
+        thread::sleep(Duration::from_secs(1));
+        std::process::exit(0);
     }
 }
 fn reply_text(id: &Value, result: Result<Value>) -> Value {

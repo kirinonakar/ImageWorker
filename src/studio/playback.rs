@@ -1034,9 +1034,7 @@ impl Studio {
                 .child(button("video-open", "↗", false).on_click({
                     let open_path = path.clone();
                     move |_, _, _| {
-                        let _ = std::process::Command::new("explorer.exe")
-                            .arg(&open_path)
-                            .spawn();
+                        super::open_external(&open_path);
                     }
                 })),
         )

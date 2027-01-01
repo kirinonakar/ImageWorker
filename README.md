@@ -22,6 +22,8 @@ An image and video generation app for Windows x64, built with Rust + GPUI. Infer
 
 Enable **Enhance** to rewrite prompts locally before generation, or click **Enhance now** to review the result first. Choose the encoder under **Model Settings → Prompt Enhance** and click **Save**.
 
+**Custom system prompt** applies to both encoders and all generation modes. **Append to default** adds your instructions after the model-specific guidance. **Replace entirely** keeps your original request and visual inputs and removes all automatic instructions, including reference and audio guidance. Leave the field blank to restore the defaults.
+
 For Qwen3.5 9B, keep `tokenizer_qwen3.5.json` next to the executable or in `tokenizers`. For Gemma 4 12B, put [`gemma4_12b_int8_convrot.safetensors`](https://huggingface.co/Comfy-Org/gemma-4/blob/main/text_encoders/gemma4_12b_int8_convrot.safetensors) in `text_encoders`. It includes its tokenizer and supports ordered reference images.
 
 ImageWorker adapts the wording to the selected model. Anima combines tags and prose, SDXL and SD 1.5 use tags, and other models use natural language. For edits, Enhance uses the input image, references and selected region to describe the change or the finished image.

@@ -4,6 +4,26 @@ use super::*;
 use crate::Config;
 
 #[test]
+fn qwen_keeps_source_detail_and_reserves_room_for_text() {
+    assert_eq!(qwen_vision_size(448, 448, 1), (448, 448));
+    assert_eq!(qwen_vision_size(1920, 1080, 2), (1920, 1080));
+    assert_eq!(qwen_vision_size(3840, 2160, 1), (2112, 1184));
+    assert_eq!(qwen_vision_size(3840, 2160, 2), (2112, 1184));
+    assert_eq!(qwen_vision_size(3840, 2160, 4), (1504, 832));
+    for count in 1..=16 {
+        for (w, h) in [(3840, 2160), (1024, 1024), (900, 1440), (16000, 100), (1920, 1080)] {
+            let (x, y) = qwen_vision_size(w, h, count);
+            assert_eq!((y, x), qwen_vision_size(h, w, count));
+            if (x, y) != (w, h) {
+                assert_eq!((x % 32, y % 32), (0, 0));
+            }
+            let tokens = ((x + 16) / 32) * ((y + 16) / 32);
+            assert!(tokens * count as u32 <= 5040);
+        }
+    }
+}
+
+#[test]
 fn gemma_grids_preserve_detail_and_bound_multi_image_inputs() {
     assert_eq!(gemma_vision_size(448, 448, 1), (768, 768));
     assert_eq!(gemma_vision_size(1440, 900, 1), (2016, 1248));

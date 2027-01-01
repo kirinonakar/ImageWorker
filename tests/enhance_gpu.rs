@@ -38,9 +38,10 @@ fn switch_encoders_and_read_ordered_images() -> Result<()> {
     .save(&blue)?;
     let mut input = Vec::new();
     for name in ["gemma4_12b_int8_convrot", "qwen3.5_9b_int8_convrot"] {
-        let cfg = Config {
+        let mut cfg = Config {
             root: root.clone().into(),
             enhance_model: format!("text_encoders/{name}.safetensors"),
+            enhance_system_prompt: "Mention the city and weather in the first sentence.".into(),
             ..Default::default()
         };
         let mut cat = cfg.catalog()?;
@@ -49,17 +50,19 @@ fn switch_encoders_and_read_ordered_images() -> Result<()> {
         job.seed = 42;
         job.max_tokens = 100;
         job.temperature = 0.;
-        for refs in [
-            vec![],
-            images.clone(),
-            images.iter().rev().cloned().collect(),
-        ] {
-            if !refs.is_empty() {
-                job.system = "Report only the colors of the shapes in picture order.".into();
-                job.prompt = "Which color is each circle?".into();
-                job.images = refs;
-                job.max_tokens = 32;
-            }
+        assert!(job.system.ends_with(&cfg.enhance_system_prompt));
+        writeln!(input, "{}", json!({"text_generation": job}))?;
+        cfg.enhance_replace_system = true;
+        cfg.enhance_system_prompt = "Report only the colors of the shapes in picture order.".into();
+        let mut cat = cfg.catalog()?;
+        cat.moss_tokenizer = Some(exe.with_file_name("tokenizer_qwen3.5.json"));
+        let mut job = cat.enhance_job("Which color is each circle?", 0., EnhanceMode::Edit)?;
+        assert_eq!(job.system, cfg.enhance_system_prompt);
+        job.seed = 42;
+        job.temperature = 0.;
+        job.max_tokens = 32;
+        for refs in [images.clone(), images.iter().rev().cloned().collect()] {
+            job.images = refs;
             writeln!(input, "{}", json!({"text_generation": job}))?;
         }
         job.images = vec![blue.clone()];

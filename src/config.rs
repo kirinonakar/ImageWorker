@@ -88,6 +88,10 @@ pub struct Config {
     /// Relative encoder path. Empty prefers the original MOSS encoder.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub enhance_model: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub enhance_system_prompt: String,
+    #[serde(default)]
+    pub enhance_replace_system: bool,
     /// Relative paths explicitly added (true) or hidden (false) in Prompt Enhance.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub enhance_files: BTreeMap<String, bool>,
@@ -126,6 +130,8 @@ impl Default for Config {
             cuda: PathBuf::new(),
             resize_mp: None,
             enhance_model: String::new(),
+            enhance_system_prompt: String::new(),
+            enhance_replace_system: false,
             enhance_files: BTreeMap::new(),
             background_model: String::new(),
         }

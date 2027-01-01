@@ -133,6 +133,47 @@ fn enhance_selection_is_persistent_and_independent() -> Result<()> {
 }
 
 #[test]
+fn custom_enhance_system_is_applied_once_after_model_guidance() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let model = h3_workflow_catalog(root)?.find(PIKA_REF)?.clone();
+    fs::write(root.join("text_encoders/gemma4_12b_int8_convrot.safetensors"), [])?;
+    let custom = "한국어로만 작성.\nKeep names.";
+    let prompt = "use <Picture 1>";
+    let input = root.join("first.png");
+    let refs = [root.join("second.png")];
+    let video = |cat: &Catalog| cat.enhance_with_input(prompt, 0., &model, Some(&input), &refs, None);
+    let mut cfg = Config { root: root.into(), ..Default::default() };
+    let original = video(&cfg.catalog()?)?;
+    cfg.enhance_system_prompt = custom.into();
+    cfg.save_to(root)?;
+    let appended = video(&Config::read_from(root)?.catalog()?)?;
+    assert_eq!(appended.system, format!("{}\n\n{custom}", original.system));
+    assert_eq!(appended.prompt, original.prompt);
+    cfg.enhance_replace_system = true;
+    cfg.save_to(root)?;
+    let cat = Config::read_from(root)?.catalog()?;
+    let replaced = video(&cat)?;
+    assert_eq!(replaced.system, custom);
+    assert_eq!(replaced.prompt, prompt);
+    assert_eq!(replaced.images, original.images);
+    assert_eq!(cat.enhance_job(prompt, 0., EnhanceMode::Generate)?.system, custom);
+    let mut image = model;
+    image.family = crate::Family::QwenImage21;
+    let region = Some([0., 0., 0.5, 0.5]);
+    let edit = cat.enhance_with_input(prompt, 0., &image, Some(&input), &refs, region)?;
+    assert_eq!(edit.system, custom);
+    assert_eq!(edit.prompt, prompt);
+    assert_eq!(edit.region, region);
+    assert_eq!(edit.images, [input.clone(), refs[0].clone()]);
+    cfg.enhance_system_prompt = "  \n".into();
+    let fallback = cfg.catalog()?.enhance_with_input(prompt, 0., &image, Some(&input), &refs, region)?;
+    assert!(fallback.system.contains("close-up"));
+    assert_eq!(fallback.temperature, edit.temperature);
+    Ok(())
+}
+
+#[test]
 fn enhance_video_sound_and_reference_tags() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();

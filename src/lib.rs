@@ -21,6 +21,7 @@ pub mod engine;
 pub mod film;
 pub mod media;
 pub mod prefetch;
+pub mod process_job;
 pub mod session;
 pub mod sysmon;
 

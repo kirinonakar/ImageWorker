@@ -772,18 +772,38 @@ fn gemma_vision_size(w: u32, h: u32, count: usize) -> (u32, u32) {
     (side(w), side(h))
 }
 
+/// Qwen3.5 merges 2x2 patches of 16 pixels each. Match Gemma's peak pixel
+/// budget per image, leaving at least 3152 of the 8192 input tokens for text
+/// and picture markers. The native encoder rounds each side to the nearest grid.
+fn qwen_vision_size(w: u32, h: u32, count: usize) -> (u32, u32) {
+    const GRID: u32 = 32;
+    let budget = 5040 / count.max(2) as u32;
+    let cells = |n: u32| ((u64::from(n) + u64::from(GRID / 2)) / u64::from(GRID)).max(1);
+    if w.max(h) <= 16384 && cells(w) * cells(h) <= u64::from(budget) {
+        // Let the encoder handle small images, including its minimum area.
+        return (w, h);
+    }
+    let scale = (f64::from(budget) / (f64::from(w) * f64::from(h))).sqrt();
+    let side = |n| ((f64::from(n) * scale) as u32).clamp(1, budget.min(16384 / GRID));
+    let (cols, rows) = (side(w), side(h));
+    (cols.min(rows * 200) * GRID, rows.min(cols * 200) * GRID)
+}
+
 /// Bound the vision token count independently of the generation canvas. Decode
 /// each source only once; the optional crop is taken from the original pixels.
 pub(crate) fn enhance_pixels(job: &TextJob) -> Result<Vec<RgbImage>> {
     job.validate_images()?;
+    let size = if job.tokenizer.as_os_str().is_empty() {
+        gemma_vision_size
+    } else {
+        qwen_vision_size
+    };
     let thumbnail = |img: &image::DynamicImage| {
-        if job.tokenizer.as_os_str().is_empty() {
-            let (w, h) = gemma_vision_size(img.width(), img.height(), job.image_count());
-            img.resize_exact(w, h, FilterType::CatmullRom).into_rgb8()
-        } else if img.width().max(img.height()) > 448 {
-            img.resize(448, 448, FilterType::Triangle).into_rgb8()
-        } else {
+        let (w, h) = size(img.width(), img.height(), job.image_count());
+        if (w, h) == (img.width(), img.height()) {
             img.to_rgb8()
+        } else {
+            img.resize_exact(w, h, FilterType::CatmullRom).into_rgb8()
         }
     };
     let mut pictures = Vec::with_capacity(job.image_count());

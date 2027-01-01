@@ -27,6 +27,10 @@ pub struct Catalog {
     #[serde(skip)]
     enhance_llm: Option<PathBuf>,
     #[serde(skip)]
+    enhance_system_prompt: String,
+    #[serde(skip)]
+    enhance_replace_system: bool,
+    #[serde(skip)]
     pub moss_tokenizer: Option<PathBuf>,
     pub models: Vec<Model>,
     pub loras: BTreeMap<String, PathBuf>,
@@ -56,6 +60,24 @@ impl Catalog {
     }
 
     pub fn enhance_job(&self, prompt: &str, vram: f64, mode: EnhanceMode) -> Result<TextJob> {
+        let mut job = self.base_enhance_job(prompt, vram, mode)?;
+        self.apply_enhance_system(&mut job, prompt);
+        Ok(job)
+    }
+
+    fn apply_enhance_system(&self, job: &mut TextJob, prompt: &str) {
+        if self.enhance_replace_system {
+            job.system.clone_from(&self.enhance_system_prompt);
+            // Remove built-in instructions appended to the user turn as well.
+            // Keep sampling settings, the region and the ordered attachments.
+            job.prompt = prompt.trim().to_owned();
+        } else if !self.enhance_system_prompt.is_empty() {
+            job.system.push_str("\n\n");
+            job.system.push_str(&self.enhance_system_prompt);
+        }
+    }
+
+    fn base_enhance_job(&self, prompt: &str, vram: f64, mode: EnhanceMode) -> Result<TextJob> {
         Ok(TextJob {
             llm_path: self.enhance_llm.clone().with_context(|| {
                 tr!(
@@ -103,7 +125,7 @@ impl Catalog {
         region: Option<[f32; 4]>,
     ) -> Result<TextJob> {
         let mode = model.enhance_mode(input.is_some());
-        let mut job = self.enhance_job(prompt, vram, mode)?;
+        let mut job = self.base_enhance_job(prompt, vram, mode)?;
         if let Some(primary) = input {
             job.images.extend(std::iter::once(primary)
                 .chain(refs.iter().filter(|_| model.multiple_inputs()).map(PathBuf::as_path))
@@ -122,6 +144,7 @@ impl Catalog {
             job.system.push_str("\nThis model produces silent video. Show visible actions and lip movements without adding soundtrack cues or subtitles unless requested.");
         }
         job.validate_images()?;
+        self.apply_enhance_system(&mut job, prompt);
         Ok(job)
     }
     pub fn find(&self, query: &str) -> Result<&Model> {

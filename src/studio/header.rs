@@ -171,8 +171,7 @@ impl Studio {
                             .on_click(cx.listener(|s, _, _, _| {
                                 let path = s.cfg.output_dir();
                                 let _ = std::fs::create_dir_all(&path);
-                                let _ =
-                                    std::process::Command::new("explorer.exe").arg(path).spawn();
+                                super::open_external(path);
                             })),
                     ),
             )

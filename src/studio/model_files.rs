@@ -40,6 +40,9 @@ pub(super) struct Editor {
     picking: bool,
     show_enhance: bool,
     enhance_model: String,
+    enhance_system_prompt: Field,
+    enhance_replace_system: bool,
+    show_system_prompt: bool,
     package: Option<Package>,
     package_files: BTreeMap<String, String>,
     weights: [Vec<Weight>; Package::ALL.len()],
@@ -141,6 +144,9 @@ impl Studio {
         let current = self.cat.models.get(self.current);
         let search = field("", cx);
         cx.observe(&search, |_, _, cx| cx.notify()).detach();
+        let enhance_system_prompt = field(&self.cfg.enhance_system_prompt, cx);
+        enhance_system_prompt.update(cx, |e, cx| e.set_rows(8, cx));
+        cx.observe(&enhance_system_prompt, |_, _, cx| cx.notify()).detach();
         self.model_editor = Some(Editor {
             list_scroll: ListScroll::default(),
             form_scroll: ListScroll::default(),
@@ -149,6 +155,9 @@ impl Studio {
             family: current.map_or(Family::Anima, |m| m.family),
             show_enhance: false,
             enhance_model: self.cfg.enhance_model.clone(),
+            enhance_system_prompt,
+            enhance_replace_system: self.cfg.enhance_replace_system,
+            show_system_prompt: false,
             package: None,
             package_files: self.cfg.package_files.clone(),
             weights: Package::ALL.map(|p| p.files(&self.cfg)),
@@ -417,6 +426,8 @@ impl Studio {
         let edits = &editor.edits;
         let mut base = self.cfg.clone();
         base.enhance_model.clone_from(&editor.enhance_model);
+        base.enhance_system_prompt = editor.enhance_system_prompt.read(cx).text();
+        base.enhance_replace_system = editor.enhance_replace_system;
         base.package_files.clone_from(&editor.package_files);
         for (key, value) in &base.package_files {
             if self.cfg.package_files.get(key) != Some(value) {
@@ -513,6 +524,8 @@ impl Studio {
                             .when(
                                 !self.cat.combinations.is_empty()
                                     || editor.enhance_model != self.cfg.enhance_model
+                                    || editor.enhance_replace_system != self.cfg.enhance_replace_system
+                                    || editor.enhance_system_prompt.read(cx).text() != self.cfg.enhance_system_prompt
                                     || editor.package_files != self.cfg.package_files
                                     || !editor.edits.is_empty()
                                     || editor.preview.is_some(),
@@ -555,11 +568,68 @@ impl Studio {
                 "자동 확장과 지금 확장에 함께 사용합니다.",
                 "Used for automatic Enhance and Enhance now.",
             )));
+        let replace = editor.enhance_replace_system;
+        let status = if editor.enhance_system_prompt.read(cx).text().trim().is_empty() {
+            t("기본값", "Default")
+        } else if replace {
+            t("완전히 대체", "Replace")
+        } else {
+            t("추가", "Append")
+        };
+        let title = t("사용자 시스템 프롬프트", "Custom system prompt");
+        let marker = if editor.show_system_prompt { "−" } else { "+" };
+        form = form.child(
+            button("enhance-system-toggle", format!("{marker}  {title} · {status}"), editor.show_system_prompt)
+                .h(px(30.)).justify_start()
+                .on_click(cx.listener(|s, _, _, cx| {
+                    if let Some(editor) = &mut s.model_editor {
+                        editor.show_system_prompt = !editor.show_system_prompt;
+                        cx.notify();
+                    }
+                })),
+        );
+        if editor.show_system_prompt {
+            form = form.child(Self::enhance_system_form(editor, cx));
+        }
+        self.enhance_model_form(form, editor, cat, cx)
+    }
+
+    fn enhance_system_form(editor: &Editor, cx: &mut Context<Self>) -> Div {
+        let replace = editor.enhance_replace_system;
+        let mut modes = row().flex_none();
+        for (id, name, value) in [
+            ("enhance-append", t("기본 프롬프트에 추가", "Append to default"), false),
+            ("enhance-replace", t("완전히 대체", "Replace entirely"), true),
+        ] {
+            modes = modes.child(button(id, name, replace == value).on_click(
+                cx.listener(move |s, _, _, cx| {
+                    if let Some(editor) = &mut s.model_editor {
+                        editor.enhance_replace_system = value;
+                        cx.notify();
+                    }
+                }),
+            ));
+        }
+        column().flex_none().min_w_0()
+            .child(modes)
+            .child(editor.enhance_system_prompt.clone())
+            .child(label(if replace {
+                t("기본 지시를 모두 제외하고 입력한 지시만 사용합니다. 비우면 기본값을 사용합니다.",
+                  "Use only your instructions. Leave blank to use the defaults.")
+            } else {
+                t("모델별 기본 지시 뒤에 추가합니다. 비우면 기본값을 사용합니다.",
+                  "Append after model-specific instructions. Leave blank to use the defaults.")
+            }))
+    }
+
+    fn enhance_model_form(
+        &self, mut form: Stateful<Div>, editor: &Editor, cat: &Catalog, cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         form = form.child(
             row().flex_none()
                 .child(button(ADD_ENHANCE, t("파일 추가…", "Add file…"), true)
                     .on_click(cx.listener(|s, _, _, cx| s.pick_component(ADD_ENHANCE.into(), cx))))
-                .child(button("reset-enhance", t("초기화", "Reset"), false)
+                .child(button("reset-enhance", t("모델 목록 초기화", "Reset model list"), false)
                     .on_click(cx.listener(|s, _, _, cx| {
                         if let Err(err) = s.change_enhance_list(None, None, cx) {
                             s.fail(err);
@@ -753,7 +823,7 @@ impl Studio {
                 list = list.child(item);
             }
         }
-        let aliases = "Prompt Enhance 프롬프트 확장 향상 Qwen3.5 Gemma4 Gemma 4 12B";
+        let aliases = "Prompt Enhance 프롬프트 확장 향상 Qwen3.5 Gemma4 Gemma 4 12B 사용자 시스템 Custom system prompt";
         let show_entry = sidebar::matches_search([aliases], &terms)
             || cat.enhance_models.iter().any(|r| {
                 sidebar::matches_search([aliases, &r.value, &r.expected], &terms)

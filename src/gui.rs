@@ -2,6 +2,7 @@
 mod editor;
 mod scrollbar;
 mod studio;
+mod taskbar;
 mod window_shortcut;
 use gpui::{prelude::*, *};
 use imageworker::{Config, apply_language};
@@ -15,6 +16,13 @@ fn main() {
             std::process::exit(1);
         }
         return;
+    }
+    if let Err(error) = imageworker::process_job::install() {
+        rfd::MessageDialog::new()
+            .set_title("ImageWorker")
+            .set_description(format!("Failed to initialize worker process cleanup. {error}"))
+            .show();
+        std::process::exit(1);
     }
     gpui_platform::application().run(|cx: &mut App| {
         let display = cx.primary_display().map(|d| d.bounds().size);
@@ -42,7 +50,9 @@ fn main() {
             },
             move |window, cx| {
                 window_shortcut::install(window);
-                cx.new(|cx| Studio::with_config(config, cx))
+                let studio = cx.new(|cx| Studio::with_config(config, cx));
+                taskbar::install(window, &studio, cx);
+                studio
             },
         );
         cx.spawn(async move |cx| {

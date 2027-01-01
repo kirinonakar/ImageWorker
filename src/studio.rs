@@ -235,7 +235,21 @@ pub(super) struct Studio {
     events: Sender<Event>,
     cancel: Arc<AtomicBool>,
 }
+
+fn open_external(path: impl AsRef<std::ffi::OsStr>) {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::CREATE_BREAKAWAY_FROM_JOB;
+    let _ = std::process::Command::new("explorer.exe")
+        .creation_flags(CREATE_BREAKAWAY_FROM_JOB)
+        .arg(path)
+        .spawn();
+}
+
 impl Studio {
+    pub(super) fn taskbar_progress(&self) -> crate::taskbar::Progress {
+        crate::taskbar::Progress::new(self.busy, self.percent())
+    }
+
     #[cfg(all(test, feature = "render-tests"))]
     pub(super) fn new(cx: &mut Context<Self>) -> Self {
         Self::with_config(Config::read(), cx)

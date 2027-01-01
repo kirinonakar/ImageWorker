@@ -241,6 +241,52 @@ fn prompt_enhance_selection_stays_in_editor_until_save() -> Result<()> {
         assert_eq!(s.model_editor.as_ref().unwrap().enhance_model, id);
         assert!(s.cfg.enhance_model.is_empty());
     })?;
+    // Toggle the system prompt, then click the inactive mode directly below it.
+    for expand in [true, false] {
+        app.run_until_parked();
+        app.update_window(handle.into(), |_, w, cx| {
+            w.draw(cx).clear(cx);
+            let scale = w.scale_factor();
+            let toggle = w.painted_quads().iter()
+                .filter(|q| (q.bounds.size.height.0 / scale - 30.).abs() < 1.)
+                .max_by(|a, b| a.bounds.size.width.0.total_cmp(&b.bounds.size.width.0))
+                .expect("system prompt toggle").bounds;
+            let center = if expand {
+                toggle.center()
+            } else {
+                w.painted_quads().iter().filter(|q| {
+                    q.background == solid_background(rgb(0x293240))
+                        && (q.bounds.size.height.0 / scale - 34.).abs() < 1.
+                        && q.bounds.origin.x >= toggle.origin.x
+                        && q.bounds.origin.y > toggle.origin.y
+                }).min_by(|a, b| a.bounds.origin.y.0.total_cmp(&b.bounds.origin.y.0))
+                    .expect("replace mode").bounds.center()
+            };
+            let position = point(px(center.x.0 / scale), px(center.y.0 / scale));
+            for event in [
+                PlatformInput::MouseMove(MouseMoveEvent { position, ..Default::default() }),
+                PlatformInput::MouseDown(MouseDownEvent {
+                    position, button: MouseButton::Left, click_count: 1, ..Default::default()
+                }),
+                PlatformInput::MouseUp(MouseUpEvent {
+                    position, button: MouseButton::Left, click_count: 1, ..Default::default()
+                }),
+            ] {
+                w.dispatch_event(event, cx);
+            }
+        })?;
+        handle.update(&mut app, |s, _, cx| {
+            let editor = s.model_editor.as_ref().unwrap();
+            assert!(editor.show_system_prompt);
+            assert_eq!(editor.enhance_replace_system, !expand);
+            if expand {
+                editor.enhance_system_prompt.update(cx, |e, cx| e.set_text("line 1\nline 2", cx));
+            }
+            assert_eq!(editor.enhance_system_prompt.read(cx).text(), "line 1\nline 2");
+            assert!(s.cfg.enhance_system_prompt.is_empty());
+            assert!(!s.cfg.enhance_replace_system);
+        })?;
+    }
     let extra = "custom.gguf";
     let replacement = "replacement.safetensors";
     for file in [extra, replacement] {
