@@ -160,6 +160,7 @@ impl Gui {
             anyhow::bail!("expected Enhance")
         };
         assert_eq!(text.prompt, "short prompt");
+        assert!(text.max_tokens >= 2048);
         Ok(id)
     }
     fn event(&mut self, e: Event) -> Result<()> {

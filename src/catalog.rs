@@ -62,7 +62,7 @@ impl Catalog {
             images: Vec::new(),
             region: None,
             system: mode.system_prompt().to_string(),
-            max_tokens: 320,
+            max_tokens: 2048,
             temperature: match mode {
                 EnhanceMode::Generate | EnhanceMode::Edit => 0.35,
                 _ => 0.7,
