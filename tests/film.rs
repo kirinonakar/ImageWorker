@@ -140,3 +140,71 @@ fn gimm_translates_texture_and_preserves_originals() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires release CUDA DLLs, IW_FILM_WEIGHTS and IW_GIMM_WEIGHTS"]
+fn cuts_hold_until_source_timestamp_then_resume_motion() -> Result<()> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let red = [220, 20, 20].repeat(224 * 150);
+    let blue = [20, 20, 220].repeat(224 * 150);
+    let texture = |shift: usize| -> Vec<u8> {
+        (0..red.len())
+            .map(|i| {
+                let x = i / 3 % 224 + shift;
+                let y = i / 3 / 224;
+                ((x / 8 * 137) ^ (y / 8 * 61) ^ (x / 16 * y / 16 * 23)) as u8
+            })
+            .collect()
+    };
+    let (start, end) = (texture(0), texture(16));
+    for backend in ["film", "ggml", "gimm", "gimm60"] {
+        let mut command = imageworker::cuda::command(
+            env!("CARGO_BIN_EXE_iw").as_ref(),
+            std::path::Path::new(""),
+        )?;
+        if backend.starts_with("gimm") {
+            command
+                .arg("gimm-worker")
+                .arg(std::env::var("IW_GIMM_WEIGHTS")?);
+            if backend == "gimm60" {
+                command.args(["--interval", "60", "--step", "24"]);
+            }
+        } else {
+            command
+                .arg("film-worker")
+                .arg(std::env::var("IW_FILM_WEIGHTS")?)
+                .env("IW_FILM_CUDNN", if backend == "ggml" { "0" } else { "1" });
+        }
+        let mut child = command
+            .args(["224", "150"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut stdin = child.stdin.take().unwrap();
+        let input = [red.as_slice(), &blue, &start, &end].concat();
+        let writer = std::thread::spawn(move || stdin.write_all(&input));
+        let result = child.wait_with_output()?;
+        let log = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success(), "{backend} {log}");
+        writer.join().unwrap()?;
+        if backend == "film" {
+            assert!(log.contains("FILM cuDNN FP16"), "{log}");
+        }
+        let frames: Vec<_> = result.stdout.chunks(red.len()).collect();
+        let fixed = backend == "gimm60";
+        assert_eq!(frames.len(), if fixed { 10 } else { 8 });
+        let first = if fixed { 3 } else { 2 };
+        let second = first + 2;
+        assert!(frames[..first].iter().all(|&f| f == red), "{backend}");
+        assert!(
+            frames[first..second].iter().all(|&f| f == blue),
+            "{backend}"
+        );
+        assert!(frames[second] == start);
+        assert!(frames[second + 1] != start && frames[second + 1] != end);
+        assert!(frames[frames.len() - 2..].iter().all(|&f| f == end));
+    }
+    Ok(())
+}

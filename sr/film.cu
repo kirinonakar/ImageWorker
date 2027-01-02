@@ -1,6 +1,7 @@
 // FILM midpoint network for the hash-checked film_net_fp32.pt.
 // All operators run on one CUDA stream. Async frees follow the last use.
 #include "check.cuh"
+#include "scene_cut.h"
 #include "zip.h"
 #include <array>
 #include <cstdio>
@@ -352,7 +353,7 @@ extern "C" __declspec(dllexport) int film_filter(const Byte *data, size_t len, i
         Network net;
         net.init(data, len);
         net.prepare(width, height);
-        vector<Byte> raw(width * height * 3), mid(raw.size());
+        vector<Byte> raw(width * height * 3), last(raw.size());
         auto rgb = device<Byte>(raw.size());
         _setmode(_fileno(stdin), _O_BINARY);
         _setmode(_fileno(stdout), _O_BINARY);
@@ -370,19 +371,21 @@ extern "C" __declspec(dllexport) int film_filter(const Byte *data, size_t len, i
             check(n == raw.size(), "Incomplete FILM frame");
             GPU(cudaMemcpy(rgb.get(), raw.data(), n, cudaMemcpyHostToDevice));
             auto current = net.extract(rgb.get(), width, height);
-            if (count) {
+            if (count && !iw::scene_cut(last.data(), raw.data(), width, height)) {
                 net.midpoint(previous, current, rgb.get(), width, height);
-                GPU(cudaMemcpy(mid.data(), rgb.get(), n, cudaMemcpyDeviceToHost));
-                write(mid);
+                GPU(cudaMemcpy(last.data(), rgb.get(), n, cudaMemcpyDeviceToHost));
             }
+            if (count)
+                write(last);
             write(raw);
+            last.swap(raw);
             previous = move(current);
             ++count;
             if (count == 1 || count % 5 == 0)
                 fprintf(stderr, "frame %u\n", count);
         }
         check(count >= 2, "FILM needs at least two frames");
-        write(raw);
+        write(last);
         check(fflush(stdout) == 0, "Video encoder closed");
         if (count % 5)
             fprintf(stderr, "frame %u\n", count);

@@ -146,6 +146,8 @@ Choose **Options → Model settings → VFI** and select **FILM** (default) or *
 
 Open or drop a video (MP4, MOV, MKV, WebM, AVI and others), or select a generated video from history. Click **Interpolate 2×** or **Interpolate 60 fps** in the preview toolbar. The result appears in the output folder and history in the selected video format. FILM always doubles the input frame rate. For GIMM, choose **2×** (default) or **60 fps** under **Output frame rate**. Fixed 60 fps samples at 1/60-second intervals and rounds the frame count to the nearest frame. MP4 retains the first audio track as AAC. Variable-rate clips are converted to constant frame rate.
 
+FILM and GIMM automatically detect hard cuts using pixel changes and global and regional color histograms. At a detected cut, the worker repeats the preceding frame until the next source timestamp so the two shots do not blend. Output timing stays unchanged. Sudden flashes may also trigger a hold, and cuts between visually similar shots may go undetected.
+
 #### VFI model downloads
 
 Save the files in the `etcs` subfolder of your **Model Folder**. You can change each path and verify the files in **Options → Model settings → VFI**.

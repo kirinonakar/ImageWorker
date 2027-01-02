@@ -2,6 +2,7 @@
 // Architecture reference: https://github.com/kijai/ComfyUI-GIMM-VFI
 // Rust verifies the selected checkpoint digests before calling this worker.
 #include "gimm_tensor.cuh"
+#include "scene_cut.h"
 #include <cuda_fp16.h>
 #include <cstdlib>
 #include <fcntl.h>
@@ -793,8 +794,17 @@ void filter(int width, int height, Clock clock) {
             write(middle);
         };
         if (frames) {
-            if (clock.phase < clock.interval)
-                interpolate(previous, current, scale, clock, refinement, emit);
+            if (clock.phase < clock.interval) {
+                if (iw::scene_cut(last.data(), raw.data(), width, height)) {
+                    // Hold until the new source timestamp, even at fractional rates.
+                    while (clock.phase < clock.interval) {
+                        write(last);
+                        clock.phase += clock.step;
+                    }
+                } else {
+                    interpolate(previous, current, scale, clock, refinement, emit);
+                }
+            }
             clock.phase -= clock.interval;
         }
         if (clock.phase == 0) {

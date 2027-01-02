@@ -1,0 +1,39 @@
+--- a/src/api/film.cpp
++++ b/src/api/film.cpp
+@@ -8,6 +8,7 @@
+ #include <fcntl.h>
+ #include <io.h>
+ #include <algorithm>
++#include "../../../../sr/scene_cut.h"
+ #include <array>
+ #include <cmath>
+ #include <filesystem>
+@@ -261,23 +262,25 @@
+             for (int x = 0; x < width; ++x)
+                 for (int c = 0; c < 3; ++c)
+                     curr[(c * h + y + py) * w + x + px] = raw[(y * width + x) * 3 + c] / 255.f;
+-        if (count) {
++        if (count && !iw::scene_cut(rgb.data(), raw.data(), width, height)) {
+             film.run(prev.data(), curr.data(), mid.data());
+             for (int y = 0; y < height; ++y)
+                 for (int x = 0; x < width; ++x)
+                     for (int c = 0; c < 3; ++c)
+                         rgb[(y * width + x) * 3 + c] = (unsigned char)std::nearbyint(
+                             std::clamp(mid[(c * h + y + py) * w + x + px], 0.f, 1.f) * 255.f);
++        }
++        if (count)
+             write(rgb);
+-        }
+         write(raw);
++        rgb.swap(raw);
+         prev.swap(curr);
+         ++count;
+         if (count == 1 || count % 5 == 0)
+             fprintf(stderr, "frame %u\n", count);
+     }
+     require(count >= 2, "FILM needs at least two frames");
+-    write(raw);
++    write(rgb);
+     require(fflush(stdout) == 0, "Video encoder closed");
+     if (count % 5)
+         fprintf(stderr, "frame %u\n", count);

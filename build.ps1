@@ -50,10 +50,11 @@ function Test-PatchUnderlay($base, $overlay, $next = $null) {
 $patchDir=Join-Path $PSScriptRoot 'patch'
 $patched=$false
 $fp8Patch=Join-Path $patchDir 'sage-fp8.patch'
-foreach ($name in 'stable-diffusion.patch','kandinsky.patch','hires-cfg.patch','video-offload.patch','loader-progress.patch','sage-attention.patch','prompt-enhance.patch','film.patch','cuda-attention-layout.patch','wan-single-frame.patch','sampling-speed.patch','flux-qwen.patch','srvgg.patch','msvc-build.patch','sage-fp8.patch','vae.patch','rmbg3.patch','reference-resize.patch','gemma-enhance.patch','gemma-decode.patch') {
+foreach ($name in 'stable-diffusion.patch','kandinsky.patch','hires-cfg.patch','video-offload.patch','loader-progress.patch','sage-attention.patch','prompt-enhance.patch','film.patch','film-cut.patch','cuda-attention-layout.patch','wan-single-frame.patch','sampling-speed.patch','flux-qwen.patch','srvgg.patch','msvc-build.patch','sage-fp8.patch','vae.patch','rmbg3.patch','reference-resize.patch','gemma-enhance.patch','gemma-decode.patch') {
     $patch=Join-Path $patchDir $name
     if (!(Test-Path $patch)) { throw "Missing $patch" }
     if ((Invoke-GitQuiet @('-C', $sd, 'apply', '--reverse', '--check', $patch)) -ne 0) {
+        if ($name -eq 'film.patch' -and (Test-PatchUnderlay $patch (Join-Path $patchDir 'film-cut.patch'))) { continue }
         $gemma=Join-Path $patchDir 'gemma-enhance.patch'
         if ($name -eq 'prompt-enhance.patch' -and (Test-PatchUnderlay $patch $gemma)) { continue }
         if ($name -eq 'stable-diffusion.patch' -and (Test-PatchUnderlay $patch $gemma (Join-Path $patchDir 'prompt-enhance.patch'))) { continue }
@@ -79,6 +80,10 @@ if ((Invoke-GitQuiet @('-C', "$sd/ggml", 'apply', '--reverse', '--check', $ggmlP
 $toolkit = & .\cuda-toolkit.ps1
 $nativeBuild = "native/cuda-$($toolkit.Version)"
 $stamp="$nativeBuild/imageworker-revision.txt"
+if ((Test-Path $stamp) -and (Get-Item sr/scene_cut.h).LastWriteTimeUtc -gt (Get-Item $stamp).LastWriteTimeUtc) {
+    (Get-Item "$sd/src/api/film.cpp").LastWriteTimeUtc=[DateTime]::UtcNow
+    $patched=$true
+}
 if ($RebuildNative -or $patched -or !(Test-Path "$nativeBuild/bin/stable-diffusion.dll") -or
     !(Test-Path $stamp) -or (Get-Content $stamp -Raw).Trim() -ne $commit) {
     if (Test-Path $stamp) { Remove-Item -LiteralPath $stamp }
