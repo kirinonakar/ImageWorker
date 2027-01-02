@@ -34,6 +34,7 @@ pub(super) fn button(
 ) -> Stateful<Div> {
     button_style(id, active).child(text.into())
 }
+pub(super) const EDIT_ICON: &str = "\u{E70F}";
 pub(super) const TRASH_ICON: &str = "\u{E74D}";
 pub(super) const X_ICON: &str = "\u{E711}";
 

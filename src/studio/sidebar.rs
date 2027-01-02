@@ -751,6 +751,7 @@ impl Studio {
                 .on_click(cx.listener(|s, _, window, cx| {
                     s.workflow_name.read(cx).focus.clone().focus(window, cx);
                     s.workflow_name.update(cx, |f, cx| f.clear(cx));
+                    s.workflow_form_mode = workflows::FormMode::Save;
                     s.page = Page::SaveWorkflow;
                     cx.notify()
                 })),

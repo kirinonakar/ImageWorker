@@ -1,5 +1,11 @@
 use super::*;
 
+pub(super) enum FormMode {
+    Save,
+    Overwrite(String, Box<Workflow>),
+    Rename(String),
+}
+
 impl Studio {
     fn snapshot_workflow(&self, cx: &App) -> Result<Workflow> {
         let model = self
@@ -21,27 +27,55 @@ impl Studio {
     }
 
     fn save_workflow(&mut self, cx: &App) -> Result<()> {
-        let text = self.workflow_name.read(cx).text();
-        let name = text.trim();
-        ensure!(
-            !name.is_empty() && !name.contains(char::is_control),
-            t(
-                "워크플로우 이름을 한 줄로 입력하세요",
-                "Enter a single-line workflow name"
-            )
-        );
-        ensure!(
-            !self.cfg.workflows.contains_key(name),
-            t("이미 사용 중인 이름입니다", "Workflow name already in use")
-        );
-        let workflow = self.snapshot_workflow(cx)?;
         let mut cfg = self.cfg.clone();
-        cfg.workflows.insert(name.to_owned(), workflow);
+        let name;
+        if let FormMode::Overwrite(target, workflow) = &self.workflow_form_mode {
+            name = target.clone();
+            cfg.workflows.insert(name.clone(), *workflow.clone());
+        } else {
+            name = self.workflow_name.read(cx).text().trim().to_owned();
+            ensure!(
+                !name.is_empty() && !name.contains(char::is_control),
+                t(
+                    "워크플로우 이름을 한 줄로 입력하세요",
+                    "Enter a single-line workflow name"
+                )
+            );
+            let workflow = if let FormMode::Rename(old) = &self.workflow_form_mode {
+                let saved = cfg
+                    .workflows
+                    .remove(old)
+                    .context(t("워크플로우 없음", "Workflow not found"))?;
+                ensure!(
+                    !cfg.workflows.contains_key(&name),
+                    t("이미 사용 중인 이름입니다", "Workflow name already in use")
+                );
+                saved
+            } else {
+                let snapshot = self.snapshot_workflow(cx)?;
+                if cfg.workflows.contains_key(&name) {
+                    self.workflow_form_mode = FormMode::Overwrite(name, Box::new(snapshot));
+                    return Ok(());
+                }
+                snapshot
+            };
+            cfg.workflows.insert(name.clone(), workflow);
+        }
         self.pending_save.save(&cfg)?;
         self.cfg = cfg;
-        self.page = Page::Controls;
+        if matches!(self.workflow_form_mode, FormMode::Rename(_)) {
+            self.page = Page::Workflows;
+            self.status = tr!(
+                "워크플로우 이름 변경 완료 · {}",
+                "Workflow renamed · {}",
+                name
+            );
+        } else {
+            self.page = Page::Controls;
+            self.status = tr!("워크플로우 저장 완료 · {}", "Workflow saved · {}", name);
+        }
+        self.workflow_form_mode = FormMode::Save;
         self.error = false;
-        self.status = tr!("워크플로우 저장 완료 · {}", "Workflow saved · {}", name);
         Ok(())
     }
 
@@ -114,31 +148,58 @@ impl Studio {
     }
 
     pub(super) fn workflow_form(&self, cx: &mut Context<Self>) -> Div {
-        column()
-            .child(t("워크플로우로 저장", "Save as workflow"))
-            .child(label(t("워크플로우 이름", "Workflow name")))
-            .child(self.workflow_name.clone())
-            .child(
-                row()
-                    .child(
-                        button("workflow-save", t("저장", "Save"), true)
-                            .flex_1()
-                            .on_click(cx.listener(|s, _, _, cx| {
-                                if let Err(e) = s.save_workflow(cx) {
-                                    s.fail(e);
-                                }
-                                cx.notify()
-                            })),
-                    )
-                    .child(
-                        button("workflow-cancel", t("취소", "Cancel"), false)
-                            .flex_1()
-                            .on_click(cx.listener(|s, _, _, cx| {
-                                s.page = Page::Controls;
-                                cx.notify()
-                            })),
-                    ),
+        let (title, action) = match self.workflow_form_mode {
+            FormMode::Save => (
+                t("워크플로우로 저장", "Save as workflow"),
+                t("저장", "Save"),
+            ),
+            FormMode::Rename(_) => (t("워크플로우 이름 변경", "Rename workflow"), "OK"),
+            FormMode::Overwrite(..) => (
+                t(
+                    "같은 이름의 워크플로우를 덮어쓸까요?",
+                    "Overwrite the existing workflow?",
+                ),
+                "OK",
+            ),
+        };
+        let form = column().child(title);
+        let form = if let FormMode::Overwrite(name, _) = &self.workflow_form_mode {
+            form.child(
+                label(name.clone())
+                    .truncate()
+                    .id("overwrite-name")
+                    .tooltip(tip(name.clone())),
             )
+        } else {
+            form.child(label(t("워크플로우 이름", "Workflow name")))
+                .child(self.workflow_name.clone())
+        };
+        form.child(
+            row()
+                .child(
+                    button("workflow-save", action, true)
+                        .flex_1()
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            if let Err(e) = s.save_workflow(cx) {
+                                s.fail(e);
+                            }
+                            cx.notify()
+                        })),
+                )
+                .child(
+                    button("workflow-cancel", t("취소", "Cancel"), false)
+                        .flex_1()
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.page = match s.workflow_form_mode {
+                                FormMode::Save => Page::Controls,
+                                FormMode::Rename(_) => Page::Workflows,
+                                FormMode::Overwrite(..) => Page::SaveWorkflow,
+                            };
+                            s.workflow_form_mode = FormMode::Save;
+                            cx.notify()
+                        })),
+                ),
+        )
     }
 
     pub(super) fn catalog_tabs(&self, cx: &mut Context<Self>) -> Div {
@@ -179,6 +240,7 @@ impl Studio {
             }
             empty = false;
             let load = name.clone();
+            let rename = name.clone();
             let delete = name.clone();
             let confirming = self.deleting_workflow.as_ref() == Some(name);
             let mut card = column()
@@ -210,39 +272,69 @@ impl Studio {
                         )
                         .child(
                             icon_button(
+                                format!("workflow-rename-{i}"),
+                                widgets::EDIT_ICON,
+                                t("워크플로우 이름 변경", "Rename workflow"),
+                            )
+                            .on_click(cx.listener(
+                                move |s, _, window, cx| {
+                                    cx.stop_propagation();
+                                    s.deleting_workflow = None;
+                                    s.workflow_form_mode = FormMode::Rename(rename.clone());
+                                    s.workflow_name
+                                        .update(cx, |f, cx| f.set_text(rename.clone(), cx));
+                                    s.workflow_name.read(cx).focus.clone().focus(window, cx);
+                                    s.page = Page::SaveWorkflow;
+                                    cx.notify()
+                                },
+                            )),
+                        )
+                        .child(
+                            icon_button(
                                 format!("workflow-delete-{i}"),
                                 widgets::TRASH_ICON,
                                 t("워크플로우 삭제", "Delete workflow"),
                             )
                             .text_color(rgb(0xff908b))
-                            .on_click(cx.listener(move |s, _, _, cx| {
-                                cx.stop_propagation();
-                                if confirming {
-                                    if let Err(e) = s.delete_workflow(&delete) {
-                                        s.fail(e);
-                                    }
-                                } else {
+                            .on_click(cx.listener(
+                                move |s, _, _, cx| {
+                                    cx.stop_propagation();
                                     s.deleting_workflow = Some(delete.clone());
-                                }
-                                cx.notify()
-                            })),
+                                    cx.notify()
+                                },
+                            )),
                         ),
                 )
                 .child(label(w.model.clone()).truncate())
                 .child(label(format!("LoRA {}", w.settings.loras.len())));
             if confirming {
-                card = card.child(
-                    row()
-                        .justify_between()
-                        .child(label(t("이 워크플로우를 삭제할까요?", "Delete this workflow?")))
-                        .child(
-                            button(("workflow-cancel-delete", i), t("취소", "Cancel"), false)
-                                .on_click(cx.listener(|s, _, _, cx| {
-                                    s.deleting_workflow = None;
-                                    cx.notify()
-                                })),
-                        ),
-                );
+                let target = name.clone();
+                card = card
+                    .child(label(t(
+                        "이 워크플로우를 삭제할까요?",
+                        "Delete this workflow?",
+                    )))
+                    .child(
+                        row()
+                            .child(
+                                button(("workflow-confirm-delete", i), "OK", true)
+                                    .flex_1()
+                                    .on_click(cx.listener(move |s, _, _, cx| {
+                                        if let Err(e) = s.delete_workflow(&target) {
+                                            s.fail(e);
+                                        }
+                                        cx.notify()
+                                    })),
+                            )
+                            .child(
+                                button(("workflow-cancel-delete", i), t("취소", "Cancel"), false)
+                                    .flex_1()
+                                    .on_click(cx.listener(|s, _, _, cx| {
+                                        s.deleting_workflow = None;
+                                        cx.notify()
+                                    })),
+                            ),
+                    );
             }
             list = list.child(card);
         }
@@ -309,7 +401,15 @@ fn workflow_round_trip() -> Result<()> {
         s.save_workflow(cx)?;
         assert!(s.cfg.workflows["풍경"].landscape, "save the actual wide setting");
         s.prompt.update(cx, |f, cx| f.clear(cx));
-        assert!(s.save_workflow(cx).is_err());
+        s.save_workflow(cx)?;
+        assert!(matches!(s.workflow_form_mode, FormMode::Overwrite(..)));
+        assert_eq!(Config::read()?.workflows["풍경"].prompt, "하늘\nblue");
+        s.save_workflow(cx)?;
+        assert_eq!(Config::read()?.workflows["풍경"].prompt, "");
+        s.prompt.update(cx, |f, cx| f.set_text("하늘\nblue", cx));
+        s.save_workflow(cx)?;
+        s.save_workflow(cx)?;
+        s.prompt.update(cx, |f, cx| f.clear(cx));
         s.cfg = Config::read()?;
         // Old versions could persist an independently toggled, stale flag.
         s.cfg.workflows.get_mut("풍경").unwrap().landscape = false;
@@ -358,7 +458,7 @@ fn workflow_round_trip() -> Result<()> {
         app.run_until_parked();
         app.update_window(handle.into(), |_, window, cx| window.draw(cx).clear(cx))?;
     }
-    let click_card = |app: &mut HeadlessAppContext, trash: bool| -> Result<()> {
+    let click_card = |app: &mut HeadlessAppContext, target: &str| -> Result<()> {
         app.run_until_parked();
         app.update_window(handle.into(), |_, w, cx| {
             w.draw(cx).clear(cx);
@@ -367,7 +467,11 @@ fn workflow_round_trip() -> Result<()> {
                 [0x232b36, 0x354455].iter().any(|&c| q.background == solid_background(rgb(c)))
                     && q.bounds.left().0 < 322. * scale && q.bounds.size.width.0 > 200. * scale
             }).expect("workflow card").bounds;
-            let position = if trash {
+            let position = if target == "ok" {
+                point(px(card.left().0 / scale + 65.), px(card.bottom().0 / scale - 25.))
+            } else if target == "pen" {
+                point(px(card.right().0 / scale - 68.), px(card.top().0 / scale + 26.))
+            } else if target == "trash" {
                 point(px(card.right().0 / scale - 26.), px(card.top().0 / scale + 26.))
             } else {
                 point(px(card.center().x.0 / scale), px(card.center().y.0 / scale))
@@ -381,7 +485,7 @@ fn workflow_round_trip() -> Result<()> {
             }
         })
     };
-    click_card(&mut app, false)?;
+    click_card(&mut app, "load")?;
     handle.update(&mut app, |s, _, cx| {
         assert!(s.page == Page::Controls);
         assert_eq!(s.pixel_size(cx), (1152, 896));
@@ -389,13 +493,26 @@ fn workflow_round_trip() -> Result<()> {
         s.prompt.update(cx, |f, cx| f.clear(cx));
         cx.notify();
     })?;
-    click_card(&mut app, true)?;
+    click_card(&mut app, "pen")?;
+    handle.update(&mut app, |s, _, cx| -> Result<()> {
+        assert!(s.page == Page::SaveWorkflow);
+        assert_eq!(s.workflow_name.read(cx).text(), "풍경");
+        s.workflow_name.update(cx, |f, cx| f.set_text("바다", cx));
+        s.save_workflow(cx)?;
+        let saved = Config::read()?;
+        assert!(!saved.workflows.contains_key("풍경"));
+        assert_eq!(saved.workflows["바다"].prompt, "하늘\nblue");
+        cx.notify();
+        Ok(())
+    })??;
+    click_card(&mut app, "trash")?;
+    click_card(&mut app, "trash")?;
     handle.update(&mut app, |s, _, cx| {
-        assert_eq!(s.deleting_workflow.as_deref(), Some("풍경"));
+        assert_eq!(s.deleting_workflow.as_deref(), Some("바다"));
         assert!(s.page == Page::Workflows);
         assert_eq!(s.prompt.read(cx).text(), "");
     })?;
-    click_card(&mut app, true)?;
+    click_card(&mut app, "ok")?;
     handle.update(&mut app, |s, _, _| -> Result<()> {
         assert!(s.cfg.workflows.is_empty());
         assert!(Config::read()?.workflows.is_empty());
