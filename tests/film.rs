@@ -90,6 +90,10 @@ fn gimm_translates_texture_and_preserves_originals() -> Result<()> {
         let mut input = [start.as_slice(), end.as_slice()].concat();
         if fixed_60 && external {
             input.extend_from_slice(&third);
+        } else if external {
+            // Freeze, then resume motion to exercise the cached left frame.
+            input.extend_from_slice(&end);
+            input.extend_from_slice(&third);
         }
         let writer = std::thread::spawn(move || stdin.write_all(&input));
         let result = child.wait_with_output()?;
@@ -111,10 +115,16 @@ fn gimm_translates_texture_and_preserves_originals() -> Result<()> {
             }
             continue;
         }
-        assert_eq!(frames.len(), 4);
+        assert_eq!(frames.len(), if external { 8 } else { 4 });
         assert_eq!(frames[0], start);
         assert_eq!(frames[2], end);
         assert_eq!(frames[3], end);
+        if external {
+            assert_eq!(frames[4], end);
+            assert_ne!(frames[5], end);
+            assert_eq!(frames[6], third);
+            assert_eq!(frames[7], third);
+        }
         let error = |data: &[u8]| -> u64 {
             data.iter()
                 .zip(&mid)

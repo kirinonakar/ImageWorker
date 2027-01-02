@@ -2,6 +2,8 @@
 // Architecture reference: https://github.com/kijai/ComfyUI-GIMM-VFI
 // Rust verifies the selected checkpoint digests before calling this worker.
 #include "gimm_tensor.cuh"
+#include <cuda_fp16.h>
+#include <cstdlib>
 #include <fcntl.h>
 #include <io.h>
 #include <map>
@@ -44,27 +46,43 @@ T conv(T x, S p, I stride = 1, I padding = -1, I groups = 1) {
     return convolution(x, w, bias == params.end() ? T() : bias->second, stride, ph, pw, groups);
 }
 T fc(T x, S p) {
-    return mm(x, weight(p + ".weight"), true) + weight(p + ".bias");
+    auto w = weight(p + ".weight"), bias = weight(p + ".bias");
+    auto shape = x.shape;
+    int width = w.size(0);
+    shape.back() = width;
+    auto y = mm(x.reshape({-1, x.size(-1)}), w, true).reshape(shape);
+    auto dst = y.data(), offsets = bias.data();
+    each(y.numel(), DEVICE { dst[i] += offsets[i % width]; });
+    return y;
+}
+__global__ void norm_rows(float *out, const float *in, const float *scale, const float *bias,
+                          int rows, int n, float eps) {
+    int row = blockIdx.x * 8 + threadIdx.y, lane = threadIdx.x;
+    if (row >= rows)
+        return;
+    float sum = 0, var = 0;
+    for (int c = lane; c < n; c += 32)
+        sum += in[row * n + c];
+    for (int stride = 16; stride; stride >>= 1)
+        sum += __shfl_xor_sync(0xffffffff, sum, stride);
+    sum /= n;
+    for (int c = lane; c < n; c += 32) {
+        float v = in[row * n + c] - sum;
+        var += v * v;
+    }
+    for (int stride = 16; stride; stride >>= 1)
+        var += __shfl_xor_sync(0xffffffff, var, stride);
+    float inv = rsqrtf(var / n + eps);
+    for (int c = lane; c < n; c += 32)
+        out[row * n + c] = (in[row * n + c] - sum) * inv * scale[c] + bias[c];
 }
 T ln(T x, S p, float eps = 1e-5f) {
     auto scale = weight(p + ".weight"), bias = weight(p + ".bias");
     int n = x.size(-1);
     T y(x.shape);
     auto a = x.data(), b = y.data(), s = scale.data(), r = bias.data();
-    each(
-        x.numel() / n, DEVICE {
-            float sum = 0, var = 0;
-            for (int j = 0; j < n; j++)
-                sum += a[i * n + j];
-            sum /= n;
-            for (int j = 0; j < n; j++) {
-                float v = a[i * n + j] - sum;
-                var += v * v;
-            }
-            float inv = rsqrtf(var / n + eps);
-            for (int j = 0; j < n; j++)
-                b[i * n + j] = (a[i * n + j] - sum) * inv * s[j] + r[j];
-        });
+    int rows = x.numel() / n;
+    norm_rows<<<(rows + 7) / 8, dim3(32, 8), 0, stream>>>(b, a, s, r, rows, n, eps);
     return y;
 }
 T seq(T x) {
@@ -303,19 +321,87 @@ T motion(T flow, T corr, S p, bool amt = false) {
     auto f = act(conv(act(conv(flow, p + "convf1")), p + "convf2"));
     return cat({act(conv(cat({c, f}, 1), p + "conv")), flow}, 1);
 }
+// One worker runs at a fixed resolution. The graph reads stable buffers
+// while the source pair and flow direction change between invocations.
+struct Refinement {
+    T cost, inp, affinity, key, value, origin, points, net;
+    cudaGraphExec_t exec = nullptr;
+    bool attempted = false;
+    Refinement() = default;
+    Refinement(const Refinement &) = delete;
+    Refinement &operator=(const Refinement &) = delete;
+
+    // Warm up library kernels before capture. A driver that cannot capture
+    // an operation can still run all 32 iterations on the same stream.
+    template <class F> void run(F iteration) {
+        int start = 0;
+        if (!attempted) {
+            attempted = true;
+            iteration();
+            start = 1;
+            cudaGraph_t graph = nullptr;
+            auto status = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
+            if (status == cudaSuccess) {
+                try {
+                    iteration();
+                } catch (const std::exception &e) {
+                    fprintf(stderr, "GIMM capture: %s\n", e.what());
+                    cudaStreamEndCapture(stream, &graph);
+                    if (graph)
+                        cudaGraphDestroy(graph);
+                    graph = nullptr;
+                    status = cudaErrorStreamCaptureInvalidated;
+                }
+                if (status == cudaSuccess)
+                    status = cudaStreamEndCapture(stream, &graph);
+                if (status == cudaSuccess)
+                    status = cudaGraphInstantiate(&exec, graph, 0);
+                if (graph)
+                    cudaGraphDestroy(graph);
+            }
+            if (status != cudaSuccess) {
+                fprintf(stderr, "GIMM using eager refinement: %s\n", cudaGetErrorString(status));
+                cudaGetLastError();
+            }
+        }
+        for (int i = start; i < 32; i++) {
+            if (exec) {
+                GPU(cudaGraphLaunch(exec, stream));
+            } else {
+                iteration();
+            }
+        }
+    }
+    ~Refinement() {
+        if (exec)
+            cudaGraphExecDestroy(exec);
+    }
+    static void copy(T &dst, const T &src) {
+        if (!dst.defined())
+            dst = T(src.shape);
+        require(dst.shape == src.shape);
+        GPU(cudaMemcpyAsync(dst.data(), src.data(), src.numel() * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+    }
+};
 // FlowFormer recurrent refinement. Only the last pass needs a full-resolution mask.
-T optical_flow(T costs, T context) {
+T optical_flow(T costs, T context, Refinement &r) {
     I h = context.size(2), w = context.size(3);
-    auto cost = costs.reshape({h * w, 1, h, w});
+    auto &cost = r.cost, &inp = r.inp, &net = r.net, &points = r.points;
+    Refinement::copy(cost, costs.reshape({h * w, 1, h, w}));
     auto mem = memory(cost, context);
     S d = "flow_estimator.memory_decoder.", p = d + "decoder_layer.cross_attend", u = d + "update_block.";
     auto kv = conv(context, d + "proj").chunk(2, 1);
-    auto net = tanh(kv[0]), inp = relu(kv[1]);
+    Refinement::copy(net, tanh(kv[0]));
+    Refinement::copy(inp, relu(kv[1]));
     auto qk = seq(conv(inp, d + "att.to_qk")).chunk(2, 2);
-    auto affinity = mm(qk[0] / sqrt(128.), qk[1].transpose(1, 2)).softmax(2);
-    auto key = fc(mem, p + ".k"), value = fc(mem, p + ".v");
-    auto origin = coords(h, w), points = origin;
-    for (int i = 0; i < 32; i++) {
+    Refinement::copy(r.affinity, mm(qk[0] / sqrt(128.), qk[1], true).softmax(2));
+    Refinement::copy(r.key, fc(mem, p + ".k"));
+    Refinement::copy(r.value, fc(mem, p + ".v"));
+    if (!r.origin.defined())
+        r.origin = coords(h, w);
+    Refinement::copy(points, r.origin);
+    r.run([&] {
+        const auto &key = r.key, &value = r.value, &origin = r.origin, &affinity = r.affinity;
         auto local = lookup(cost, points, h, w);
         auto token = conv(gelu(conv(local, d + "flow_token_encoder.0")), d + "flow_token_encoder.2");
         auto x = seq(token).reshape({h * w, 1, 64});
@@ -328,15 +414,24 @@ T optical_flow(T costs, T context) {
         auto inputs = cat({inp, m, global}, 1);
         for (S axis : {"1", "2"}) {
             auto hx = cat({net, inputs}, 1);
-            auto z = sigmoid(conv(hx, u + "gru.convz" + axis)), r = sigmoid(conv(hx, u + "gru.convr" + axis));
-            auto candidate = tanh(conv(cat({r * net, inputs}, 1), u + "gru.convq" + axis));
-            net = (1 - z) * net + z * candidate;
+            auto z = conv(hx, u + "gru.convz" + axis), reset = conv(hx, u + "gru.convr" + axis);
+            // The candidate uses the same input channels, with only the hidden state gated.
+            auto joined = hx.data(), gate = reset.data();
+            each(net.numel(), DEVICE { joined[i] *= 1.f / (1.f + expf(-gate[i])); });
+            auto candidate = conv(hx, u + "gru.convq" + axis);
+            auto state = net.data(), update = z.data(), value = candidate.data();
+            each(net.numel(), DEVICE {
+                float amount = 1.f / (1.f + expf(-update[i]));
+                state[i] = (1.f - amount) * state[i] + amount * tanhf(value[i]);
+            });
         }
-        points = points + seq(conv(relu(conv(net, u + "flow_head.conv1")), u + "flow_head.conv2"));
-    }
+        auto delta = seq(conv(relu(conv(net, u + "flow_head.conv1")), u + "flow_head.conv2"));
+        auto xy = points.data(), offset = delta.data();
+        each(points.numel(), DEVICE { xy[i] += offset[i]; });
+    });
     auto mask = conv(relu(conv(net, u + "mask.0")), u + "mask.2") * .25;
     mask = mask.reshape({1, 1, 9, 8, 8, h, w}).softmax(2);
-    auto patches = neighborhoods(spatial(points - origin, h, w) * 8);
+    auto patches = neighborhoods(spatial(points - r.origin, h, w) * 8);
     return (mask * patches.reshape({1, 2, 9, 1, 1, h, w}))
         .sum(2)
         .permute({0, 1, 4, 2, 5, 3})
@@ -357,7 +452,7 @@ T splat(T features, T flow, T metric, float time) {
     int h = flow.size(2), w = flow.size(3), n = h * w, c = features.size(1);
     T accum({2, c + 1, h, w}), out(features.shape);
     auto a = features.data(), f = flow.data(), m = metric.data(), b = accum.data(), z = out.data();
-    GPU(cudaMemsetAsync(b, 0, accum.numel() * sizeof(float)));
+    GPU(cudaMemsetAsync(b, 0, accum.numel() * sizeof(float), stream));
     each(
         accum.numel(), DEVICE {
             int batch = i / ((c + 1) * n), channel = i / n % (c + 1), j = i % n, k = batch * 2 * n + j;
@@ -380,12 +475,15 @@ T splat(T features, T flow, T metric, float time) {
 }
 // Confidence combines local flow variance with forward/backward consistency.
 // The implicit network consumes splatted features and (time, y, x).
-T interpolated_flow(T flow, float time) {
+struct Motion {
+    T flow, scale, metric, feat;
+};
+Motion prepare_motion(T flow) {
     int h = flow.size(2), w = flow.size(3);
     auto first = flow.slice(0, 0, 1), second = flow.slice(0, 1);
     T scale({1});
     auto f = flow.data(), p = scale.data();
-    GPU(cudaMemsetAsync(p, 0, sizeof(float)));
+    GPU(cudaMemsetAsync(p, 0, sizeof(float), stream));
     each(flow.numel(), DEVICE { atomicMax((int *)p, __float_as_int(fmaxf(1e-9f, fabsf(f[i])))); });
     auto tmp = pad4(cat({flow.square(), flow}, 1), 1, 1, 1, 1, 2);
     auto averages = convolution(tmp.reshape({-1, 1, h + 2, w + 2}), weight("g_filter").reshape({1, 1, 3, 3}),
@@ -397,6 +495,11 @@ T interpolated_flow(T flow, float time) {
     auto metric = (1 + error * weight("alpha_fe")).reciprocal() + (1 + dev * weight("alpha_v")).reciprocal();
     auto norm = cat({first, -second}, 0) / scale;
     auto feat = encode((norm + 1) * .5, "cnn_encoder.", 3);
+    return {flow, scale, metric, feat};
+}
+T interpolated_flow(const Motion &motion, float time) {
+    const auto &[flow, scale, metric, feat] = motion;
+    int h = flow.size(2), w = flow.size(3);
     auto warped = splat(feat, flow, metric, time).reshape({1, 32, h, w});
     auto z = warped + encode(cat({feat.reshape({1, 32, h, w}), warped}, 1), "res_conv.", 1);
     auto grid = coords(h, w);
@@ -417,6 +520,77 @@ T activated(T x, S p) {
     auto slopes = weight(p + ".1.weight").reshape({1, -1, 1, 1});
     return binary(z, slopes, [] __device__(float v, float s) { return v >= 0 ? v : v * s; });
 }
+// Full-resolution AMT residual blocks stay in NHWC between convolutions.
+// Inputs and filters are padded to 8 channels for Tensor Cores. cuDNN
+// accumulates in FP32; bias, skip and PReLU also use FP32 arithmetic.
+struct Packed {
+    int h, w, c;
+    std::shared_ptr<half> storage;
+    Packed(int h, int w, int c) : h(h), w(w), c(c), storage(device<half>(size_t(h) * w * c)) {}
+    half *data() const { return storage.get(); }
+};
+
+std::map<S, std::shared_ptr<half>> packed_weights;
+Packed packed_conv(const Packed &x, const S &name, const S &activation, const Packed *skip = nullptr) {
+    auto w = weight(name + ".weight");
+    int c = x.c, out = w.size(0), in = w.size(1);
+    require(w.size(2) == 3 && w.size(3) == 3 && c == ((in + 7) & ~7), "Invalid AMT layer");
+    auto &filter = packed_weights[name];
+    if (!filter) {
+        filter = device<half>(out * c * 9);
+        auto src = w.data();
+        auto dst = filter.get();
+        each(out * c * 9, DEVICE {
+            int ch = i % c, k = i / c;
+            dst[i] = __float2half(ch < in ? src[(k / 9 * in + ch) * 9 + k % 9] : 0.f);
+        });
+    }
+    Packed y(x.h, x.w, out);
+    convolve(x.data(), filter.get(), y.data(), 1, c, x.h, x.w, out, 3, 3, 1, 1, 1, 1, true);
+    auto bias = weight(name + ".bias").data();
+    auto slope = activation.empty() ? nullptr : weight(activation + ".weight").data();
+    auto residual = skip ? skip->data() : nullptr;
+    auto dst = y.data();
+    each(x.h * x.w * out, DEVICE {
+        float v = __half2float(dst[i]) + bias[i % out];
+        if (residual)
+            v += __half2float(residual[i]);
+        dst[i] = __float2half(slope && v < 0 ? v * slope[i % out] : v);
+    });
+    return y;
+}
+T decode_packed(T input, S p) {
+    int h = input.size(2), w = input.size(3), n = h * w, in = input.size(1), c = (in + 7) & ~7;
+    Packed x(h, w, c);
+    auto a = input.data();
+    auto b = x.data();
+    each(n * c, DEVICE { b[i] = __float2half(i % c < in ? a[i % c * n + i / c] : 0.f); });
+    auto activate = [](const Packed &v, const S &name) { return packed_conv(v, name + ".0", name + ".1"); };
+    x = activate(x, p + "0");
+    for (int block = 1; block <= 3; block++) {
+        S base = p + std::to_string(block) + ".";
+        auto z = x;
+        for (int j : {1, 3}) {
+            z = activate(z, base + "conv" + std::to_string(j));
+            int channels = z.c;
+            Packed side(h, w, 64);
+            auto full = z.data(), tail = side.data();
+            each(n * 64, DEVICE { tail[i] = full[(i / 64 + 1) * channels - 64 + i % 64]; });
+            side = activate(side, base + "conv" + std::to_string(j + 1));
+            tail = side.data();
+            each(n * 64, DEVICE { full[(i / 64 + 1) * channels - 64 + i % 64] = tail[i]; });
+        }
+        x = packed_conv(z, base + "conv5", base + "prelu", &x);
+    }
+    x = packed_conv(x, p + "4", "");
+    T result({1, x.c, h, w});
+    auto dst = result.data();
+    auto src = x.data();
+    int channels = x.c;
+    each(n * channels, DEVICE { dst[i] = __half2float(src[i % n * channels + i / n]); });
+    return result;
+}
+
 T decode(T x, S p) {
     x = activated(x, p + "0");
     for (int i = 1; i <= 3; i++) {
@@ -451,7 +625,15 @@ T pyramid(T cost, T flow, float distance) {
     for (int i = 0; i < 4; i++) {
         levels.push_back(lookup(maps, points, h, w));
         if (i < 3) {
-            maps = maps.reshape({h * w, 1, maps.size(2) / 2, 2, maps.size(3) / 2, 2}).mean(5).mean(3);
+            int width = maps.size(3) / 2;
+            T pooled({h * w, 1, maps.size(2) / 2, width});
+            auto src = maps.data(), dst = pooled.data();
+            each(pooled.numel(), DEVICE {
+                int p = (i / width * width * 2 + i % width) * 2;
+                int q = p + width * 2;
+                dst[i] = ((src[p] + src[p+1]) + (src[q] + src[q+1])) * .25f;
+            });
+            maps = pooled;
             points = points * .5;
         }
     }
@@ -476,7 +658,7 @@ T synthesize(T full, T image, const std::vector<T> &ctx, T cost, T middle, int s
     S init = "amt_init_decoder.", last = "amt_final_decoder.";
     int h = image.size(2), w = image.size(3);
     auto flow = resize2(cat({middle * (-time), middle * (1.f - time)}, 0), .25) * .25;
-    auto features = up_features(ctx[1], init + "upsample.", 1);
+    auto features = ctx[1];
     auto small = resize2(image, .25);
     auto x = decode(
         cat({channels(warp(features, flow)), channels(flow), channels(small), channels(warp(small, flow))},
@@ -490,8 +672,9 @@ T synthesize(T full, T image, const std::vector<T> &ctx, T cost, T middle, int s
     refine(net, flow, resize2(corr, 2), false);
     flow = resize2(flow, 4).reshape({2, 2, h, w}) * 4;
     mask = resize2(mask, 4);
-    features = up_features(ctx[0], last + "upsample.", 2);
-    x = decode(cat({resize2(net, 4), channels(warp(features, flow)), channels(flow), mask, channels(image),
+    features = ctx[0];
+    auto decode_full = std::getenv("IW_GIMM_FP32") ? decode : decode_packed;
+    x = decode_full(cat({resize2(net, 4), channels(warp(features, flow)), channels(flow), mask, channels(image),
                     channels(warp(image, flow))},
                    1),
                last + "convblock.");
@@ -513,22 +696,38 @@ T synthesize(T full, T image, const std::vector<T> &ctx, T cost, T middle, int s
 struct Clock {
     uint64_t interval, step, phase = 0;
 };
+// Each source image is the right side of one interval and the left side
+// of the next. The two Twins encoders operate independently on each image.
+struct Frame {
+    T full, image, features;
+    std::vector<T> context;
+    void encode(int scale) {
+        if (image.defined())
+            return;
+        image = resize2(full, 1.f / scale);
+        context = twins(image, "flow_estimator.context_encoder");
+        features = seq(conv(twins(image, "flow_estimator.memory_encoder.feat_encoder")[1],
+                            "flow_estimator.memory_encoder.channel_convertor"));
+    }
+};
 template <class Emit>
-void interpolate(T full, int scale, Clock &clock, Emit emit) {
-    auto image = resize2(full, 1.f / scale);
-    auto ctx = twins(image, "flow_estimator.context_encoder");
-    auto feats = seq(conv(twins(image, "flow_estimator.memory_encoder.feat_encoder")[1],
-                          "flow_estimator.memory_encoder.channel_convertor"))
-                     .chunk(2, 0);
-    auto cost = mm(feats[0], feats[1], true);
-    auto forward = optical_flow(cost, ctx[1].slice(0, 0, 1));
-    auto backward = optical_flow(cost.transpose(1, 2), ctx[1].slice(0, 1));
-    auto flow = cat({forward, backward}, 0);
+void interpolate(Frame &left, Frame &right, int scale, Clock &clock, Refinement &refinement, Emit emit) {
+    left.encode(scale);
+    right.encode(scale);
+    auto image = cat({left.image, right.image}, 0);
+    auto full = scale == 1 ? image : cat({left.full, right.full}, 0);
+    auto cost = mm(left.features, right.features, true);
+    auto forward = optical_flow(cost, left.context[1], refinement);
+    auto backward = optical_flow(cost.transpose(1, 2), right.context[1], refinement);
+    auto motion = prepare_motion(cat({forward, backward}, 0));
+    std::vector<T> ctx(2);
+    ctx[1] = up_features(cat({left.context[1], right.context[1]}, 0), "amt_init_decoder.upsample.", 1);
+    ctx[0] = up_features(cat({left.context[0], right.context[0]}, 0), "amt_final_decoder.upsample.", 2);
     // Reuse both FlowFormer passes for every sample inside this interval.
     for (; clock.phase < clock.interval; clock.phase += clock.step) {
         float time = float(double(clock.phase) / clock.interval);
         time = std::min(time, 0.99999994f);
-        auto field = interpolated_flow(flow, time);
+        auto field = interpolated_flow(motion, time);
         emit(synthesize(full, image, ctx, cost, field, scale, time));
     }
 }
@@ -547,7 +746,7 @@ void filter(int width, int height, Clock clock) {
     int w = tiles(width, scale) * 64 * scale;
     int h = tiles(height, scale) * 64 * scale;
     int left = (w - width) / 2, top = (h - height) / 2;
-    std::vector<Byte> raw(width * height * 3), middle(raw.size());
+    std::vector<Byte> raw(width * height * 3), middle(raw.size()), last(raw.size());
     auto rgb = device<Byte>(raw.size());
     auto pixels = rgb.get();
     _setmode(_fileno(stdin), _O_BINARY);
@@ -555,18 +754,30 @@ void filter(int width, int height, Clock clock) {
     auto write = [](const std::vector<Byte> &frame) {
         require(fwrite(frame.data(), 1, frame.size(), stdout) == frame.size(), "Video encoder closed");
     };
-    T previous;
+    Refinement refinement;
+    Frame previous;
     int frames = 0;
     for (;;) {
         auto n = fread(raw.data(), 1, raw.size(), stdin);
         if (!n && feof(stdin))
             break;
         require(n == raw.size(), "Incomplete GIMM frame");
+        // Static holds need no optical flow. Keep the cached source features
+        // and advance the same rational clock as a moving interval.
+        if (frames && last == raw) {
+            while (clock.phase <= clock.interval) {
+                write(raw);
+                clock.phase += clock.step;
+            }
+            clock.phase -= clock.interval;
+            fprintf(stderr, "frame %d\n", ++frames);
+            continue;
+        }
         GPU(cudaMemcpy(pixels, raw.data(), n, cudaMemcpyHostToDevice));
-        T current({1, 3, h, w});
-        auto dst = current.data();
+        Frame current{T({1, 3, h, w})};
+        auto dst = current.full.data();
         each(
-            current.numel(), DEVICE {
+            current.full.numel(), DEVICE {
                 int x = min(width - 1, max(0, i % w - left)), y = min(height - 1, max(0, i / w % h - top));
                 dst[i] = pixels[3 * (y * width + x) + i / (w * h)] * (2.f / 255) - 1;
             });
@@ -583,21 +794,22 @@ void filter(int width, int height, Clock clock) {
         };
         if (frames) {
             if (clock.phase < clock.interval)
-                interpolate(cat({previous, current}, 0), scale, clock, emit);
+                interpolate(previous, current, scale, clock, refinement, emit);
             clock.phase -= clock.interval;
         }
         if (clock.phase == 0) {
             write(raw);
             clock.phase += clock.step;
         }
-        previous = current;
+        previous = std::move(current);
+        last.swap(raw);
         fprintf(stderr, "frame %d\n", ++frames);
     }
     require(frames >= 2, "GIMM requires at least two frames");
     // The last input frame covers one more interval. Round the total
     // frame count to the nearest output frame without extrapolating motion.
     while (2 * clock.phase + clock.step <= 2 * clock.interval) {
-        write(raw);
+        write(last);
         clock.phase += clock.step;
     }
     require(fflush(stdout) == 0, "Video encoder closed");
@@ -618,6 +830,8 @@ extern "C" __declspec(dllexport) int gimm_timed_filter(const unsigned char *data
         DNN(cudnnCreate(&dnn));
         require(cublasCreate(&blas) == CUBLAS_STATUS_SUCCESS, "cuBLAS initialization failed");
         require((sintel != nullptr) == (sintel_bytes != 0), "Invalid FlowFormer input");
+        DNN(cudnnSetStream(dnn, stream));
+        require(cublasSetStream(blas, stream) == CUBLAS_STATUS_SUCCESS, "cuBLAS stream failed");
         load(data, bytes, sintel ? Source::GimmOnly : Source::Combined);
         if (sintel)
             load(sintel, sintel_bytes, Source::Sintel);
@@ -628,6 +842,7 @@ extern "C" __declspec(dllexport) int gimm_timed_filter(const unsigned char *data
         fprintf(stderr, "GIMM: %s\n", e.what());
         status = 1;
     }
+    packed_weights.clear();
     params.clear();
     if (blas)
         cublasDestroy(blas);

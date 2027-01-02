@@ -10,8 +10,9 @@
 #include <vector>
 
 // Small contiguous FP32 tensor primitives used by GIMM. All kernels and
-// allocations use the default stream of the isolated video worker.
+// allocations use one stream in the isolated video worker.
 namespace gimm {
+cudaStream_t stream = cudaStreamPerThread;
 using I = int;
 using S = std::string;
 using Shape = std::vector<I>;
@@ -21,8 +22,8 @@ void require(bool ok, const S &msg = "GIMM shape mismatch") {
 }
 template <class V> std::shared_ptr<V> device(size_t n) {
     V *ptr;
-    GPU(cudaMallocAsync(&ptr, n * sizeof(V), 0));
-    return std::shared_ptr<V>(ptr, [](V *p) { cudaFreeAsync(p, 0); });
+    GPU(cudaMallocAsync(&ptr, n * sizeof(V), stream));
+    return std::shared_ptr<V>(ptr, [](V *p) { cudaFreeAsync(p, stream); });
 }
 template <class F> __global__ void run(int count, F f) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -30,7 +31,7 @@ template <class F> __global__ void run(int count, F f) {
         f(i);
 }
 template <class F> void each(int n, F f) {
-    run K(n)(n, f);
+    run<<<(n + 255) / 256, 256, 0, stream>>>(n, f);
 }
 #define DEVICE [=] __device__(int i)
 I count(const Shape &s) {
@@ -51,6 +52,20 @@ struct Layout {
         return off;
     }
 };
+// Transpose contiguous matrix batches without strided global reads.
+__global__ void transpose_tiles(float *out, const float *in, int h, int w, int across, int tiles) {
+    __shared__ float tile[32][33];
+    int base = blockIdx.x / tiles * h * w;
+    int x = blockIdx.x % across * 32, y = (blockIdx.x % tiles) / across * 32;
+    int u = threadIdx.x, v = threadIdx.y;
+    for (int j = v; j < 32; j += 8)
+        if (x + u < w && y + j < h)
+            tile[j][u] = in[base + (y + j) * w + x + u];
+    __syncthreads();
+    for (int j = v; j < 32; j += 8)
+        if (x + j < w && y + u < h)
+            out[base + (x + j) * h + y + u] = tile[u][j];
+}
 struct T {
     Shape shape;
     std::shared_ptr<float> storage;
@@ -97,6 +112,20 @@ struct T {
         return y;
     }
     T transpose(int a, int b) const {
+        if (b == a + 1 && (size(a) == 1 || size(b) == 1)) {
+            auto s = shape;
+            std::swap(s[a], s[b]);
+            return reshape(s);
+        }
+        if (a == rank() - 2 && b == rank() - 1 && size(a) >= 16 && size(b) >= 16) {
+            int h = size(a), w = size(b), across = (w + 31) / 32, tiles = across * ((h + 31) / 32);
+            auto s = shape;
+            std::swap(s[a], s[b]);
+            T y(s);
+            transpose_tiles<<<numel() / (w * h) * tiles, dim3(32, 8), 0, stream>>>(
+                y.data(), data(), h, w, across, tiles);
+            return y;
+        }
         Shape axes(rank());
         std::iota(axes.begin(), axes.end(), 0);
         std::swap(axes[a], axes[b]);
@@ -307,7 +336,7 @@ __global__ void normalize_rows(const float *a, float *b, int n, int step) {
 T T::softmax(int axis) const {
     T y(shape);
     int n = size(axis);
-    normalize_rows<<<numel() / n, n <= 32 ? 32 : 256>>>(data(), y.data(), n, inner(axis));
+    normalize_rows<<<numel() / n, n <= 32 ? 32 : 256, 0, stream>>>(data(), y.data(), n, inner(axis));
     return y;
 }
 cublasHandle_t blas;
@@ -330,12 +359,11 @@ T mm(T x, T y, bool trans = false, float alpha = 1) {
             "GIMM GEMM failed");
     return z;
 }
-T convolution(T x, T w, T bias, int stride, int ph, int pw, int groups) {
-    int n = x.size(0), c = x.size(1), h = x.size(2), width = x.size(3), out = w.size(0), kh = w.size(2),
-        kw = w.size(3);
-    require(c == w.size(1) * groups, "GIMM convolution channels");
+void convolve(const void *x, const void *w, void *z, int n, int c, int h, int width, int out, int kh,
+              int kw, int stride, int ph, int pw, int groups, bool packed) {
     int oh = (h + 2 * ph - kh) / stride + 1, ow = (width + 2 * pw - kw) / stride + 1;
-    T z({n, out, oh, ow});
+    auto format = packed ? CUDNN_TENSOR_NHWC : CUDNN_TENSOR_NCHW;
+    auto type = packed ? CUDNN_DATA_HALF : CUDNN_DATA_FLOAT;
     cudnnTensorDescriptor_t a, b;
     cudnnFilterDescriptor_t f;
     cudnnConvolutionDescriptor_t d;
@@ -343,12 +371,15 @@ T convolution(T x, T w, T bias, int stride, int ph, int pw, int groups) {
     DNN(cudnnCreateTensorDescriptor(&b));
     DNN(cudnnCreateFilterDescriptor(&f));
     DNN(cudnnCreateConvolutionDescriptor(&d));
-    DNN(cudnnSetTensor4dDescriptor(a, CUDNN_TENSOR_NCHW, CUDNN_DATA_FLOAT, n, c, h, width));
-    DNN(cudnnSetTensor4dDescriptor(b, CUDNN_TENSOR_NCHW, CUDNN_DATA_FLOAT, n, out, oh, ow));
-    DNN(cudnnSetFilter4dDescriptor(f, CUDNN_DATA_FLOAT, CUDNN_TENSOR_NCHW, out, c / groups, kh, kw));
+    DNN(cudnnSetTensor4dDescriptor(a, format, type, n, c, h, width));
+    DNN(cudnnSetTensor4dDescriptor(b, format, type, n, out, oh, ow));
+    DNN(cudnnSetFilter4dDescriptor(f, type, format, out, c / groups, kh, kw));
     DNN(cudnnSetConvolution2dDescriptor(d, ph, pw, stride, stride, 1, 1, CUDNN_CROSS_CORRELATION,
                                         CUDNN_DATA_FLOAT));
     DNN(cudnnSetConvolutionGroupCount(d, groups));
+    if (packed)
+        DNN(cudnnSetConvolutionMathType(d, CUDNN_TENSOR_OP_MATH));
+
     auto algo = CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_PRECOMP_GEMM;
     size_t bytes = 0;
     if (groups > 1 ||
@@ -359,12 +390,19 @@ T convolution(T x, T w, T bias, int stride, int ph, int pw, int groups) {
     }
     auto tmp = device<unsigned char>(std::max<size_t>(1, bytes));
     float one = 1, zero = 0;
-    DNN(cudnnConvolutionForward(dnn, &one, a, x.data(), f, w.data(), d, algo, tmp.get(), bytes, &zero, b,
-                                z.data()));
+    DNN(cudnnConvolutionForward(dnn, &one, a, x, f, w, d, algo, tmp.get(), bytes, &zero, b, z));
     cudnnDestroyTensorDescriptor(a);
     cudnnDestroyTensorDescriptor(b);
     cudnnDestroyFilterDescriptor(f);
     cudnnDestroyConvolutionDescriptor(d);
+}
+T convolution(T x, T w, T bias, int stride, int ph, int pw, int groups) {
+    int n = x.size(0), c = x.size(1), h = x.size(2), width = x.size(3), out = w.size(0), kh = w.size(2),
+        kw = w.size(3);
+    require(c == w.size(1) * groups, "GIMM convolution channels");
+    int oh = (h + 2 * ph - kh) / stride + 1, ow = (width + 2 * pw - kw) / stride + 1;
+    T z({n, out, oh, ow});
+    convolve(x.data(), w.data(), z.data(), n, c, h, width, out, kh, kw, stride, ph, pw, groups, false);
     if (bias.defined()) {
         auto p = z.data(), q = bias.data();
         each(z.numel(), DEVICE { p[i] += q[i / (oh * ow) % out]; });
