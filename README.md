@@ -146,9 +146,19 @@ Choose **Options → Model settings → VFI** and select **FILM** (default) or *
 
 Open or drop a video (MP4, MOV, MKV, WebM, AVI and others), or select a generated video from history. Click **Interpolate 2×** or **Interpolate 60 fps** in the preview toolbar. The result appears in the output folder and history in the selected video format. FILM always doubles the input frame rate. For GIMM, choose **2×** (default) or **60 fps** under **Output frame rate**. Fixed 60 fps samples at 1/60-second intervals and rounds the frame count to the nearest frame. MP4 retains the first audio track as AAC. Variable-rate clips are converted to constant frame rate.
 
-**GIMM** uses `etcs/gimmvfi_f_arb_lpips_fp32.safetensors` (123 MB). In **VFI → GIMM → FlowFormer**, select **Embedded** to use only this file or **External (Sintel)** to load `etcs/flowformer_sintel_fp32.safetensors` (65 MB) for optical flow. Existing GIMM settings default to external Sintel. Both paths can be changed and verified in VFI. The native FP32 implementation in `iw-sr.dll` requires CUDA 13, cuBLAS and cuDNN 9. It runs without Python or LibTorch. Large videos use reduced-resolution motion estimation and full-resolution output. Both models require FFmpeg and ffprobe on PATH.
+#### VFI model downloads
 
-**FILM** weights (138 MB) can be verified or downloaded from the VFI panel. New installations use `etcs/film_net_fp32.pt`. When cuDNN 9 and `iw-sr.dll` are available, FILM reuses each frame’s GPU feature pyramid for the next pair and uses FP16 convolutions with FP32 flow accumulation. Midpoints may differ slightly from GGML. Original RGB frames are passed through unchanged before encoding. The worker falls back to GGML CUDA in `stable-diffusion.dll` if initialization fails, the padded input exceeds 4,194,304 pixels, or available VRAM is insufficient. Set `IW_FILM_CUDNN=0` to force GGML. It requires FFmpeg and ffprobe on PATH and the original [`film_net_fp32.pt`](https://github.com/dajes/frame-interpolation-pytorch/releases/download/v1.0.0/film_net_fp32.pt). ImageWorker searches the selected **Model Folder**, checking `etcs`, `vfi`, `film`, `checkpoints/film` and the root first, then all subfolders.
+Save the files in the `etcs` subfolder of your **Model Folder**. You can change each path and verify the files in **Options → Model settings → VFI**.
+
+| Download | Size | Required for |
+| --- | ---: | --- |
+| [`film_net_fp32.pt`](https://github.com/dajes/frame-interpolation-pytorch/releases/download/v1.0.0/film_net_fp32.pt) | 138 MB | FILM |
+| [`gimmvfi_f_arb_lpips_fp32.safetensors`](https://huggingface.co/Kijai/GIMM-VFI_safetensors/resolve/main/gimmvfi_f_arb_lpips_fp32.safetensors?download=true) | 123 MB | GIMM in both modes |
+| [`flowformer_sintel_fp32.safetensors`](https://huggingface.co/Kijai/GIMM-VFI_safetensors/resolve/main/flowformer_sintel_fp32.safetensors?download=true) | 65 MB | GIMM with External (Sintel) only |
+
+**GIMM** uses both safetensors files by default. To use the GIMM-F file alone, select **VFI → GIMM → FlowFormer → Embedded**. The native FP32 implementation in `iw-sr.dll` requires CUDA 13, cuBLAS and cuDNN 9. Large videos use reduced-resolution motion estimation and full-resolution output. Both models require FFmpeg and ffprobe on PATH.
+
+**FILM** can also be downloaded from the VFI panel. When cuDNN 9 and `iw-sr.dll` are available, FILM reuses each frame’s GPU feature pyramid for the next pair and uses FP16 convolutions with FP32 flow accumulation. Midpoints may differ slightly from GGML. Original RGB frames are passed through unchanged before encoding. The worker falls back to GGML CUDA in `stable-diffusion.dll` if initialization fails, the padded input exceeds 4,194,304 pixels, or available VRAM is insufficient. Set `IW_FILM_CUDNN=0` to force GGML. ImageWorker searches the selected **Model Folder**, checking `etcs`, `vfi`, `film`, `checkpoints/film` and the root first, then all subfolders.
 
 ## CLI
 
