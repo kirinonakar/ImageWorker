@@ -1,0 +1,257 @@
+diff --git a/src/core/ggml_extend.cpp b/src/core/ggml_extend.cpp
+--- a/src/core/ggml_extend.cpp
++++ b/src/core/ggml_extend.cpp
+@@ -1387,6 +1387,27 @@
+            ((flags & GGML_PRECISION_F32_ROCM) != 0 && sd_backend_is(runner_ctx->backend, "ROCm"));
+ }
+ 
++#ifndef SD_USE_UPSTREAM_GGML
++ggml_ext_op_t sd_tied_embedding_op() {
++    static const auto op = [] {
++        const ggml_ext_op_desc desc = {GGML_EXT_ABI_VERSION, "sd.tied_embedding_i8.v1", 0,
++            [](ggml_tensor* const* in, int count, const void*, ggml_ext_tensor_desc* out) {
++                if (count != 3 || in[0]->type != GGML_TYPE_I8 || in[1]->type != GGML_TYPE_I32 ||
++                    in[2]->type != GGML_TYPE_F32 || ggml_nelements(in[2]) != in[0]->ne[1] ||
++                    in[0]->ne[0] % 256 || !ggml_is_contiguous(in[0]) || !ggml_is_contiguous(in[1]) ||
++                    !ggml_is_contiguous(in[2])) return false;
++                out->type = GGML_TYPE_F32;
++                out->ne[0] = in[0]->ne[0];
++                out->ne[1] = in[1]->ne[0];
++                out->ne[2] = out->ne[3] = 1;
++                return true;
++            }};
++        return ggml_ext_register_op(&desc);
++    }();
++    return op;
++}
++#endif
++
+ static void ggml_ext_get_rows_i8(ggml_tensor* dst, int ith, int nth, void* userdata) {
+     const int group_size      = static_cast<int>(reinterpret_cast<intptr_t>(userdata));
+     const auto* weight        = dst->src[0];
+@@ -1438,6 +1459,16 @@
+     if (weight->type == GGML_TYPE_I8) {
+         GGML_ASSERT(input_ids->type == GGML_TYPE_I32);
+         ggml_tensor* args[] = {weight, input_ids, weight_scale};
++#ifndef SD_USE_UPSTREAM_GGML
++        // Gemma 4 12B shares this table with the output projection. A CPU gather
++        // forces the scheduler to copy the full table across devices per token.
++        if (group_size == 256 && weight->ne[0] == 3840 && weight->ne[1] == 262144 &&
++            ggml_nelements(weight_scale) == weight->ne[1] && runner_ctx->backend) {
++            auto rows = ggml_ext_op_create(runner_ctx->ggml_ctx, sd_tied_embedding_op(), args, 3, nullptr);
++            if (rows && ggml_backend_supports_op(runner_ctx->backend, rows))
++                return ggml_reshape_3d(runner_ctx->ggml_ctx, rows, rows->ne[0], rows->ne[1] / n, n);
++        }
++#endif
+         embedding           = ggml_custom_4d(runner_ctx->ggml_ctx, GGML_TYPE_F32, weight->ne[0], input_ids->ne[0], 1, 1,
+                                              args, 3, ggml_ext_get_rows_i8, GGML_N_TASKS_MAX, reinterpret_cast<void*>(static_cast<intptr_t>(group_size)));
+     } else {
+diff --git a/src/core/cuda/int8.cu b/src/core/cuda/int8.cu
+--- a/src/core/cuda/int8.cu
++++ b/src/core/cuda/int8.cu
+@@ -17,6 +17,8 @@
+ #include <climits>
+ #include <mutex>
+ #include <unordered_map>
++
++ggml_ext_op_t sd_tied_embedding_op();
+ 
+ namespace SD_CUDA_NAMESPACE {
+     namespace sd_i8_cuda {
+@@ -472,6 +474,41 @@
+                 }
+             }
+         }
++
++#ifdef SD_CUDA_I8_CUTLASS
++        // Decode has a single activation row. Use a warp per output instead of
++        // padding it to a GEMM tile. Unpack signed W4 nibbles in registers.
++        template<bool Packed>
++        static __global__ void decode_gemv(const int* w, const int* x, int* y, int words, int n) {
++            const int row = blockIdx.x * 4 + threadIdx.y;
++            if (row >= n) return;
++            const int lane = threadIdx.x;
++            int sum = 0;
++            const int stride = Packed ? words / 2 : words;
++            w += int64_t(row) * stride;
++#pragma unroll 4
++            for (int i = lane; i < stride; i += 32) {
++                if constexpr (Packed) {
++                    const unsigned v = w[i];
++                    const unsigned lo = ((v & 0x0f0f0f0fu) ^ 0x08080808u) + 0x78787878u;
++                    const unsigned hi = (((v >> 4) & 0x0f0f0f0fu) ^ 0x08080808u) + 0x78787878u;
++                    const int a = __byte_perm(lo, hi, 0x5140) ^ 0x80808080u;
++                    const int b = __byte_perm(lo, hi, 0x7362) ^ 0x80808080u;
++                    sum = __dp4a(a, x[2*i], sum);
++                    sum = __dp4a(b, x[2*i+1], sum);
++                } else {
++                    sum = __dp4a(w[i], x[i], sum);
++                }
++            }
++#if __CUDA_ARCH__ >= 800
++            sum = __reduce_add_sync(0xffffffffu, sum);
++#else
++            for (int offset = 16; offset; offset /= 2)
++                sum += __shfl_down_sync(0xffffffffu, sum, offset);
++#endif
++            if (!lane) y[row] = sum;
++        }
++#endif
+ 
+         static bool run_i8_dot(CUDAStream stream, const void* weight, const int8_t* input, int32_t* output, int64_t k, int64_t n, int64_t rows) {
+             const dim3 grid(unsigned(std::min<int64_t>((n + 31) / 32, 65535)), unsigned(std::min<int64_t>((rows + 31) / 32, 65535)));
+@@ -953,6 +990,7 @@
+             GeluChunks gelu;
+ #endif
+             int64_t chunk_cols    = 0;
++            bool gemv             = false;
+             bool use_blas         = false;
+             bool fused_activation = false;
+             bool situ             = false;
+@@ -1026,6 +1064,9 @@
+                 p->quant    = reserve(total, op.input->type == GGML_TYPE_F32 || (!op.packed && p->rows != p->padded) ? size_t(p->k) * p->padded : 0);
+                 p->scales   = reserve(total, op.input->type == GGML_TYPE_F32 ? size_t(p->rows) * sizeof(float) : 0);
+ #ifdef SD_CUDA_I8_CUTLASS
++                p->gemv = p->rows == 1 && !op.codebook && p->k % 256 == 0 && p->k <= 65536 && p->kind == MAT;
++                if (p->gemv)
++                    p->use_blas = false;
+                 size_t gemm_bytes = 0;
+                 // Retain cuBLAS when I32 accumulation can overflow.
+                 if (p->use_blas && cutlass_compatible(op, dst) && (!op.bias || p->kind == MAT || (p->kind == GATED && !p->situ)) &&
+@@ -1044,7 +1085,7 @@
+                 }
+                 p->gemm_offset = reserve(total, gemm_bytes);
+ #endif
+-                p->decoded_weight       = reserve(total, p->chunk_cols ? size_t(p->chunk_cols) * p->k : op.decoded_weight_bytes());
++                p->decoded_weight       = reserve(total, p->gemv || p->chunk_cols ? size_t(p->chunk_cols) * p->k : op.decoded_weight_bytes());
+                 const bool intermediate = !p->gemm || p->kind == SWIGLU_QUANTIZE || (p->kind == GATED && !p->fused_activation);
+                 p->accum                = reserve(total, intermediate ? size_t(p->fused_activation ? p->n / 2 : p->n) * p->padded * sizeof(float) : 0);
+             }
+@@ -1397,7 +1438,7 @@
+                 if (error != cuda_success || cuda_last_error() != cuda_success)
+                     return GGML_STATUS_FAILED;
+                 const auto* weight = static_cast<const int8_t*>(op.weight->data);
+-                if (op.w4a4 && !p.chunk_cols) {
++                if (op.w4a4 && !p.chunk_cols && !p.gemv) {
+                     auto* decoded = reinterpret_cast<int8_t*>(scratch_at(p.decoded_weight));
+                     if (decode_w4a4_weights(op, decoded, stream) != cuda_success)
+                         return GGML_STATUS_FAILED;
+@@ -1415,7 +1456,15 @@
+                 auto* accum             = reinterpret_cast<int32_t*>(scratch_at(p.accum));
+                 const bool intermediate = p.kind == SWIGLU_QUANTIZE || (p.kind == GATED && !p.fused_activation);
+ #ifdef SD_CUDA_I8_CUTLASS
+-                if (p.chunk_cols) {
++                if (p.gemv) {
++                    const dim3 block(32, 4);
++                    const unsigned grid = unsigned((p.n + 3) / 4);
++                    if (op.w4a4)
++                        decode_gemv<true><<<grid, block, 0, stream>>>(reinterpret_cast<const int*>(weight), reinterpret_cast<const int*>(quant), accum, int(p.k / 4), int(p.n));
++                    else
++                        decode_gemv<false><<<grid, block, 0, stream>>>(reinterpret_cast<const int*>(weight), reinterpret_cast<const int*>(quant), accum, int(p.k / 4), int(p.n));
++                    if (cuda_last_error() != cuda_success) return GGML_STATUS_FAILED;
++                } else if (p.chunk_cols) {
+                     auto* decoded = reinterpret_cast<int8_t*>(scratch_at(p.decoded_weight));
+                     // A weight slice can stay in L2 across activation tiles.
+                     for (int64_t first = 0; first < p.n; first += p.chunk_cols) {
+@@ -1495,7 +1544,7 @@
+         static ggml_status execute(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, int count, void* state, void* user_data) {
+             return execute_impl(execution, nodes, count, state, user_data, nullptr);
+         }
+-#if defined(SD_CUDA_VENDOR_HIP)
++#if defined(SD_CUDA_VENDOR_HIP) || defined(SD_CUDA_I8_CUTLASS)
+         static bool w4a4_forced() {
+             static const bool forced = [] { const char* v = std::getenv("GGML_CUDA_W4_FORCE_DP4A"); return v && std::atoi(v); }();
+             return forced;
+@@ -1513,6 +1562,11 @@
+                 return false;
+             const int64_t k = op.k(), n = node->ne[0], rows = ggml_nrows(node);
+             const auto info = cuda_device_info(device);
++#ifdef SD_CUDA_I8_CUTLASS
++            // Leave multi-row work to the regular CUDA W4 backend.
++            if (rows != 1 || k % 256 || k > 65536)
++                return false;
++#endif
+             // Without BLAS the whole matrix would be expanded only to feed the
+             // generic INT8 dot kernel; the packed DP4A kernel is faster there.
+             // Bound the decode buffer so large shapes stay on that path too.
+@@ -1631,7 +1685,56 @@
+ 
+     }
+ 
++    // One block reconstructs one ConvRot group, in the CPU gather's operation order.
++    static __global__ void tied_embedding(const int8_t* table, const int32_t* ids, const float* scales,
++                                          float* dst, int width, int vocab) {
++        __shared__ float x[256];
++        const int t = threadIdx.x, token = ids[blockIdx.y];
++        const int col = blockIdx.x * 256 + t;
++        if (token < 0 || token >= vocab) {
++            dst[blockIdx.y * width + col] = 0.f;
++            return;
++        }
++        x[t] = float(table[token * width + col]) * (scales[token] * (1.f / 16.f));
++        for (int stride = 1; stride < 256; stride *= 4) {
++            __syncthreads();
++            if (t < 64) {
++                float* p = x + (t / stride) * 4 * stride + t % stride;
++                const float a = p[0], b = p[stride], c = p[2 * stride], d = p[3 * stride];
++                p[0]          = a + b + c - d;
++                p[stride]     = a + b - c + d;
++                p[2 * stride] = a - b + c + d;
++                p[3 * stride] = -a + b + c + d;
++            }
++        }
++        __syncthreads();
++        dst[blockIdx.y * width + col] = x[t];
++    }
++
++    static ggml_status gather_tied(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes,
++                                    int, void*, void*) {
++        ggml_ext_gpu_context context;
++        if (!cuda_context(execution->backend, &context)) return GGML_STATUS_FAILED;
++        auto out = nodes[0];
++        dim3 grid(unsigned(out->ne[0] / 256), unsigned(out->ne[1]));
++        tied_embedding<<<grid, 256, 0, static_cast<CUDAStream>(context.stream)>>>(
++            static_cast<const int8_t*>(out->src[0]->data), static_cast<const int32_t*>(out->src[1]->data),
++            static_cast<const float*>(out->src[2]->data), static_cast<float*>(out->data),
++            int(out->ne[0]), int(out->src[0]->ne[1]));
++        return cuda_last_error() == cuda_success ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
++    }
++
+     void register_i8(ggml_backend_dev_t device) {
++        ggml_ext_kernel_desc gather = {};
++        gather.abi_version = GGML_EXT_ABI_VERSION;
++        gather.name = "sd.tied_embedding_i8." SD_CUDA_NAME ".v1";
++        gather.op = GGML_OP_CUSTOM;
++        gather.custom_op = sd_tied_embedding_op();
++        gather.priority = 100;
++        gather.supports = [](ggml_backend_dev_t, const ggml_tensor* node, void*) { return node->ne[1] <= 65535; };
++        gather.execute = gather_tied;
++        GGML_ASSERT(ggml_ext_register_kernel_ex(device, &gather, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
++
+         ggml_ext_kernel_desc desc = {};
+         desc.abi_version          = GGML_EXT_ABI_VERSION;
+         desc.name                 = "sd.linear_i8." SD_CUDA_NAME ".v1";
+@@ -1681,7 +1784,7 @@
+         desc.destroy   = sd_i8_cuda::split_convrot_destroy;
+         GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
+ #endif
+-#if defined(SD_CUDA_VENDOR_HIP)
++#if defined(SD_CUDA_VENDOR_HIP) || defined(SD_CUDA_I8_CUTLASS)
+         desc.name      = "sd.linear_w4a4." SD_CUDA_NAME ".v1";
+         desc.custom_op = sd_ggml_w4_op();
+         desc.priority  = 200;
+diff --git a/src/model/common/ggml_block.hpp b/src/model/common/ggml_block.hpp
+--- a/src/model/common/ggml_block.hpp
++++ b/src/model/common/ggml_block.hpp
+@@ -314,6 +314,11 @@
+ 
+     enum ggml_op param_usage_op(const std::string& name) const override {
+         if (is_int8_tensorwise) {
++            // Gemma 4's tied output projection needs the same device residency as Linear.
++            // CUSTOM would pin this entire table to host memory on every decode step.
++            if (embedding_dim == 3840 && num_embeddings == 262144 && int8_convrot_group_size == 256 &&
++                ggml_nelements(params.at("weight_scale")) == num_embeddings)
++                return GGML_OP_NONE;
+             return GGML_OP_CUSTOM;
+         }
+         return name == "weight" ? GGML_OP_GET_ROWS : GGML_OP_NONE;

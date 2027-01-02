@@ -50,7 +50,7 @@ function Test-PatchUnderlay($base, $overlay, $next = $null) {
 $patchDir=Join-Path $PSScriptRoot 'patch'
 $patched=$false
 $fp8Patch=Join-Path $patchDir 'sage-fp8.patch'
-foreach ($name in 'stable-diffusion.patch','kandinsky.patch','hires-cfg.patch','video-offload.patch','loader-progress.patch','sage-attention.patch','prompt-enhance.patch','film.patch','cuda-attention-layout.patch','wan-single-frame.patch','sampling-speed.patch','flux-qwen.patch','srvgg.patch','msvc-build.patch','sage-fp8.patch','vae.patch','rmbg3.patch','reference-resize.patch','gemma-enhance.patch') {
+foreach ($name in 'stable-diffusion.patch','kandinsky.patch','hires-cfg.patch','video-offload.patch','loader-progress.patch','sage-attention.patch','prompt-enhance.patch','film.patch','cuda-attention-layout.patch','wan-single-frame.patch','sampling-speed.patch','flux-qwen.patch','srvgg.patch','msvc-build.patch','sage-fp8.patch','vae.patch','rmbg3.patch','reference-resize.patch','gemma-enhance.patch','gemma-decode.patch') {
     $patch=Join-Path $patchDir $name
     if (!(Test-Path $patch)) { throw "Missing $patch" }
     if ((Invoke-GitQuiet @('-C', $sd, 'apply', '--reverse', '--check', $patch)) -ne 0) {
