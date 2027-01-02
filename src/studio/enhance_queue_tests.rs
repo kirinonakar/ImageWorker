@@ -361,3 +361,94 @@ fn auto_enhance_once_per_click_from_original_across_batches() -> Result<()> {
     assert!(g.rx.try_recv().is_err());
     Ok(())
 }
+
+#[core::prelude::v1::test]
+fn image_upscale_waits_for_text_to_image_and_uses_actual_result() -> Result<()> {
+    let mut g = Gui::new()?;
+    let model = g.dir.path().join("fixture.pth");
+    std::fs::write(&model, [])?;
+    g.win.update(&mut g.app, |s, _, cx| -> Result<()> {
+        assert!(s.input.is_none() && s.result.is_none());
+        s.run(cx)?;
+        s.cat.upscalers.insert("fixture".into(), Upscaler {
+            path: model.clone(), arch: "esrgan".into(), vae: None,
+        });
+        s.settings.upscale = "fixture".into();
+        s.fields["upscale_scale"].update(cx, |f, cx| f.set_text("9", cx));
+        assert!(s.upscale(cx).is_err() && s.queue.is_empty());
+        s.fields["upscale_scale"].update(cx, |f, cx| f.set_text("2", cx));
+        s.upscale(cx)?;
+        s.settings.upscale.clear();
+        Ok(())
+    })??;
+    assert!(matches!(g.rx.try_recv()?, Command::Render(_)));
+    assert!(g.rx.try_recv().is_err());
+    let actual = g.dir.path().join("actual.png");
+    image::RgbImage::new(32, 32).save(&actual)?;
+    g.event(Event::Done(Ok((json!({"path": actual}), false)), None, true))?;
+    let Command::Upscale(job, true) = g.rx.try_recv()? else { panic!("expected upscale") };
+    assert_eq!(job.input, actual);
+    assert_eq!(job.upscale.path, model);
+    Ok(())
+}
+
+#[core::prelude::v1::test]
+fn video_filters_chain_from_render_and_running_upscale() -> Result<()> {
+    for queue_both in [true, false] {
+        let mut g = Gui::new()?;
+        g.win.update(&mut g.app, |s, _, cx| -> Result<()> {
+            let mut jobs = s.jobs(cx)?;
+            jobs[0].model.family = Family::Wan22;
+            s.dispatch(jobs)?;
+            assert!(s.active_video().is_none());
+            s.filter_video(true, cx)?;
+            if queue_both {
+                s.filter_video(false, cx)?;
+            }
+            Ok(())
+        })??;
+        assert!(matches!(g.rx.try_recv()?, Command::Render(_)));
+        assert!(g.rx.try_recv().is_err());
+        let rendered = g.dir.path().join("rendered.mp4");
+        g.event(Event::Done(Ok((json!({"path": rendered}), true)), None, true))?;
+        let Command::VideoFilter { filter: film::VideoFilter::Upscale, input, .. } =
+            g.rx.try_recv()? else { panic!("expected video upscale") };
+        assert_eq!(input, rendered);
+        if !queue_both {
+            g.win.update(&mut g.app, |s, _, cx| s.filter_video(false, cx))??;
+        }
+        assert!(g.rx.try_recv().is_err());
+        let upscaled = g.dir.path().join("actual-upscaled.mp4");
+        g.event(Event::VideoExported(Ok(upscaled.clone())))?;
+        let Command::VideoFilter { filter: film::VideoFilter::Interpolate, input, .. } =
+            g.rx.try_recv()? else { panic!("expected interpolation") };
+        assert_eq!(input, upscaled);
+    }
+    Ok(())
+}
+
+#[core::prelude::v1::test]
+fn failed_or_cancelled_video_skips_filters_but_keeps_next_render() -> Result<()> {
+    for cancel in [false, true] {
+        let mut g = Gui::new()?;
+        g.win.update(&mut g.app, |s, _, cx| -> Result<()> {
+            s.source = true;
+            s.source_video = Some(g.dir.path().join("old.mp4"));
+            s.filter_video(true, cx)?;
+            s.filter_video(false, cx)?;
+            s.filter_video(true, cx)?;
+            s.enqueue(cx)?;
+            s.cancel.store(cancel, Ordering::Relaxed);
+            Ok(())
+        })??;
+        assert!(matches!(g.rx.try_recv()?, Command::VideoFilter { .. }));
+        g.event(Event::VideoExported(if cancel {
+            Ok(g.dir.path().join("late.mp4"))
+        } else {
+            Err(anyhow::anyhow!("failed"))
+        }))?;
+        assert!(matches!(g.rx.try_recv()?, Command::Render(_)));
+        assert!(g.rx.try_recv().is_err());
+    }
+    Ok(())
+}

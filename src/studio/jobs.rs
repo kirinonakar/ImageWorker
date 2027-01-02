@@ -27,7 +27,26 @@ pub(super) struct Enhancing {
     render: Option<Job>,
 }
 
-/// 예약 큐에 넣는 작업. 생성과 업스케일을 같은 줄에 세운다.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum OutputKind {
+    Image,
+    Video,
+}
+
+impl OutputKind {
+    fn render(job: &Job) -> Self {
+        if job.model.video() { Self::Video } else { Self::Image }
+    }
+}
+
+// Freeze settings on click. The preceding worker supplies the actual input path.
+pub(super) struct VideoStep {
+    filter: film::VideoFilter,
+    cfg: Box<Config>,
+    output: PathBuf,
+    status: String,
+}
+
 pub(super) enum Queued {
     AutoEnhance {
         id: u64,
@@ -39,23 +58,40 @@ pub(super) enum Queued {
         after_enhance: Option<u64>,
     },
     Upscale {
-        job: UpscaleJob,
-        /// 업스케일 대상이 누른 시점의 결과 이미지였는지.
-        from_result: bool,
-        /// 진행 표시에 쓸 업스케일 모델 이름.
+        output: PathBuf,
+        format: String,
+        upscale: Upscale,
+        vram: f64,
         name: String,
     },
+    Video(VideoStep),
 }
 impl Queued {
+    fn kind(&self) -> OutputKind {
+        match self {
+            Self::AutoEnhance { job, .. } | Self::Render { job, .. } => OutputKind::render(job),
+            Self::Upscale { .. } => OutputKind::Image,
+            Self::Video(_) => OutputKind::Video,
+        }
+    }
+
     pub(super) fn output(&self) -> &PathBuf {
         match self {
             Self::AutoEnhance { job, .. } | Self::Render { job, .. } => &job.output,
-            Self::Upscale { job, .. } => &job.output,
+            Self::Upscale { output, .. } => output,
+            Self::Video(step) => &step.output,
         }
     }
 }
 
 impl Studio {
+    pub(super) fn queue_target(&self) -> Option<OutputKind> {
+        if !self.busy {
+            return None;
+        }
+        self.queue.back().map(Queued::kind).or(self.active_output)
+    }
+
     fn generation_input(&mut self) -> Result<Option<PathBuf>> {
         if self.is_video() && self.source_video.is_some() {
             return Ok(self.source_video.clone());
@@ -67,7 +103,7 @@ impl Studio {
         ensure!(!self.busy, t("이미 생성 중입니다", "Already generating"));
         if let Some(batch) = self.auto_batch(cx)? {
             self.queue.extend(batch);
-            return self.advance();
+            return self.advance(None);
         }
         self.start(cx)
     }
@@ -171,6 +207,7 @@ impl Studio {
             .unwrap_or_else(|| "MOSS".into());
         self.cancel.store(false, Ordering::Relaxed);
         self.commands.send(Command::Enhance(id, job))?;
+        self.active_output = render.as_ref().map(OutputKind::render);
         self.enhancing = Some(Enhancing {
             id,
             original: prompt,
@@ -308,6 +345,7 @@ impl Studio {
         let Some(run) = self.enhancing.take_if(|e| e.id == id) else {
             return;
         };
+        self.active_output = None;
         self.busy = false;
         self.progress = None;
         self.started = None;
@@ -343,13 +381,19 @@ impl Studio {
                 None
             }
         };
-        // Resolve in place to retain FIFO with independent renders/upscales.
+        // Keep independent renders in FIFO order, including their follow-up steps.
         // Drop only this rewrite's reservations if there is no usable result.
+        let mut skip_dependents = false;
         self.queue.retain_mut(|q| {
+            if matches!(q, Queued::Upscale { .. } | Queued::Video(_)) {
+                return !skip_dependents;
+            }
+            skip_dependents = false;
             if let Queued::Render { job, after_enhance } = q
                 && *after_enhance == Some(id)
             {
                 let Some(text) = &expanded else {
+                    skip_dependents = true;
                     return false;
                 };
                 job.prompt.clone_from(text);
@@ -365,7 +409,7 @@ impl Studio {
                 job.prompt = text;
                 self.dispatch(vec![job])
             }
-            _ => self.advance(),
+            _ => self.advance(None),
         };
         if let Err(e) = next {
             self.fail(e);
@@ -394,7 +438,9 @@ impl Studio {
         self.diffusion_upscale = false;
         self.cancel.store(false, Ordering::Relaxed);
         let generation = progress::Generation::new(&first, self.warm, self.previous_generation.as_ref());
+        let kind = OutputKind::render(&first);
         self.commands.send(Command::Render(vec![first]))?;
+        self.active_output = Some(kind);
         self.generation = Some(generation);
         self.busy = true;
         self.error = false;
@@ -415,45 +461,36 @@ impl Studio {
             !self.settings.upscale.trim().is_empty(),
             t("업스케일 모델을 선택하세요", "Select an upscale model")
         );
-        // 누른 시점에 보고 있는 이미지를 그대로 작업에 담아 둔다.
-        let from_result = !self.source && self.result.is_some();
-        let source = self
-            .displayed_file()?
-            .context(t("업스케일할 이미지가 없습니다", "No image to upscale"))?;
+        ensure!(!self.busy || self.queue_target() == Some(OutputKind::Image),
+            t("이미지 작업 뒤에 예약하세요", "Queue after an image job"));
         let settings = self.read(cx)?;
         let upscaler = self.cat.upscaler(&self.settings.upscale)?;
         let name = display_name(&self.settings.upscale);
         let format = self.image_output_format().to_owned();
-        let taken: Vec<PathBuf> = self.queue.iter().map(|j| j.output().clone()).collect();
-        let output = unique_path_avoiding(
-            self.cfg
-                .output_dir()
-                .join(format!("iw_{}-up.{format}", file_stamp())),
-            &taken,
-        );
-        let job = UpscaleJob {
-            input: source,
-            output: std::path::absolute(output)?,
-            format,
-            upscale: Upscale {
-                path: upscaler.path.clone(),
-                diffusion: upscaler.diffusion(),
-                vae: upscaler.vae.clone(),
-                scale: settings.upscale_scale,
-            },
-            vram: settings.vram,
+        let output = self.cfg.output_dir().join(format!("iw_{}-up.{format}", file_stamp()));
+        let output = std::path::absolute(output)?;
+        let upscale = Upscale {
+            path: upscaler.path.clone(),
+            diffusion: upscaler.diffusion(),
+            vae: upscaler.vae.clone(),
+            scale: settings.upscale_scale,
         };
-        job.validate()?;
+        ensure!(
+            (0.0..=8.0).contains(&upscale.scale),
+            t("업스케일 배율은 0~8 사이여야 합니다", "Upscale factor must be between 0 and 8")
+        );
+        ensure!(upscale.path.is_file(), "{}", tr!(
+            "업스케일 모델을 찾을 수 없습니다 {}", "Upscale model not found {}", upscale.path.display()
+        ));
+        let vram = settings.vram;
         if self.busy {
-            self.queue.push_back(Queued::Upscale {
-                job,
-                from_result,
-                name,
-            });
-            self.set_status(tr!("업스케일 예약 {}개", "{} upscale queued", self.queue.len()));
+            self.queue.push_back(Queued::Upscale { output, format, upscale, vram, name });
+            self.set_status(tr!("업스케일 예약 · 대기 {}개", "Upscale queued · {} pending", self.queue.len()));
             return Ok(());
         }
-        self.dispatch_upscale(job, from_result, name)
+        let from_result = !self.source && self.result.is_some();
+        let input = self.displayed_file()?.context(t("업스케일할 이미지가 없습니다", "No image to upscale"))?;
+        self.dispatch_upscale(UpscaleJob { input, output, format, upscale, vram }, from_result, name)
     }
     /// 업스케일 작업 하나를 워커로 보내 실행한다.
     fn dispatch_upscale(
@@ -470,6 +507,7 @@ impl Studio {
         self.diffusion_upscale = job.upscale.diffusion;
         self.cancel.store(false, Ordering::Relaxed);
         self.commands.send(Command::Upscale(job, from_result))?;
+        self.active_output = Some(OutputKind::Image);
         self.busy = true;
         self.error = false;
         self.started = Some(Instant::now());
@@ -478,28 +516,41 @@ impl Studio {
         Ok(())
     }
     /// 예약 큐에서 작업 하나를 꺼내 이어서 실행한다.
-    pub(super) fn advance(&mut self) -> Result<()> {
-        if matches!(
-            self.queue.front(),
-            Some(Queued::Render {
-                after_enhance: Some(_),
-                ..
-            })
-        ) {
-            return Ok(());
+    pub(super) fn advance(&mut self, mut completed: Option<PathBuf>) -> Result<()> {
+        self.active_output = None;
+        if self.cancel.load(Ordering::Relaxed) {
+            completed = None;
         }
-        match self.queue.pop_front() {
-            Some(Queued::AutoEnhance { id, job, rewrite }) => {
-                self.dispatch_enhance(id, *rewrite, job.prompt.clone(), None, Some(job))
+        // A failed/cancelled step invalidates only its dependent steps.
+        let mut failure = None;
+        while let Some(next) = self.queue.pop_front() {
+            let result = match next {
+                Queued::AutoEnhance { id, job, rewrite } => {
+                    self.dispatch_enhance(id, *rewrite, job.prompt.clone(), None, Some(job))
+                }
+                Queued::Render { job, after_enhance: None } => self.dispatch(vec![job]),
+                waiting @ Queued::Render { .. } => {
+                    self.queue.push_front(waiting);
+                    return Ok(());
+                }
+                Queued::Upscale { output, format, upscale, vram, name } => {
+                    let Some(input) = completed.take() else { continue };
+                    self.dispatch_upscale(UpscaleJob { input, output, format, upscale, vram }, true, name)
+                }
+                Queued::Video(step) => {
+                    let Some(input) = completed.take() else { continue };
+                    self.dispatch_video(step, input)
+                }
+            };
+            match result {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    completed = None;
+                    failure = Some(e);
+                }
             }
-            Some(Queued::Render { job, .. }) => self.dispatch(vec![job]),
-            Some(Queued::Upscale {
-                job,
-                from_result,
-                name,
-            }) => self.dispatch_upscale(job, from_result, name),
-            None => Ok(()),
         }
+        failure.map_or(Ok(()), Err)
     }
     pub(super) fn cut_video(&mut self) -> Result<()> {
         ensure!(!self.busy, t("이미 작업 중입니다", "Already working"));
@@ -566,9 +617,8 @@ impl Studio {
 
     pub(super) fn filter_video(&mut self, upscale: bool, cx: &App) -> Result<()> {
         use film::VideoFilter;
-        ensure!(!self.busy, t("이미 작업 중입니다", "Already working"));
-        let input = self.active_video().cloned()
-            .context(t("동영상을 열어주세요", "Open a video"))?;
+        ensure!(!self.busy || self.queue_target() == Some(OutputKind::Video),
+            t("동영상 작업 뒤에 예약하세요", "Queue after a video job"));
         let (filter, status) = if !upscale {
             (VideoFilter::Interpolate, tr!("{} 준비 중…", "Preparing {}…", self.cfg.vfi_model.name()))
         } else if self.cfg.video_upscale.is_empty() {
@@ -587,14 +637,33 @@ impl Studio {
         };
         let suffix = filter.suffix(&self.cfg);
         let format = self.video_output_format();
-        let output = unique_path(self.cfg.output_dir().join(format!("iw_{}-{suffix}.{format}", file_stamp())));
-        self.cancel.store(false, Ordering::Relaxed);
-        self.commands.send(Command::VideoFilter {
+        let output = self.cfg.output_dir().join(format!("iw_{}-{suffix}.{format}", file_stamp()));
+        let step = VideoStep {
             filter,
             cfg: self.cfg.video_config(),
-            input,
             output: std::path::absolute(output)?,
-        })?;
+            status,
+        };
+        if self.busy {
+            self.queue.push_back(Queued::Video(step));
+            self.set_status(if upscale {
+                tr!("업스케일 예약 · 대기 {}개", "Upscale queued · {} pending", self.queue.len())
+            } else {
+                tr!("보간 예약 · 대기 {}개", "Interpolation queued · {} pending", self.queue.len())
+            });
+            return Ok(());
+        }
+        let input = self.active_video().cloned().context(t("동영상을 열어주세요", "Open a video"))?;
+        self.dispatch_video(step, input)
+    }
+
+    fn dispatch_video(&mut self, step: VideoStep, input: PathBuf) -> Result<()> {
+        let VideoStep { filter, cfg, output, status } = step;
+        let taken: Vec<_> = self.queue.iter().map(|j| j.output().clone()).collect();
+        let output = unique_path_avoiding(output, &taken);
+        self.cancel.store(false, Ordering::Relaxed);
+        self.commands.send(Command::VideoFilter { filter, cfg, input, output })?;
+        self.active_output = Some(OutputKind::Video);
         self.player = None;
         self.busy = true;
         self.warm = false;

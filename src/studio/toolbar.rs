@@ -112,6 +112,9 @@ impl Studio {
         let has_src = self.input.is_some() || self.source_video.is_some();
         // 동영상 재생 화면도 닫기 버튼으로 닫을 수 있게 한다.
         let video_open = self.active_video().is_some();
+        let target = self.queue_target();
+        let video_filters = target == Some(OutputKind::Video);
+        let image_upscale = target == Some(OutputKind::Image);
         let single = !self.showing_references();
         let image_tools = single && !video_open && !(self.source && self.input.as_deref().is_some_and(film::is_audio));
         let zoomable = image_tools
@@ -260,7 +263,7 @@ impl Studio {
                     })
                 },
             )
-            .when(video_open && single, |r| {
+            .when(video_open && single && !self.busy, |r| {
                 let marks = self.active_video().and_then(|p| self.cut_marks.get(p)).copied().unwrap_or_default();
                 let mut r = r;
                 for (i, name) in ["A", "B"].into_iter().enumerate() {
@@ -279,10 +282,29 @@ impl Studio {
                         if let Err(e) = s.cut_video() { s.fail(e); }
                         cx.notify();
                     })));
+                r.item(
+                    ICON,
+                    icon_button(
+                        "capture-last-frame",
+                        "\u{E722}",
+                        t("마지막 프레임 저장", "Capture last frame"),
+                    )
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.open_choice = None;
+                        if let Err(e) = s.capture_last_frame() {
+                            s.fail(e);
+                        }
+                        cx.notify()
+                    })),
+                )
+            })
+            .when(video_filters || (!self.busy && video_open && single), |r| {
                 let rate = self.cfg.interpolation_rate();
-                let interpolate = match rate {
-                    film::GimmRate::Double => t("보간 2×", "Interpolate 2×"),
-                    film::GimmRate::Fps60 => t("보간 60 fps", "Interpolate 60 fps"),
+                let interpolate = match (video_filters, rate) {
+                    (true, film::GimmRate::Double) => t("보간 2× 예약", "Queue Interpolate 2×"),
+                    (true, film::GimmRate::Fps60) => t("보간 60 fps 예약", "Queue Interpolate 60 fps"),
+                    (false, film::GimmRate::Double) => t("보간 2×", "Interpolate 2×"),
+                    (false, film::GimmRate::Fps60) => t("보간 60 fps", "Interpolate 60 fps"),
                 };
                 let model_id = &self.cfg.video_upscale;
                 let vsr = model_id.is_empty();
@@ -296,7 +318,11 @@ impl Studio {
                     "Select video upscale model: {}",
                     if vsr { film::VSR_MODEL } else { model_id }
                 );
-                let title = if vsr {
+                let title = if video_filters && vsr {
+                    t("업스케일 2× 예약", "Queue Upscale 2×")
+                } else if video_filters {
+                    t("업스케일 예약", "Queue Upscale")
+                } else if vsr {
                     t("업스케일 2×", "Upscale 2×")
                 } else {
                     t("업스케일", "Upscale")
@@ -323,21 +349,6 @@ impl Studio {
                     56.,
                 );
                 r.item(
-                    ICON,
-                    icon_button(
-                        "capture-last-frame",
-                        "\u{E722}",
-                        t("마지막 프레임 저장", "Capture last frame"),
-                    )
-                    .on_click(cx.listener(|s, _, _, cx| {
-                        s.open_choice = None;
-                        if let Err(e) = s.capture_last_frame() {
-                            s.fail(e);
-                        }
-                        cx.notify()
-                    })),
-                )
-                .item(
                     110.,
                     fit_button("video-upscale-model", name, false, 110.)
                         .tooltip(tip(model_hint))
@@ -360,7 +371,7 @@ impl Studio {
                         })),
                 )
             })
-            .when(self.input.is_some() && image_tools, |r| {
+            .when(image_upscale || (!self.busy && image_tools && (self.input.is_some() || self.result.is_some())), |r| {
                 let scale_field = self.fields.get("upscale_scale").cloned();
                 let full = if self.settings.upscale.is_empty() {
                     String::from(t("업스케일 모델", "Upscale model"))
@@ -378,7 +389,11 @@ impl Studio {
                         .trim_end_matches(".safetensors")
                         .to_string()
                 };
-                let title = t("업스케일", "Upscale");
+                let title = if image_upscale {
+                    t("업스케일 예약", "Queue Upscale")
+                } else {
+                    t("업스케일", "Upscale")
+                };
                 let run = button("upscale-run", title, false)
                     .on_click(cx.listener(|s, _, _, cx| {
                         s.open_choice = None;

@@ -38,7 +38,7 @@ use dimensions::{fmt_num, gcd, mp_text, parse_mp, parse_size_input, SizeInput, s
 use gpui::{Context, prelude::*, *};
 use imageworker::{tr, *};
 use inputs::Pick;
-use jobs::{Enhancing, Queued};
+use jobs::{Enhancing, OutputKind, Queued};
 use list_scroll::ListScroll;
 use playback::Player;
 use serde_json::json;
@@ -189,6 +189,7 @@ pub(super) struct Studio {
     area: Rc<Cell<(f32, f32)>>,
     status: String,
     busy: bool,
+    active_output: Option<OutputKind>,
     queue: VecDeque<Queued>,
     count: u32,
     warm: bool,
@@ -465,6 +466,7 @@ impl Studio {
             area: Default::default(),
             status: t("모델 목록을 읽는 중…", "Reading model list…").into(),
             busy: false,
+            active_output: None,
             queue: VecDeque::new(),
             count: 1,
             warm: false,

@@ -232,6 +232,7 @@ impl Studio {
                 }
             }
             Event::VideoExported(result) => {
+                let mut completed = None;
                 self.busy = false;
                 self.started = None;
                 self.progress = None;
@@ -245,6 +246,7 @@ impl Studio {
                         self.remember(path, false);
                     }
                     Ok(path) => {
+                        completed = Some(path.clone());
                         self.remember(path.clone(), true);
                         self.result_input = None;
                         self.show_video(path, t("동영상 저장 완료   ·   ", "Video saved   ·   "));
@@ -254,11 +256,12 @@ impl Studio {
                     }
                     Err(e) => self.fail(e),
                 }
-                if let Err(e) = self.advance() {
+                if let Err(e) = self.advance(completed) {
                     self.fail(e)
                 }
             }
             Event::Done(result, input, last) => {
+                let mut completed = None;
                 let elapsed = self.started.map_or(0., |start| start.elapsed().as_secs_f64());
                 if let Some(mut job) = self.generation.take()
                     && result.is_ok()
@@ -273,6 +276,7 @@ impl Studio {
                 match result {
                     Ok((v, video)) => {
                         let path = PathBuf::from(v["path"].as_str().unwrap_or_default());
+                        completed = Some(path.clone());
                         let prefix = tr!(
                             "완료   ·   {:.2}초   ·   Seed {}   ·   ",
                             "Done   ·   {:.2}s   ·   Seed {}   ·   ",
@@ -290,11 +294,12 @@ impl Studio {
                     Err(e) => self.fail(e),
                 }
                 // 큐에 남은 작업이 있으면 하나만 꺼내 이어서 실행한다.
-                if last && let Err(e) = self.advance() {
+                if last && let Err(e) = self.advance(completed) {
                     self.fail(e)
                 }
             }
             Event::Upscaled(result, input, from_result) => {
+                let mut completed = None;
                 self.busy = false;
                 self.warm = result.is_ok();
                 self.progress = None;
@@ -303,6 +308,7 @@ impl Studio {
                 match result {
                     Ok(v) => {
                         let path = PathBuf::from(v["path"].as_str().unwrap_or_default());
+                        completed = Some(path.clone());
                         let prefix = tr!(
                             "업스케일 완료   ·   {:.2}초   ·   ",
                             "Upscale done   ·   {:.2}s   ·   ",
@@ -317,7 +323,7 @@ impl Studio {
                     Err(e) => self.fail(e),
                 }
                 // 큐에 남은 작업이 있으면 하나만 꺼내 이어서 실행한다.
-                if let Err(e) = self.advance() {
+                if let Err(e) = self.advance(completed) {
                     self.fail(e)
                 }
             }
@@ -342,7 +348,7 @@ impl Studio {
                     }
                     Err(e) => self.fail(e),
                 }
-                if let Err(e) = self.advance() {
+                if let Err(e) = self.advance(None) {
                     self.fail(e)
                 }
             }
@@ -367,6 +373,9 @@ impl Studio {
                         }
                     }
                     Err(e) => self.fail(e),
+                }
+                if let Err(e) = self.advance(None) {
+                    self.fail(e)
                 }
             }
             Event::Cleared => {
