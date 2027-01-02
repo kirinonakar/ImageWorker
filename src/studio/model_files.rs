@@ -144,7 +144,9 @@ impl Studio {
         let current = self.cat.models.get(self.current);
         let search = field("", cx);
         cx.observe(&search, |_, _, cx| cx.notify()).detach();
-        let enhance_system_prompt = field(&self.cfg.enhance_system_prompt, cx);
+        let enhance_system_prompt = cx.new(|cx| {
+            BlockEditor::prompt(self.cfg.enhance_system_prompt.clone(), font(FONT), cx)
+        });
         enhance_system_prompt.update(cx, |e, cx| e.set_rows(8, cx));
         cx.observe(&enhance_system_prompt, |_, _, cx| cx.notify()).detach();
         self.model_editor = Some(Editor {

@@ -1,15 +1,15 @@
 //! Multiline IME editor adapted from ocr-rs under MIT (LICENSE-editor.txt).
 use crate::scrollbar::{drag_scroll, scrollbar_grab, scrollbar_thumb};
 use gpui::{
-    App, AvailableSpace, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId,
-    DispatchPhase, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, GlobalElementId,
-    Hsla,
+    App, AvailableSpace, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase, Element,
+    ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, GlobalElementId, Hsla,
     InspectorElementId, IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, Render, ScrollHandle, SharedString,
     Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine, div, fill,
     point, prelude::*, px, relative, rgb, size,
 };
 use std::{cell::RefCell, ops::Range, rc::Rc};
+use unicode_segmentation::UnicodeSegmentation;
 
 const FONT_SIZE: f32 = 14.;
 const LINE_HEIGHT: f32 = 22.;
@@ -22,6 +22,7 @@ pub struct BlockEditor {
     reversed: bool,
     marked: Option<Range<usize>>,
     selecting: bool,
+    word_on_double_click: bool,
     font: gpui::Font,
     ink: Hsla,
     caret: Hsla,
@@ -84,28 +85,37 @@ impl Measured {
         point(px(0.), px(0.))
     }
 
-    /// Byte offset closest to a pixel position, relative to the layout origin.
-    fn index(&self, position: Point<Pixels>) -> usize {
+    fn index(&self, position: Point<Pixels>, hit_glyph: bool) -> usize {
         let mut start = 0;
         let mut y = px(0.);
-        for (i, line) in self.lines.iter().enumerate() {
+        for line in &self.lines {
             let height = line.size(self.line_height).height;
-            let last = i + 1 == self.lines.len();
-            if position.y < y + height || last {
+            if position.y < y + height {
                 let local = point(position.x, (position.y - y).max(px(0.)));
-                let index = line
-                    .closest_index_for_position(local, self.line_height)
-                    .unwrap_or_else(|index| index);
+                // The right half of the last glyph still belongs to its word.
+                let index = if hit_glyph {
+                    line.index_for_position(local, self.line_height)
+                } else {
+                    line.closest_index_for_position(local, self.line_height)
+                }
+                .unwrap_or_else(|index| index);
                 return start + index;
             }
             y += height;
             start += line.len() + 1;
         }
-        0
+        self.text.len()
     }
 }
 
 impl BlockEditor {
+    pub fn prompt(text: String, font: gpui::Font, cx: &mut Context<Self>) -> Self {
+        Self {
+            word_on_double_click: true,
+            ..Self::new(text, font, cx)
+        }
+    }
+
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.text = "".into();
         self.selection = 0..0;
@@ -124,6 +134,7 @@ impl BlockEditor {
             reversed: false,
             marked: None,
             selecting: false,
+            word_on_double_click: false,
             font,
             ink: rgb(0xe8edf5).into(),
             caret: rgb(0x4da3ff).into(),
@@ -272,7 +283,9 @@ impl BlockEditor {
                 Some(measured) => {
                     let caret = measured.position(cursor);
                     let target = (caret.y + measured.line_height * rows).max(px(0.));
-                    let mut index = measured.index(point(caret.x, target)).min(self.text.len());
+                    let mut index = measured
+                        .index(point(caret.x, target), false)
+                        .min(self.text.len());
                     while index > 0 && !self.text.is_char_boundary(index) {
                         index -= 1;
                     }
@@ -288,7 +301,7 @@ impl BlockEditor {
         }
     }
 
-    fn index_at(&self, position: Point<Pixels>) -> usize {
+    fn index_at(&self, position: Point<Pixels>, hit_glyph: bool) -> usize {
         let Some(bounds) = self.bounds else {
             return self.cursor();
         };
@@ -297,7 +310,8 @@ impl BlockEditor {
             .measured
             .borrow()
             .as_ref()
-            .map_or(self.text.len(), |measured| measured.index(local));
+            .map_or(self.text.len(), |measured| measured.index(local, hit_glyph))
+            .min(self.text.len());
         while index > 0 && !self.text.is_char_boundary(index) {
             index -= 1;
         }
@@ -330,10 +344,23 @@ impl BlockEditor {
         window.focus(&self.focus, cx);
         if event.click_count >= 2 {
             self.selecting = false;
-            self.select_all(window, cx);
+            if event.click_count == 2 && self.word_on_double_click {
+                let index = self.index_at(event.position, true);
+                self.selection = self
+                    .text
+                    .split_word_bound_indices()
+                    .map(|(start, part)| start..start + part.len())
+                    .find(|range| range.contains(&index))
+                    .unwrap_or(index..index);
+                self.reversed = false;
+                window.notify_text_selection_changed(&self.focus);
+                cx.notify();
+            } else {
+                self.select_all(window, cx);
+            }
             return;
         }
-        let index = self.index_at(event.position);
+        let index = self.index_at(event.position, false);
         if event.modifiers.shift {
             self.select_to(index, window, cx);
         } else {
@@ -356,7 +383,7 @@ impl BlockEditor {
                 cx.notify();
                 return;
             }
-            let index = self.index_at(event.position);
+            let index = self.index_at(event.position, false);
             self.select_to(index, window, cx);
         }
     }
@@ -702,7 +729,7 @@ impl EntityInputHandler for BlockEditor {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        Some(self.offset_to_utf16(self.index_at(position)))
+        Some(self.offset_to_utf16(self.index_at(position, false)))
     }
 }
 
@@ -1019,4 +1046,44 @@ impl Render for BlockEditor {
                     }),
             )
     }
+}
+
+#[cfg(all(test, feature = "render-tests"))]
+#[test]
+fn prompt_mouse_selection() -> anyhow::Result<()> {
+    let mut app =
+        gpui::HeadlessAppContext::new(gpui_platform::current_platform(true).text_system());
+    let text = "red sky, 파란 하늘!";
+    let win = app.open_window(size(px(500.), px(150.)), |_, cx| {
+        cx.new(|cx| {
+            BlockEditor::prompt(text.into(), gpui::font("Segoe UI"), cx).min_height(px(88.))
+        })
+    })?;
+    app.run_until_parked();
+    app.update_window(win.into(), |_, w, cx| w.draw(cx).clear(cx))?;
+    win.update(&mut app, |editor, w, cx| {
+        let origin = editor.bounds.unwrap().origin;
+        let measured = editor.measured.clone();
+        let mut click = |local: Point<Pixels>, click_count| {
+            editor.mouse_down(
+                &MouseDownEvent {
+                    position: origin + local,
+                    button: MouseButton::Left,
+                    click_count,
+                    ..Default::default()
+                },
+                w,
+                cx,
+            );
+            editor.selection.clone()
+        };
+        for word in ["sky", "파란"] {
+            let end = text.find(word).unwrap() + word.len();
+            let edge = measured.borrow().as_ref().unwrap().position(end);
+            assert_eq!(&text[click(point(edge.x - px(1.), px(8.)), 2)], word);
+        }
+        assert_eq!(click(point(px(2.), px(8.)), 3), 0..text.len());
+        assert_eq!(click(point(px(2.), px(50.)), 1), text.len()..text.len());
+    })?;
+    Ok(())
 }

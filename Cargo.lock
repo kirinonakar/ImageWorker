@@ -2526,6 +2526,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "unicode-segmentation",
  "walkdir",
  "windows 0.62.2",
  "windows-sys 0.61.2",
