@@ -14,6 +14,60 @@ pub struct ModelFile {
     pub custom: bool,
 }
 
+impl ModelFile {
+    pub fn selection(root: &Path, file: &Path, key: &str) -> String {
+        // LoRA names are indexed relative to loras/, or by full path elsewhere.
+        let lora = key == "lora" || key.starts_with("preset/");
+        let root = std::path::absolute(root).unwrap_or_else(|_| root.to_owned());
+        file.strip_prefix(root)
+            .ok()
+            .filter(|p| !lora || p.starts_with("loras"))
+            .unwrap_or(file)
+            .to_string_lossy()
+            .replace('\\', "/")
+    }
+}
+
+pub(crate) fn selected_path(root: &Path, value: &str) -> Option<PathBuf> {
+    let path = Path::new(value);
+    if path.is_absolute() {
+        #[cfg(windows)]
+        {
+            use std::path::{Component, Prefix};
+            match path.components().next()? {
+                Component::Prefix(p) if matches!(p.kind(), Prefix::Disk(_) | Prefix::UNC(..)) => {}
+                _ => return None,
+            }
+            if value[2..].contains(':') {
+                return None;
+            }
+        }
+        return Some(path.to_owned());
+    }
+    if value.contains(':')
+        || value
+            .split(['/', '\\'])
+            .any(|part| matches!(part, "" | "." | ".."))
+    {
+        return None;
+    }
+    Some(root.join(path))
+}
+
+fn lora_name(value: &str) -> Option<&str> {
+    value
+        .strip_prefix("loras/")
+        .or_else(|| Path::new(value).is_absolute().then_some(value))
+}
+
+fn lora_value(name: &str) -> String {
+    if Path::new(name).is_absolute() {
+        name.into()
+    } else {
+        format!("loras/{name}")
+    }
+}
+
 pub(super) struct Resolver<'a> {
     cfg: &'a Config,
     root: &'a Path,
@@ -28,13 +82,10 @@ impl<'a> Resolver<'a> {
     pub(super) fn lookup(&self, key: &str, value: &str) -> Option<PathBuf> {
         // A picker selection is exact. Never substitute another file with the same name.
         let name = value.replace('\\', "/");
-        if name.contains(':') || name.split('/').any(|part| matches!(part, "" | "." | "..")) {
-            return None;
-        }
-        if key == "lora" {
+        let path = selected_path(self.root, &name)?;
+        if key == "lora" && !Path::new(&name).is_absolute() {
             return self.loras.get(name.strip_prefix("loras/")?).cloned();
         }
-        let path = self.root.join(&name);
         let ext = path.extension()?.to_str()?.to_ascii_lowercase();
         let supported = if key == "tokenizer" {
             ext == "json"
@@ -63,7 +114,7 @@ impl<'a> Resolver<'a> {
         };
         let value = path
             .as_ref()
-            .map(|p| relative(self.root, p))
+            .map(|p| ModelFile::selection(self.root, p, key))
             .or_else(|| custom.cloned())
             .unwrap_or_default();
         // LTX can run in one pass unless the user explicitly pinned an upscaler.
@@ -76,7 +127,7 @@ impl<'a> Resolver<'a> {
             custom: custom.is_some(),
         });
         match path {
-            Some(_) if key == "lora" => model.preset_lora = Some(value[6..].into()),
+            Some(_) if key == "lora" => model.preset_lora = lora_name(&value).map(str::to_owned),
             Some(p) => {
                 model.files.insert(key.into(), p);
             }
@@ -86,13 +137,6 @@ impl<'a> Resolver<'a> {
             None => {}
         }
     }
-}
-
-fn relative(root: &Path, p: &Path) -> String {
-    p.strip_prefix(root)
-        .unwrap_or_else(|_| Path::new(p.file_name().unwrap()))
-        .to_string_lossy()
-        .replace('\\', "/")
 }
 
 impl Config {
@@ -139,7 +183,7 @@ impl Config {
             .get(id)
             .and_then(|rows| rows.iter().find(|r| r.key == "lora"));
         for l in &preset.loras {
-            let value = format!("loras/{}", l.name);
+            let value = lora_value(&l.name);
             if base.is_some_and(|r| {
                 r.value == value
                     || (r.value.is_empty()
@@ -191,17 +235,17 @@ impl Config {
                 next.model_files.remove(id);
             }
         }
-        let cat = next.catalog()?;
+        let mut cat = next.catalog()?;
         for (id, changes) in edits {
             for (key, name) in changes {
                 if key.starts_with("preset/") {
+                    cat.register_external_lora(&next, name);
                     ensure!(
-                        name.strip_prefix("loras/")
-                            .is_some_and(|v| cat.loras.contains_key(v)),
+                        lora_name(name).is_some_and(|v| cat.loras.contains_key(v)),
                         "{}",
                         tr!(
-                            "loras 폴더에서 선택하세요: {}",
-                            "Choose a file under loras: {}",
+                            "LoRA 파일을 확인하세요: {}",
+                            "Check the LoRA file: {}",
                             name
                         )
                     );
@@ -234,8 +278,8 @@ impl Config {
                     row.is_some_and(|r| !r.missing),
                     "{}",
                     tr!(
-                        "{} · {} 파일을 찾을 수 없습니다. 모델 폴더 기준 경로를 확인하세요: {}",
-                        "{} · {} file not found. Check the path relative to the model folder: {}",
+                        "{} · {} 파일을 찾을 수 없습니다. 경로를 확인하세요: {}",
+                        "{} · {} file not found. Check the path: {}",
                         id,
                         key,
                         name
@@ -256,6 +300,14 @@ impl Config {
 }
 
 impl Catalog {
+    pub(crate) fn register_external_lora(&mut self, cfg: &Config, name: &str) {
+        if Path::new(name).is_absolute()
+            && let Some(path) = Resolver::new(cfg, &cfg.root, &self.loras).lookup("lora", name)
+        {
+            self.loras.insert(name.into(), path);
+        }
+    }
+
     pub(crate) fn resolve_upscalers(&mut self, cfg: &Config, root: &Path, ae: Option<&PathBuf>) {
         let resolver = Resolver::new(cfg, root, &self.loras);
         let overrides = cfg.model_files.get(Self::UPSCALE_FILES);
@@ -318,7 +370,7 @@ impl Catalog {
                     key,
                     value: custom
                         .cloned()
-                        .or_else(|| vae.as_ref().map(|p| relative(root, p)))
+                        .or_else(|| vae.as_ref().map(|p| ModelFile::selection(root, p, "ae")))
                         .unwrap_or_default(),
                     expected: "vae/ae.safetensors".into(),
                     missing: vae.is_none(),
@@ -357,14 +409,14 @@ impl Catalog {
         for l in &mut settings.loras {
             if let Some(name) = changes
                 .get(&format!("preset/{}", l.name))
-                .and_then(|v| v.strip_prefix("loras/"))
+                .and_then(|v| lora_name(v))
             {
                 l.name = name.into();
             } else if base_changed
                 && let Some(name) = &new
                 && (previous.as_ref() == Some(&l.name)
                     || base.is_some_and(|r| {
-                        r.value == format!("loras/{}", l.name)
+                        r.value == lora_value(&l.name)
                             || (previous.is_none()
                                 && l.name
                                     .rsplit('/')
@@ -395,6 +447,65 @@ mod tests {
             ..Default::default()
         })
     }
+    #[test]
+    fn manual_paths_survive_reload_without_expanding_the_scan() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let outside = dir.path();
+        let root = outside.join("models");
+        let mut cfg = fixture(&root, &["checkpoints/same.safetensors"])?;
+        let pick = |name: &str, key: &str| -> Result<String> {
+            let path = outside.join(name);
+            fs::write(&path, [])?;
+            Ok(ModelFile::selection(&root, &path, key))
+        };
+        let id = pick("외부 모델.safetensors", "add-model")?;
+        let replacement = pick("same.safetensors", "model_path")?;
+        let encoder = pick("custom.gguf", "add-enhance")?;
+        let adapter = pick("style.safetensors", "preset/old")?;
+        let film = pick("film.pt", "film.pt")?;
+        assert!(!cfg.catalog()?.combinations.contains_key(&id));
+        cfg.added_models.insert(id.clone(), crate::Family::Sdxl);
+        cfg.enhance_files.insert(encoder.clone(), true);
+        cfg.enhance_model = encoder;
+        cfg.package_files.insert("film.pt".into(), film);
+        let cat = cfg.catalog()?;
+        assert_eq!(
+            cat.find(&id)?.files["model_path"],
+            outside.join("외부 모델.safetensors")
+        );
+        let mut preset = cat.find(&id)?.defaults();
+        preset.loras.push(Lora {
+            name: "old".into(),
+            weight: 0.5,
+            high: false,
+        });
+        cfg.presets.insert(id.clone(), preset);
+        let edits = BTreeMap::from([(
+            id.clone(),
+            BTreeMap::from([
+                ("model_path".into(), replacement.clone()),
+                ("preset/old".into(), adapter.clone()),
+            ]),
+        )]);
+        let (cfg, _) = cfg.edit_files(&cat, &edits)?;
+        cfg.save_to(&root)?;
+        let cfg = Config::read_from(&root)?;
+        let cat = cfg.catalog()?;
+        assert_eq!(cfg.model_files[&id]["model_path"], replacement);
+        assert_eq!(
+            cat.find(&id)?.files["model_path"],
+            outside.join("same.safetensors")
+        );
+        assert!(cat.enhance_choice(&cfg.enhance_model).is_some());
+        assert_eq!(cfg.package_path("film.pt"), outside.join("film.pt"));
+        assert_eq!(cat.loras[&adapter], outside.join("style.safetensors"));
+        assert_eq!(cfg.missing_count(&cat, &id), 0);
+        fs::remove_file(outside.join("same.safetensors"))?;
+        assert_eq!(cfg.missing_count(&cfg.catalog()?, &id), 1);
+        assert!(selected_path(&root, "../same.safetensors").is_none());
+        Ok(())
+    }
+
     #[test]
     fn remove_readd_and_reset_upscalers() -> Result<()> {
         let dir = tempfile::tempdir()?;

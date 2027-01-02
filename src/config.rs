@@ -169,10 +169,7 @@ impl Config {
     /// Keys are the default paths relative to the configured model directory.
     pub fn package_path(&self, key: &str) -> PathBuf {
         if let Some(value) = self.package_files.get(key) {
-            if value.contains([':', '\\']) || value.split('/').any(|p| matches!(p, "" | "." | "..")) {
-                return PathBuf::new();
-            }
-            return self.root.join(value);
+            return crate::model_files::selected_path(&self.root, value).unwrap_or_default();
         }
         if key == crate::film::FILM_FILE && let Ok(path) = crate::film::find_weights(&self.root) {
             return path;

@@ -229,14 +229,7 @@ impl Studio {
                 editor.picking = false;
                 cx.notify();
                 let Some(file) = picked else { return };
-                let Ok(path) = file.path().strip_prefix(&root) else {
-                    s.fail(anyhow::anyhow!(t(
-                        "설정된 모델 폴더 안의 파일을 선택하세요",
-                        "Choose a file inside the configured model folder"
-                    )));
-                    return;
-                };
-                let value = path.to_string_lossy().replace('\\', "/");
+                let value = ModelFile::selection(&root, file.path(), &key);
                 if enhance {
                     if let Err(err) = s.change_enhance_list(key.strip_prefix(REPLACE_ENHANCE), Some(value), cx) {
                         s.fail(err);
@@ -249,13 +242,6 @@ impl Studio {
                 }
                 if key == ADD_MODEL {
                     s.change_model_list(family, ListChange::Add(value), cx);
-                    return;
-                }
-                if (key == "lora" || key.starts_with("preset/")) && !value.starts_with("loras/") {
-                    s.fail(anyhow::anyhow!(t(
-                        "LoRA는 모델 폴더의 loras 안에서 선택하세요",
-                        "Choose a LoRA under the model folder’s loras directory"
-                    )));
                     return;
                 }
                 let key = if key == ADD_UPSCALER {
@@ -906,8 +892,8 @@ impl Studio {
                     .child(heading.to_owned()),
             )
             .child(label(t(
-                "파일명을 눌러 모델 폴더에서 선택하세요. 자동을 누르면 기본 조합으로 돌아갑니다.",
-                "Click a filename to browse the model folder. Auto restores default matching.",
+                "파일명을 눌러 원하는 위치에서 선택하세요. 자동을 누르면 기본 조합으로 돌아갑니다.",
+                "Click a filename to choose a file from any folder. Auto restores default matching.",
             )));
         let mut extra = Vec::new();
         if upscale {
@@ -951,8 +937,8 @@ impl Studio {
             }
             if cat.upscale_files.is_empty() && extra.is_empty() {
                 form = form.child(label(t(
-                    "모델 폴더에서 파일을 선택한 후 저장하세요.",
-                    "Choose a file in the model folder and save.",
+                    "원하는 위치에서 파일을 선택한 후 저장하세요.",
+                    "Choose a file from any folder and save.",
                 )));
             }
             form = self.component_rows(form, editor, cat, &extra, cx);

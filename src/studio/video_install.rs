@@ -452,8 +452,8 @@ impl Studio {
                     .child(package.name()),
             );
         panel = panel.child(label(t(
-            "파일명을 눌러 모델 폴더에서 선택하세요. 자동을 누르면 기본 경로로 돌아갑니다.",
-            "Click a filename to choose a file in the model folder. Auto restores default lookup.",
+            "파일명을 눌러 원하는 위치에서 선택하세요. 자동을 누르면 기본 경로로 돌아갑니다.",
+            "Click a filename to choose a file from any folder. Auto restores default lookup.",
         )));
         if package == Package::Vfi {
             use film::{FlowFormer, Vfi};

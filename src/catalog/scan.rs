@@ -450,6 +450,12 @@ impl Catalog {
                 m.id.clone(),
             )
         });
+        // Register manual LoRAs after automatic matching so they cannot replace defaults.
+        for name in cfg.model_files.values().filter_map(|files| files.get("lora"))
+            .chain(cfg.presets.values().flat_map(|preset| preset.loras.iter().map(|l| &l.name)))
+        {
+            cat.register_external_lora(cfg, name);
+        }
         cat.resolve_upscalers(cfg, &root, flux_vae.as_ref());
         Ok(cat)
     }
