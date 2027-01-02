@@ -33,6 +33,7 @@ pub struct Model {
     pub preset_lora: Option<String>,
 }
 pub(crate) const PH3: &str = "p_h3_image";
+const PIKA_SIZE: (u32, u32) = (1280, 720);
 pub(crate) const PIKA_FL: &str = "pika_h3_flex_fl2va";
 pub(crate) const PIKA_REF: &str = "pika_h3_flex_ref2va";
 
@@ -138,7 +139,7 @@ impl Model {
             return None;
         }
         let (w, h) = media::dimensions(path).ok()?;
-        let scale = (0.98 * 1024.0 * 1024.0 / (w as f64 * h as f64)).sqrt();
+        let scale = (f64::from(PIKA_SIZE.0 * PIKA_SIZE.1) / (w as f64 * h as f64)).sqrt();
         let scale = scale.min(4096. / w.max(h) as f64);
         let even = |x: u32| ((x as f64 * scale / 2.).round() as u32).clamp(32, 2048) * 2;
         Some((even(w), even(h)))
@@ -246,7 +247,7 @@ impl Model {
         let (width, height, frames, fps) = match self.family {
             MiniMaxH3 => (1056, 608, 56, 24),
             Wan22 => (832, 480, 81, 16),
-            Ltx25 => (1280, 704, 121, 24),
+            Ltx25 => (1280, 720, 121, 24),
             // R13 uses the 1216 × 832 latent preset with invert enabled.
             Sdxl => (832, 1216, 1, 24),
             Sd15 => (512, 512, 1, 24),
@@ -320,8 +321,7 @@ impl Model {
                 settings.steps = 8;
                 settings.sampler = "er_sde".into();
             } else {
-                settings.width = 1344;
-                settings.height = 768;
+                (settings.width, settings.height) = PIKA_SIZE;
                 settings.frames = 124;
                 settings.steps = 6;
                 settings.sampler = "lcm".into();

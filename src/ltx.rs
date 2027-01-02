@@ -86,7 +86,10 @@ mod tests {
     #[test]
     fn planned_canvas_preserves_output_and_native_limits() -> Result<()> {
         let mut model = model();
+        let defaults = model.defaults();
+        assert_eq!((defaults.width, defaults.height), (1280, 720));
         for (size, expected) in [
+            ((1280, 720), (1280, 768)),
             ((1280, 704), (1280, 704)),
             ((1920, 1080), (1920, 1088)),
             ((720, 1280), (768, 1280)),

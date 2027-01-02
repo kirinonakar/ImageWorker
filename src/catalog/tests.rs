@@ -231,6 +231,10 @@ fn h3_endpoints_and_references_are_distinct() -> Result<()> {
 
     for id in [PIKA_FL, "minimax_h3_fl2va", PIKA_REF, "minimax_h3_ref2va"] {
         let m = cat.find(id)?;
+        if matches!(id, PIKA_FL | PIKA_REF) {
+            let defaults = m.defaults();
+            assert_eq!((defaults.width, defaults.height), (1280, 720));
+        }
         let endpoints = id.contains("fl2va");
         assert_eq!(m.accepts_end_frame(), endpoints);
         assert_eq!(m.reference(), !endpoints);
@@ -256,6 +260,7 @@ fn h3_endpoints_and_references_are_distinct() -> Result<()> {
         if id == PIKA_FL {
             for (a, b) in [(&first, &last), (&last, &first)] {
                 let expected = m.input_size(a).unwrap();
+                assert!((expected.0 * expected.1).abs_diff(1280 * 720) < 4096);
                 let j = request(Some(a), std::slice::from_ref(b)).job(&cat, &cfg)?;
                 assert_eq!((j.settings.width, j.settings.height), expected);
             }
